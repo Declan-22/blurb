@@ -6,13 +6,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseMoveEvent, Point, Render, Window, canvas, deferred, div, fill, point,
-    prelude::*, px, rgba, size as gpui_size, svg,
+    MouseButton, MouseMoveEvent, Point, Render, ScrollHandle, Window, canvas, deferred, div, fill,
+    point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
 use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
@@ -31,10 +32,13 @@ use super::sidebar::{
 };
 use super::transcript_card::render_transcript_overlay;
 use crate::icons::{ICON_CALENDAR, ICON_FOLDER, ICON_LINES, ICON_SPARK, ICON_USERS, icon_by_name};
+use crate::models::{self, DownloadProgress, PARAKEET_V3_ID};
 use crate::persist::{
-    FolderRecord, MeetingRecord, SpaceRecord, Store, TabRecord, TabTarget, TranscriptSegment,
+    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, Store, TabRecord, TabTarget,
+    TranscriptSegment,
 };
 use crate::theme::{self, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha};
+use crate::transcribe::{RecordingSession, TranscriptEvent};
 
 pub const TAB_FALLBACK_WIDTH: f32 = 128.0;
 
@@ -118,10 +122,10 @@ pub struct RootView {
     sidebar_item_menu_progress: f32,
 
     // Peeklet-identical delayed + fade-in tooltip state
-    toolbar_tooltip_hover: Option<&'static str>,
-    pub toolbar_tooltip_display: Option<&'static str>,
-    toolbar_tooltip_visible: Option<&'static str>,
-    toolbar_tooltip_suppressed: Option<&'static str>,
+    toolbar_tooltip_hover: Option<String>,
+    pub toolbar_tooltip_display: Option<String>,
+    toolbar_tooltip_visible: Option<String>,
+    toolbar_tooltip_suppressed: Option<String>,
     toolbar_tooltip_warm: bool,
     toolbar_tooltip_gen: u64,
     toolbar_tooltip_cool_gen: u64,
@@ -154,13 +158,34 @@ pub struct RootView {
     transcript_progress: f32,
     transcript_target: f32,
     transcript_animating: bool,
+    transcript_card_height: f32,
+    /// `(origin_mouse_y, origin_card_height)` while dragging the top resize edge of the transcript card.
+    transcript_resize_drag: Option<(f32, f32)>,
     recording_meeting_id: Option<i64>,
+    recording_session: Option<RecordingSession>,
+    recording_status: Option<String>,
+    audio_level: f32,
     transcript_search_open: bool,
+    transcript_search_progress: f32,
+    transcript_search_target: f32,
+    transcript_search_animating: bool,
     transcript_search_query: String,
+    transcript_scroll: ScrollHandle,
+    /// `(origin_mouse_y, origin_scroll_y, track_travel, max_scroll_y)` while dragging the transcript scrollbar thumb.
+    transcript_scrollbar_drag: Option<(f32, f32, f32, f32)>,
+    audio_settings_open: bool,
+    model_picker_open: bool,
+    transcript_popover_progress: f32,
+    audio_inputs: Vec<String>,
+    audio_outputs: Vec<String>,
+    selected_input_device: Option<String>,
+    selected_output_device: Option<String>,
 
-    // Persisted model selections
+    // Persisted model selections & download state
     selected_asr: String,
     selected_llm: String,
+    model_download: Option<Arc<Mutex<DownloadProgress>>>,
+    model_download_snapshot: Option<DownloadProgress>,
 }
 
 impl RootView {
@@ -194,10 +219,16 @@ impl RootView {
         let sidebar_open = store.get("ui.sidebar_open").as_deref() != Some("false");
         let selected_asr = store
             .get("model.asr")
-            .unwrap_or_else(|| "moonshine-base".to_string());
+            .unwrap_or_else(|| PARAKEET_V3_ID.to_string());
         let selected_llm = store
             .get("model.llm")
             .unwrap_or_else(|| "qwen3-0.6b-q4".to_string());
+        let selected_input_device = store
+            .get("audio.input_device")
+            .filter(|s| !s.trim().is_empty());
+        let selected_output_device = store
+            .get("audio.output_device")
+            .filter(|s| !s.trim().is_empty());
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -272,11 +303,30 @@ impl RootView {
             transcript_progress: 0.0,
             transcript_target: 0.0,
             transcript_animating: false,
+            transcript_card_height: 380.0,
+            transcript_resize_drag: None,
             recording_meeting_id: None,
+            recording_session: None,
+            recording_status: None,
+            audio_level: 0.0,
             transcript_search_open: false,
+            transcript_search_progress: 0.0,
+            transcript_search_target: 0.0,
+            transcript_search_animating: false,
             transcript_search_query: String::new(),
+            transcript_scroll: ScrollHandle::new(),
+            transcript_scrollbar_drag: None,
+            audio_settings_open: false,
+            model_picker_open: false,
+            transcript_popover_progress: 0.0,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            selected_input_device,
+            selected_output_device,
             selected_asr,
             selected_llm,
+            model_download: None,
+            model_download_snapshot: None,
         };
         view.sync_active_meeting();
         view
@@ -822,6 +872,9 @@ impl RootView {
         }
         self.persist_tabs();
         self.sync_active_meeting();
+        if self.transcript_expanded {
+            self.schedule_transcript_scroll_bottom(cx);
+        }
         cx.notify();
     }
 
@@ -942,23 +995,24 @@ impl RootView {
 
     pub fn set_toolbar_tooltip_hover(
         &mut self,
-        id: Option<&'static str>,
+        id: Option<impl Into<String>>,
         cx: &mut Context<Self>,
     ) {
+        let id = id.map(Into::into);
         if let Some(target_id) = id {
-            if self.toolbar_tooltip_suppressed == Some(target_id)
-                || self.toolbar_tooltip_hover == Some(target_id)
+            if self.toolbar_tooltip_suppressed.as_deref() == Some(target_id.as_str())
+                || self.toolbar_tooltip_hover.as_deref() == Some(target_id.as_str())
             {
                 return;
             }
             self.toolbar_tooltip_suppressed = None;
-            self.toolbar_tooltip_hover = Some(target_id);
+            self.toolbar_tooltip_hover = Some(target_id.clone());
             self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
             self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
             let epoch = self.toolbar_tooltip_gen;
 
             if self.toolbar_tooltip_warm {
-                self.toolbar_tooltip_display = Some(target_id);
+                self.toolbar_tooltip_display = Some(target_id.clone());
                 self.toolbar_tooltip_visible = Some(target_id);
                 self.toolbar_tooltip_progress = 1.0;
                 self.toolbar_tooltip_animating = false;
@@ -973,16 +1027,16 @@ impl RootView {
 
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(750))
+                    .timer(Duration::from_millis(650))
                     .await;
                 let _ = this.update(cx, |root, cx| {
                     if root.toolbar_tooltip_gen == epoch
-                        && root.toolbar_tooltip_hover == Some(target_id)
-                        && root.toolbar_tooltip_suppressed != Some(target_id)
+                        && root.toolbar_tooltip_hover.as_deref() == Some(target_id.as_str())
+                        && root.toolbar_tooltip_suppressed.as_deref() != Some(target_id.as_str())
                     {
                         root.toolbar_tooltip_warm = true;
-                        if root.toolbar_tooltip_display != Some(target_id) {
-                            root.toolbar_tooltip_display = Some(target_id);
+                        if root.toolbar_tooltip_display.as_deref() != Some(target_id.as_str()) {
+                            root.toolbar_tooltip_display = Some(target_id.clone());
                             root.toolbar_tooltip_progress = 0.0;
                         }
                         root.toolbar_tooltip_visible = Some(target_id);
@@ -1022,18 +1076,18 @@ impl RootView {
         }
     }
 
-    pub fn clear_toolbar_tooltip_hover(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.toolbar_tooltip_suppressed == Some(id) {
+    pub fn clear_toolbar_tooltip_hover(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.toolbar_tooltip_suppressed.as_deref() == Some(id) {
             self.toolbar_tooltip_suppressed = None;
         }
-        if self.toolbar_tooltip_hover == Some(id) {
-            self.set_toolbar_tooltip_hover(None, cx);
+        if self.toolbar_tooltip_hover.as_deref() == Some(id) {
+            self.set_toolbar_tooltip_hover(None::<String>, cx);
         }
     }
 
-    pub fn dismiss_toolbar_tooltip(&mut self, id: &'static str, cx: &mut Context<Self>) {
+    pub fn dismiss_toolbar_tooltip(&mut self, id: &str, cx: &mut Context<Self>) {
         self.toolbar_tooltip_hover = None;
-        self.toolbar_tooltip_suppressed = Some(id);
+        self.toolbar_tooltip_suppressed = Some(id.to_string());
         self.toolbar_tooltip_warm = false;
         self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
         self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
@@ -1168,6 +1222,9 @@ impl RootView {
             }
         }
         self.sync_active_meeting();
+        if self.transcript_expanded {
+            self.schedule_transcript_scroll_bottom(cx);
+        }
         cx.notify();
     }
 
@@ -1336,6 +1393,9 @@ impl RootView {
             self.active_page = Some(TabTarget::Home);
         }
         self.sync_active_meeting();
+        if self.transcript_expanded {
+            self.schedule_transcript_scroll_bottom(cx);
+        }
         cx.notify();
     }
 
@@ -1730,6 +1790,47 @@ impl RootView {
         self.transcript_expanded = !self.transcript_expanded;
         let target = if self.transcript_expanded { 1.0 } else { 0.0 };
         self.animate_transcript(target, cx);
+        if self.transcript_expanded {
+            self.schedule_transcript_scroll_bottom(cx);
+        }
+    }
+
+    fn schedule_transcript_scroll_bottom(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Scroll once quickly after initial mount, and again after morph settles
+            for delay_ms in [28_u64, 140_u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let _ = this.update(cx, |r, cx| {
+                    if !r.transcript_expanded {
+                        return;
+                    }
+                    let new_max = r.transcript_scroll.max_offset().y.as_f32().max(0.0);
+                    r.transcript_scroll
+                        .set_offset(point(px(0.0), px(-new_max)));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn begin_transcript_resize_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        self.transcript_resize_drag = Some((mouse_y, self.transcript_card_height));
+        cx.notify();
+    }
+
+    fn update_transcript_resize_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        let Some((origin_y, origin_h)) = self.transcript_resize_drag else {
+            return;
+        };
+        let delta = origin_y - mouse_y;
+        let next_h = (origin_h + delta).clamp(220.0, 680.0);
+        if (next_h - self.transcript_card_height).abs() > 0.5 {
+            self.transcript_card_height = next_h;
+            cx.notify();
+        }
     }
 
     fn animate_transcript(&mut self, target: f32, cx: &mut Context<Self>) {
@@ -1772,27 +1873,397 @@ impl RootView {
         .detach();
     }
 
-    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        if let Some(mid) = self.active_meeting_id {
-            if self.recording_meeting_id == Some(mid) {
-                self.recording_meeting_id = None;
-            } else {
-                self.recording_meeting_id = Some(mid);
+    pub fn start_model_download(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        if self.model_download.is_some() {
+            return;
+        }
+        let handle = models::spawn_model_download(model_id);
+        let snap = handle.lock().ok().map(|p| p.clone());
+        self.model_download = Some(handle);
+        self.model_download_snapshot = snap;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(dl) = &root.model_download else {
+                            return false;
+                        };
+                        let snap = dl.lock().ok().map(|p| p.clone());
+                        let done = snap.as_ref().is_some_and(|p| p.done);
+                        if let Some(ref p) = snap {
+                            if !p.done {
+                                root.recording_status = Some(format!(
+                                    "Downloading Parakeet v3 ({:.0}%)...",
+                                    p.fraction() * 100.0
+                                ));
+                            } else if let Some(ref err) = p.error {
+                                root.recording_status = Some(err.clone());
+                            } else {
+                                root.recording_status = None;
+                            }
+                        }
+                        root.model_download_snapshot = snap;
+                        if done {
+                            root.model_download = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
             }
+        })
+        .detach();
+    }
+
+    pub fn toggle_audio_settings(&mut self, cx: &mut Context<Self>) {
+        self.audio_settings_open = !self.audio_settings_open;
+        if self.audio_settings_open {
+            self.model_picker_open = false;
+            let (ins, outs) = crate::audio::list_audio_devices();
+            self.audio_inputs = ins;
+            self.audio_outputs = outs;
+            self.start_transcript_popover_fade(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.model_picker_open = !self.model_picker_open;
+        if self.model_picker_open {
+            self.audio_settings_open = false;
+            self.start_transcript_popover_fade(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_transcript_popover_fade(&mut self, cx: &mut Context<Self>) {
+        self.transcript_popover_progress = 0.0;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        if !root.audio_settings_open && !root.model_picker_open {
+                            return false;
+                        }
+                        root.transcript_popover_progress +=
+                            (1.0 - root.transcript_popover_progress) * 0.36;
+                        if (1.0 - root.transcript_popover_progress).abs() < 0.01 {
+                            root.transcript_popover_progress = 1.0;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_transcript_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.audio_settings_open || self.model_picker_open {
+            self.audio_settings_open = false;
+            self.model_picker_open = false;
             cx.notify();
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_transcript_scrollbar_drag(
+        &mut self,
+        click_y: f32,
+        local_y: f32,
+        on_thumb: bool,
+        thumb_h: f32,
+        track_h: f32,
+        max_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let travel = (track_h - thumb_h).max(1.0);
+        let cur_scroll_y = (-self.transcript_scroll.offset().y.as_f32()).clamp(0.0, max_y);
+        let start_scroll_y = if on_thumb {
+            cur_scroll_y
+        } else {
+            let desired_thumb_top = (local_y - 4.0 - thumb_h * 0.5).clamp(0.0, travel);
+            let target_y = (desired_thumb_top / travel) * max_y;
+            self.transcript_scroll
+                .set_offset(point(px(0.0), px(-target_y)));
+            target_y
+        };
+        self.transcript_scrollbar_drag = Some((click_y, start_scroll_y, travel, max_y));
+        cx.notify();
+    }
+
+    fn update_transcript_scrollbar_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        let Some((origin_y, origin_scroll, travel, max_y)) = self.transcript_scrollbar_drag else {
+            return;
+        };
+        let delta = mouse_y - origin_y;
+        let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
+        self.transcript_scroll
+            .set_offset(point(px(0.0), px(-next_y)));
+        cx.notify();
+    }
+
+    pub fn set_input_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.store
+            .set("audio.input_device", name.as_deref().unwrap_or(""));
+        self.selected_input_device = name;
+        self.audio_settings_open = false;
+        cx.notify();
+    }
+
+    pub fn set_output_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.store
+            .set("audio.output_device", name.as_deref().unwrap_or(""));
+        self.selected_output_device = name;
+        self.audio_settings_open = false;
+        cx.notify();
+    }
+
+    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+
+        // Stopping an active recording session
+        if self.recording_meeting_id == Some(mid) {
+            if let Some(session) = &self.recording_session {
+                session.stop();
+            }
+            self.recording_status = Some("Stopping & unloading model...".to_string());
+            cx.notify();
+            return;
+        }
+
+        // Stop any other meeting's recording first
+        if let Some(session) = self.recording_session.take() {
+            session.stop();
+        }
+
+        // Ensure Parakeet TDT 0.6B v3 is downloaded locally
+        if !models::is_model_downloaded(PARAKEET_V3_ID) {
+            if self.model_download.is_none() {
+                self.start_model_download(PARAKEET_V3_ID, cx);
+            }
+            self.recording_status =
+                Some("Downloading Parakeet TDT 0.6B v3... press Play once ready.".to_string());
+            if !self.transcript_expanded {
+                self.transcript_expanded = true;
+                self.animate_transcript(1.0, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Start real dual-channel capture + Parakeet TDT 0.6B v3 worker
+        let session = RecordingSession::start(
+            mid,
+            models::model_dir(PARAKEET_V3_ID),
+            self.selected_input_device.clone(),
+            self.selected_output_device.clone(),
+        );
+        self.recording_meeting_id = Some(mid);
+        self.recording_session = Some(session);
+        self.recording_status = Some("Loading Parakeet TDT 0.6B v3...".to_string());
+        self.audio_level = 0.0;
+        cx.notify();
+
+        // Poll live audio levels & transcription events without blocking the UI thread
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(session) = root.recording_session.as_ref() else {
+                            root.recording_meeting_id = None;
+                            root.audio_level = 0.0;
+                            cx.notify();
+                            return false;
+                        };
+                        let rec_mid = session.meeting_id;
+                        let (mic_lvl, desk_lvl) = session.levels();
+                        let new_lvl = mic_lvl.max(desk_lvl);
+                        let level_changed = (new_lvl - root.audio_level).abs() > 0.015;
+                        root.audio_level = new_lvl;
+
+                        let events = session.drain_events();
+                        let mut stopped = false;
+                        let mut any_event = !events.is_empty();
+
+                        for ev in events {
+                            match ev {
+                                TranscriptEvent::Status(msg) => {
+                                    root.recording_status = Some(msg);
+                                }
+                                TranscriptEvent::Ready => {
+                                    root.recording_status = None;
+                                }
+                                TranscriptEvent::Segment {
+                                    channel,
+                                    start_ms,
+                                    text,
+                                } => {
+                                    let speaker = match channel {
+                                        SpeakerChannel::Mic => "Me",
+                                        SpeakerChannel::Desktop => "Others",
+                                    };
+                                    let seg_id = root.store.add_segment(
+                                        rec_mid, channel, speaker, start_ms, &text,
+                                    );
+                                    if root.active_meeting_id == Some(rec_mid) {
+                                        let cur_y =
+                                            (-root.transcript_scroll.offset().y.as_f32()).max(0.0);
+                                        let max_y =
+                                            root.transcript_scroll.max_offset().y.as_f32().max(0.0);
+                                        let was_at_bottom =
+                                            max_y <= 1.0 || (max_y - cur_y) <= 28.0;
+                                        root.segments.push(TranscriptSegment {
+                                            id: seg_id,
+                                            meeting_id: rec_mid,
+                                            channel,
+                                            speaker_label: speaker.to_string(),
+                                            start_ms,
+                                            text,
+                                        });
+                                        if was_at_bottom {
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .timer(Duration::from_millis(24))
+                                                    .await;
+                                                let _ = this.update(cx, |r, cx| {
+                                                    let new_max = r
+                                                        .transcript_scroll
+                                                        .max_offset()
+                                                        .y
+                                                        .as_f32()
+                                                        .max(0.0);
+                                                    r.transcript_scroll
+                                                        .set_offset(point(px(0.0), px(-new_max)));
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    }
+                                }
+                                TranscriptEvent::Error(err) => {
+                                    root.recording_status = Some(err);
+                                }
+                                TranscriptEvent::Stopped => {
+                                    stopped = true;
+                                }
+                            }
+                        }
+
+                        if stopped {
+                            root.recording_session = None;
+                            root.recording_meeting_id = None;
+                            root.audio_level = 0.0;
+                            // Keep error text visible if one occurred, otherwise clear status
+                            if root
+                                .recording_status
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("Stopping"))
+                            {
+                                root.recording_status = None;
+                            }
+                            any_event = true;
+                        }
+
+                        if any_event || level_changed {
+                            cx.notify();
+                        }
+                        !stopped
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_transcript_search(&mut self, cx: &mut Context<Self>) {
         self.transcript_search_open = !self.transcript_search_open;
-        if self.transcript_search_open {
+        let target = if self.transcript_search_open {
             self.focus_target = FocusTarget::TranscriptSearch;
+            1.0
         } else {
             self.transcript_search_query.clear();
             self.focus_target = FocusTarget::Notes;
-        }
+            0.0
+        };
         self.reset_caret_blink();
+        self.animate_transcript_search(target, cx);
+    }
+
+    pub fn focus_transcript_search(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_search_open {
+            self.focus_target = FocusTarget::TranscriptSearch;
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn animate_transcript_search(&mut self, target: f32, cx: &mut Context<Self>) {
+        self.transcript_search_target = target;
+        if (self.transcript_search_progress - target).abs() < 0.001 {
+            self.transcript_search_progress = target;
+            cx.notify();
+            return;
+        }
+        if self.transcript_search_animating {
+            cx.notify();
+            return;
+        }
+        self.transcript_search_animating = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let delta = root.transcript_search_target - root.transcript_search_progress;
+                        if delta.abs() < 0.008 {
+                            root.transcript_search_progress = root.transcript_search_target;
+                            root.transcript_search_animating = false;
+                            done = true;
+                        } else {
+                            root.transcript_search_progress += delta * 0.24;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn save_active_notes(&mut self) {
@@ -1965,7 +2436,11 @@ impl RootView {
             return;
         }
 
-        // Dismiss sidebar item dropdown on Escape
+        // Dismiss transcript popovers or sidebar item dropdown on Escape
+        if (self.audio_settings_open || self.model_picker_open) && key == "escape" {
+            self.close_transcript_popovers(cx);
+            return;
+        }
         if self.sidebar_item_menu.is_some() && key == "escape" {
             self.close_sidebar_item_menu(cx);
             return;
@@ -2439,7 +2914,7 @@ impl RootView {
                     .px(rem(40.))
                     .pt(rem(36.))
                     .pb(if self.transcript_expanded {
-                        rem(430.)
+                        rem(self.transcript_card_height + 50.0)
                     } else {
                         rem(110.)
                     })
@@ -2923,11 +3398,26 @@ impl RootView {
                 root,
                 &self.segments,
                 self.transcript_progress,
+                self.transcript_card_height,
                 is_recording,
-                self.toolbar_tooltip_display,
+                self.audio_level,
+                self.recording_status.as_deref(),
+                &self.transcript_scroll,
+                self.transcript_scrollbar_drag.is_some(),
+                self.audio_settings_open,
+                self.model_picker_open,
+                self.transcript_popover_progress,
+                &self.selected_asr,
+                &self.audio_inputs,
+                &self.audio_outputs,
+                self.selected_input_device.as_deref(),
+                self.selected_output_device.as_deref(),
+                &self.fades,
+                self.toolbar_tooltip_display.as_deref(),
                 self.toolbar_tooltip_progress,
                 &self.transcript_search_query,
                 self.transcript_search_open,
+                self.transcript_search_progress,
                 self.focus_target == FocusTarget::TranscriptSearch && self.caret_visible(),
             ))
             .into_any_element()
@@ -3049,9 +3539,13 @@ impl Render for RootView {
                 &self.meetings,
                 false,
             ),
-            Some(TabTarget::Models) => {
-                render_models_page(&t, root.clone(), &self.selected_asr, &self.selected_llm)
-            }
+            Some(TabTarget::Models) => render_models_page(
+                &t,
+                root.clone(),
+                &self.selected_asr,
+                &self.selected_llm,
+                self.model_download_snapshot.as_ref(),
+            ),
             Some(TabTarget::Space(sid)) => {
                 if let Some(sp) = self.spaces.iter().find(|s| s.id == sid) {
                     let folder_count = self.folders.iter().filter(|f| f.space_id == sid).count();
@@ -3225,6 +3719,22 @@ impl Render for RootView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.transcript_resize_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_transcript_resize_drag(ev.position.y.as_f32(), cx);
+                    } else {
+                        this.transcript_resize_drag = None;
+                        cx.notify();
+                    }
+                }
+                if this.transcript_scrollbar_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_transcript_scrollbar_drag(ev.position.y.as_f32(), cx);
+                    } else {
+                        this.transcript_scrollbar_drag = None;
+                        cx.notify();
+                    }
+                }
                 if this.tab_reorder.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.update_tab_reorder(ev.position.x.as_f32(), cx);
@@ -3272,6 +3782,12 @@ impl Render for RootView {
                 cx.listener(|this, _, _, cx| {
                     this.note_selecting = false;
                     this.title_selecting = false;
+                    if this.transcript_resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if this.transcript_scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                     this.end_tab_reorder(cx);
                 }),
             )
@@ -3281,11 +3797,15 @@ impl Render for RootView {
                     if this.menu_open
                         || this.folder_picker_open
                         || this.icon_picker_open
+                        || this.audio_settings_open
+                        || this.model_picker_open
                         || this.slash_menu.is_some()
                     {
                         this.close_menu(cx);
                         this.folder_picker_open = false;
                         this.icon_picker_open = false;
+                        this.audio_settings_open = false;
+                        this.model_picker_open = false;
                         this.slash_menu = None;
                         cx.notify();
                     }
@@ -3341,6 +3861,8 @@ impl Render for RootView {
                                             &self.spaces,
                                             &self.folders,
                                             &self.fades,
+                                            self.toolbar_tooltip_display.as_deref(),
+                                            self.toolbar_tooltip_progress,
                                         )),
                                 ),
                         )

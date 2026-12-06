@@ -267,7 +267,18 @@ impl gpui::RenderOnce for TopBar {
             // 1px `border_r_1` line — leaving the leftmost tab's left border uncropped and
             // aligned straight down into the sidebar/canvas divider.
             .child(
-                deferred(
+                deferred({
+                    let (tb_tt_display, tb_tt_progress) = self
+                        .root
+                        .upgrade()
+                        .map(|r| {
+                            let s = r.read(cx);
+                            (
+                                s.toolbar_tooltip_display.clone(),
+                                s.toolbar_tooltip_progress,
+                            )
+                        })
+                        .unwrap_or((None, 0.0));
                     div()
                         .h_full()
                         .min_w(px((self.sidebar_width - sp).max(0.)))
@@ -284,6 +295,8 @@ impl gpui::RenderOnce for TopBar {
                             t,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-sidebar"),
+                            tb_tt_display.as_deref() == Some("tb-sidebar"),
+                            tb_tt_progress,
                         ))
                         .child(render_menu_button(
                             self.menu_open,
@@ -291,11 +304,15 @@ impl gpui::RenderOnce for TopBar {
                             t,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-menu"),
+                            tb_tt_display.as_deref() == Some("tb-menu"),
+                            tb_tt_progress,
                         ))
                         .child(render_settings_button(
                             t,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-settings"),
+                            tb_tt_display.as_deref() == Some("tb-settings"),
+                            tb_tt_progress,
                         ))
                         .child(
                             div()
@@ -318,8 +335,8 @@ impl gpui::RenderOnce for TopBar {
                                         .rounded(rem(2.))
                                         .bg(rgba(t.border_color)),
                                 ),
-                        ),
-                )
+                        )
+                })
                 .with_priority(800),
             )
             .child(TabBar {
@@ -340,6 +357,8 @@ fn render_menu_button(
     t: crate::theme::Theme,
     root: WeakEntity<RootView>,
     hover_fade: f32,
+    show_tooltip: bool,
+    tooltip_progress: f32,
 ) -> AnyElement {
     let act = animation.clamp(0., 1.);
     let k = act.max(hover_fade);
@@ -347,6 +366,7 @@ fn render_menu_button(
 
     div()
         .id("app-menu-button")
+        .relative()
         .flex()
         .items_center()
         .justify_center()
@@ -362,11 +382,17 @@ fn render_menu_button(
             move |hovered, _, cx| {
                 let _ = root.update(cx, |root, cx| {
                     root.animate_fade("tb-menu", if *hovered { 1.0 } else { 0.0 }, cx);
+                    if *hovered {
+                        root.set_toolbar_tooltip_hover(Some("tb-menu"), cx);
+                    } else {
+                        root.clear_toolbar_tooltip_hover("tb-menu", cx);
+                    }
                 });
             }
         })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
+                root.dismiss_toolbar_tooltip("tb-menu", cx);
                 root.toggle_menu(cx);
                 cx.stop_propagation();
             });
@@ -382,6 +408,9 @@ fn render_menu_button(
                     k,
                 ))),
         )
+        .when(show_tooltip && tooltip_progress > 0.005, |el| {
+            el.child(render_anchored_tooltip("Menu", None, tooltip_progress, &t))
+        })
         .into_any_element()
 }
 
@@ -389,9 +418,12 @@ fn render_sidebar_button(
     t: crate::theme::Theme,
     root: WeakEntity<RootView>,
     fade: f32,
+    show_tooltip: bool,
+    tooltip_progress: f32,
 ) -> AnyElement {
     div()
         .id("sidebar-toggle")
+        .relative()
         .flex()
         .items_center()
         .justify_center()
@@ -406,11 +438,17 @@ fn render_sidebar_button(
             move |hovered, _, cx| {
                 let _ = root.update(cx, |root, cx| {
                     root.animate_fade("tb-sidebar", if *hovered { 1.0 } else { 0.0 }, cx);
+                    if *hovered {
+                        root.set_toolbar_tooltip_hover(Some("tb-sidebar"), cx);
+                    } else {
+                        root.clear_toolbar_tooltip_hover("tb-sidebar", cx);
+                    }
                 });
             }
         })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
+                root.dismiss_toolbar_tooltip("tb-sidebar", cx);
                 root.toggle_sidebar(cx);
                 cx.stop_propagation();
             });
@@ -426,6 +464,14 @@ fn render_sidebar_button(
                     fade,
                 ))),
         )
+        .when(show_tooltip && tooltip_progress > 0.005, |el| {
+            el.child(render_anchored_tooltip(
+                "Toggle Sidebar",
+                Some("Ctrl+\\"),
+                tooltip_progress,
+                &t,
+            ))
+        })
         .into_any_element()
 }
 
@@ -433,9 +479,12 @@ fn render_settings_button(
     t: crate::theme::Theme,
     root: WeakEntity<RootView>,
     fade: f32,
+    show_tooltip: bool,
+    tooltip_progress: f32,
 ) -> AnyElement {
     div()
         .id("app-settings-button")
+        .relative()
         .flex()
         .items_center()
         .justify_center()
@@ -451,11 +500,17 @@ fn render_settings_button(
             move |hovered, _, cx| {
                 let _ = root.update(cx, |root, cx| {
                     root.animate_fade("tb-settings", if *hovered { 1.0 } else { 0.0 }, cx);
+                    if *hovered {
+                        root.set_toolbar_tooltip_hover(Some("tb-settings"), cx);
+                    } else {
+                        root.clear_toolbar_tooltip_hover("tb-settings", cx);
+                    }
                 });
             }
         })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
+                root.dismiss_toolbar_tooltip("tb-settings", cx);
                 root.toggle_settings(cx);
                 cx.stop_propagation();
             });
@@ -471,6 +526,14 @@ fn render_settings_button(
                     fade,
                 ))),
         )
+        .when(show_tooltip && tooltip_progress > 0.005, |el| {
+            el.child(render_anchored_tooltip(
+                "Toggle Theme",
+                Some("Ctrl+Shift+T"),
+                tooltip_progress,
+                &t,
+            ))
+        })
         .into_any_element()
 }
 
@@ -636,7 +699,7 @@ impl gpui::RenderOnce for TabBar {
                     s.tab_viewport_width.clone(),
                     s.hovered_pin_tab,
                     s.hovered_close_tab,
-                    s.toolbar_tooltip_display,
+                    s.toolbar_tooltip_display.clone(),
                     s.toolbar_tooltip_progress,
                 )
             })
@@ -1175,7 +1238,7 @@ impl gpui::RenderOnce for TabBar {
                                                             .child(pin_btn)
                                                             .when(
                                                                 pin_hovered
-                                                                    && tooltip_display == Some("tab-unpin")
+                                                                    && tooltip_display.as_deref() == Some("tab-unpin")
                                                                     && tooltip_progress > 0.005,
                                                                 |w| {
                                                                     w.child(render_anchored_tooltip(
@@ -1322,7 +1385,7 @@ impl gpui::RenderOnce for TabBar {
                                                                 )
                                                                 .when(
                                                                     close_hovered_this
-                                                                        && tooltip_display == Some("tab-close")
+                                                                        && tooltip_display.as_deref() == Some("tab-close")
                                                                         && tooltip_progress > 0.005,
                                                                     |w| {
                                                                         w.child(render_anchored_tooltip(

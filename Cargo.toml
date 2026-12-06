@@ -9,3 +9,16 @@ chrono = "0.4.45"
 gpui = { git = "https://github.com/zed-industries/zed.git", rev = "91bf967e279fba3b326c096aeb66053cb2373547" }
 gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "91bf967e279fba3b326c096aeb66053cb2373547" }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+cpal = "0.18"
+ureq = "3"
+# Pin ort to rc.12 so transcribe-rs 0.3.12 doesn't pull ort 2.0.0-rc.15's breaking Session::builder(&Environment) change
+ort = "=2.0.0-rc.12"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "ort-directml"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "ort-coreml"] }
+
+[target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx"] }

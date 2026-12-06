@@ -8,6 +8,7 @@ use gpui::{AnyElement, FontWeight, MouseButton, WeakEntity, div, prelude::*, px,
 
 use super::root::RootView;
 use crate::icons::{FILLED_ICONS, ICON_CHECK, ICON_NOTE, ICON_PLUS, icon_by_name};
+use crate::models::{DownloadProgress, PARAKEET_V3_ID, is_model_downloaded};
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
 use crate::theme::{FONT_SERIF, FONT_UI, Theme, color_index_from_stored, rem};
 
@@ -585,25 +586,26 @@ pub fn render_models_page(
     root: WeakEntity<RootView>,
     selected_asr: &str,
     selected_llm: &str,
+    download: Option<&DownloadProgress>,
 ) -> AnyElement {
     let asr_options = [
         (
+            PARAKEET_V3_ID,
+            "Parakeet TDT 0.6B v3",
+            "~670 MB · INT8 ONNX · DirectML / CoreML",
+            "Multilingual FastConformer-TDT (25 languages) via transcribe-rs.",
+        ),
+        (
             "moonshine-base",
             "Moonshine Base",
-            "~140 MB · ONNX · DirectML / CoreML",
+            "~140 MB · ONNX · Coming soon",
             "Fast on short speech chunks with the lowest recording footprint.",
         ),
         (
             "whisper-base-en",
             "Whisper base.en",
-            "~180 MB · whisper.cpp · Vulkan / Metal",
+            "~180 MB · whisper.cpp · Coming soon",
             "Balanced English accuracy and punctuation via transcribe-rs.",
-        ),
-        (
-            "parakeet-tdt-0.6b",
-            "Parakeet TDT 0.6B v2",
-            "~400 MB · INT8 ONNX · DirectML / CoreML",
-            "Highest English transcription accuracy.",
         ),
     ];
 
@@ -668,6 +670,7 @@ pub fn render_models_page(
                     true,
                     &asr_options,
                     selected_asr,
+                    download,
                 ))
                 .child(render_model_section(
                     t,
@@ -676,6 +679,7 @@ pub fn render_models_page(
                     false,
                     &llm_options,
                     selected_llm,
+                    None,
                 )),
         )
         .into_any_element()
@@ -688,6 +692,7 @@ fn render_model_section(
     is_asr: bool,
     options: &[(&'static str, &'static str, &'static str, &'static str)],
     selected_id: &str,
+    download: Option<&DownloadProgress>,
 ) -> AnyElement {
     let t_copy = *t;
     let count = options.len();
@@ -719,7 +724,19 @@ fn render_model_section(
                     let selected = selected_id == *id;
                     let is_last = i + 1 == count;
                     let id_str = *id;
-                    let root = root.clone();
+                    let root_row = root.clone();
+                    let root_dl = root.clone();
+                    let is_downloadable = is_asr && id_str == PARAKEET_V3_ID;
+                    let downloaded = is_downloadable && is_model_downloaded(id_str);
+                    let dl_state = download.filter(|d| d.model_id == id_str);
+                    let is_downloading = dl_state.is_some_and(|d| !d.done);
+                    let dl_error = dl_state.and_then(|d| d.error.as_deref());
+                    let dl_frac = dl_state.map(|d| d.fraction()).unwrap_or(0.0);
+                    let dl_label = dl_state.map(|d| {
+                        let mb_done = d.bytes_downloaded as f64 / (1024.0 * 1024.0);
+                        let mb_tot = d.total_bytes as f64 / (1024.0 * 1024.0);
+                        format!("{:.0}% · {:.0} / {:.0} MB", d.fraction() * 100.0, mb_done, mb_tot)
+                    });
 
                     div()
                         .id(format!("model-row-{id_str}"))
@@ -738,7 +755,7 @@ fn render_model_section(
                         .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = root.update(cx, |r, cx| {
+                            let _ = root_row.update(cx, |r, cx| {
                                 if is_asr {
                                     r.set_selected_asr(id_str, cx);
                                 } else {
@@ -748,65 +765,156 @@ fn render_model_section(
                             cx.stop_propagation();
                         })
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(rem(12.))
+                        .flex_col()
+                        .gap(rem(8.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
                                 .flex()
-                                .flex_col()
-                                .gap(rem(2.))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(rem(12.))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .flex()
-                                        .flex_row()
-                                        .items_baseline()
-                                        .gap(rem(8.))
+                                        .flex_col()
+                                        .gap(rem(2.))
                                         .child(
                                             div()
-                                                .font_family(FONT_UI)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_size(rem(13.5))
-                                                .text_color(rgba(t_copy.text_primary))
-                                                .child(*name),
+                                                .flex()
+                                                .flex_row()
+                                                .items_baseline()
+                                                .gap(rem(8.))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(13.5))
+                                                        .text_color(rgba(t_copy.text_primary))
+                                                        .child(*name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .text_size(rem(11.5))
+                                                        .text_color(rgba(t_copy.text_muted))
+                                                        .child(*meta),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .font_family(FONT_UI)
-                                                .text_size(rem(11.5))
-                                                .text_color(rgba(t_copy.text_muted))
-                                                .child(*meta),
+                                                .text_size(rem(12.5))
+                                                .text_color(rgba(t_copy.text_secondary))
+                                                .child(*desc),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .font_family(FONT_UI)
-                                        .text_size(rem(12.5))
-                                        .text_color(rgba(t_copy.text_secondary))
-                                        .child(*desc),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(8.))
+                                        .flex_shrink_0()
+                                        .when(is_downloadable && !downloaded && !is_downloading, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(format!("model-dl-{id_str}"))
+                                                    .h(rem(26.))
+                                                    .px(rem(10.))
+                                                    .rounded(rem(7.))
+                                                    .bg(rgba(t_copy.bg_sunken))
+                                                    .border_1()
+                                                    .border_color(rgba(t_copy.border_color))
+                                                    .hover(|s| s.bg(rgba(t_copy.bg_active)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .font_family(FONT_UI)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(rem(12.))
+                                                    .text_color(rgba(t_copy.text_primary))
+                                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                        let _ = root_dl.update(cx, |r, cx| {
+                                                            r.start_model_download(id_str, cx);
+                                                        });
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .child("Download"),
+                                            )
+                                        })
+                                        .when(downloaded, |el| {
+                                            el.child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(t_copy.text_muted))
+                                                    .child("Downloaded"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .w(rem(20.))
+                                                .h(rem(20.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(selected, |el| {
+                                                    el.child(
+                                                        svg()
+                                                            .data(ICON_CHECK)
+                                                            .w(rem(14.))
+                                                            .h(rem(14.))
+                                                            .text_color(rgba(t_copy.text_primary)),
+                                                    )
+                                                }),
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .w(rem(20.))
-                                .h(rem(20.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(selected, |el| {
-                                    el.child(
-                                        svg()
-                                            .data(ICON_CHECK)
-                                            .w(rem(14.))
-                                            .h(rem(14.))
-                                            .text_color(rgba(t_copy.text_primary)),
+                        .when(is_downloading, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rem(4.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(rem(5.))
+                                            .rounded(rem(99.))
+                                            .bg(rgba(t_copy.bg_active))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(dl_frac))
+                                                    .rounded(rem(99.))
+                                                    .bg(rgba(t_copy.accent)),
+                                            ),
                                     )
-                                }),
-                        )
+                                    .when_some(dl_label.clone(), |el2, lbl| {
+                                        el2.child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(11.5))
+                                                .text_color(rgba(t_copy.text_muted))
+                                                .child(lbl),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when_some(dl_error, |el, err| {
+                            el.child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(11.5))
+                                    .text_color(rgba(t_copy.error))
+                                    .child(err.to_string()),
+                            )
+                        })
                 })),
         )
         .into_any_element()

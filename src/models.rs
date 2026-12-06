@@ -1,0 +1,233 @@
+//! Local model storage & background Hugging Face downloader.
+//! Models live under `dirs::data_dir()/blurb/models/<model_id>/` and are never
+//! loaded into RAM until recording or enhancement starts.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
+
+pub struct ModelFileSpec {
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub approx_bytes: u64,
+}
+
+const PARAKEET_V3_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "encoder-model.int8.onnx",
+        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
+        approx_bytes: 652_000_000,
+    },
+    ModelFileSpec {
+        filename: "decoder_joint-model.int8.onnx",
+        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx",
+        approx_bytes: 18_200_000,
+    },
+    ModelFileSpec {
+        filename: "nemo128.onnx",
+        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx",
+        approx_bytes: 145_000,
+    },
+    ModelFileSpec {
+        filename: "vocab.txt",
+        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt",
+        approx_bytes: 96_000,
+    },
+];
+
+pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
+    match model_id {
+        PARAKEET_V3_ID => PARAKEET_V3_FILES,
+        _ => &[],
+    }
+}
+
+pub fn models_root_dir() -> PathBuf {
+    dirs::data_dir()
+        .map(|d| d.join("blurb").join("models"))
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
+pub fn model_dir(model_id: &str) -> PathBuf {
+    models_root_dir().join(model_id)
+}
+
+pub fn is_model_downloaded(model_id: &str) -> bool {
+    let specs = files_for_model(model_id);
+    if specs.is_empty() {
+        return false;
+    }
+    let dir = model_dir(model_id);
+    specs.iter().all(|f| {
+        let path = dir.join(f.filename);
+        fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadProgress {
+    pub model_id: String,
+    pub current_file: String,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.bytes_downloaded as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Spawns a background thread to download all missing files for `model_id` into
+/// `model_dir(model_id)`. Writes each file to `<name>.part` first and renames
+/// atomically on completion so partial downloads are never treated as valid.
+pub fn spawn_model_download(model_id: &str) -> Arc<Mutex<DownloadProgress>> {
+    let specs = files_for_model(model_id);
+    let total_est: u64 = specs.iter().map(|f| f.approx_bytes).sum();
+    let progress = Arc::new(Mutex::new(DownloadProgress {
+        model_id: model_id.to_string(),
+        current_file: String::new(),
+        bytes_downloaded: 0,
+        total_bytes: total_est,
+        done: false,
+        error: None,
+    }));
+
+    let progress_bg = progress.clone();
+    let id_owned = model_id.to_string();
+
+    std::thread::spawn(move || {
+        let dir = model_dir(&id_owned);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            if let Ok(mut p) = progress_bg.lock() {
+                p.error = Some(format!("Failed to create model folder: {e}"));
+                p.done = true;
+            }
+            return;
+        }
+
+        let specs = files_for_model(&id_owned);
+        if specs.is_empty() {
+            if let Ok(mut p) = progress_bg.lock() {
+                p.error = Some(format!("No download manifest for '{id_owned}'"));
+                p.done = true;
+            }
+            return;
+        }
+
+        let mut completed_bytes: u64 = 0;
+
+        for spec in specs {
+            let final_path = dir.join(spec.filename);
+            if let Ok(meta) = fs::metadata(&final_path) {
+                if meta.len() > 0 {
+                    completed_bytes += meta.len();
+                    if let Ok(mut p) = progress_bg.lock() {
+                        p.bytes_downloaded = completed_bytes;
+                    }
+                    continue;
+                }
+            }
+
+            if let Ok(mut p) = progress_bg.lock() {
+                p.current_file = spec.filename.to_string();
+            }
+
+            let resp = match ureq::get(spec.url).call() {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Ok(mut p) = progress_bg.lock() {
+                        p.error = Some(format!("Download failed ({}): {e}", spec.filename));
+                        p.done = true;
+                    }
+                    return;
+                }
+            };
+
+            let content_len = resp.body().content_length();
+            if let Some(exact) = content_len {
+                if let Ok(mut p) = progress_bg.lock() {
+                    // Refine total estimate using the server's actual Content-Length
+                    p.total_bytes = p
+                        .total_bytes
+                        .saturating_sub(spec.approx_bytes)
+                        .saturating_add(exact);
+                }
+            }
+
+            let part_path = dir.join(format!("{}.part", spec.filename));
+            let mut file = match File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Ok(mut p) = progress_bg.lock() {
+                        p.error = Some(format!("Cannot write {}: {e}", spec.filename));
+                        p.done = true;
+                    }
+                    return;
+                }
+            };
+
+            let (_parts, body) = resp.into_parts();
+            let mut reader = body.into_reader();
+            let mut buf = [0u8; 64 * 1024];
+            let mut file_bytes: u64 = 0;
+
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = file.write_all(&buf[..n]) {
+                            let _ = fs::remove_file(&part_path);
+                            if let Ok(mut p) = progress_bg.lock() {
+                                p.error = Some(format!("Disk write error: {e}"));
+                                p.done = true;
+                            }
+                            return;
+                        }
+                        file_bytes += n as u64;
+                        if let Ok(mut p) = progress_bg.lock() {
+                            p.bytes_downloaded = completed_bytes + file_bytes;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&part_path);
+                        if let Ok(mut p) = progress_bg.lock() {
+                            p.error = Some(format!("Network error ({}): {e}", spec.filename));
+                            p.done = true;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let _ = file.flush();
+            drop(file);
+
+            if let Err(e) = fs::rename(&part_path, &final_path) {
+                let _ = fs::remove_file(&part_path);
+                if let Ok(mut p) = progress_bg.lock() {
+                    p.error = Some(format!("Failed to finalize {}: {e}", spec.filename));
+                    p.done = true;
+                }
+                return;
+            }
+            completed_bytes += file_bytes;
+        }
+
+        if let Ok(mut p) = progress_bg.lock() {
+            p.bytes_downloaded = p.total_bytes.max(completed_bytes);
+            p.done = true;
+        }
+    });
+
+    progress
+}

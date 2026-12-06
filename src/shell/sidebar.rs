@@ -10,6 +10,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
     ICON_CPU, ICON_FOLDER_ADD, ICON_HOME, ICON_MORE_HORIZONTAL, ICON_PLUS, ICON_RENAME, ICON_TRASH,
     icon_by_name,
@@ -32,6 +33,7 @@ pub struct SidebarItemMenu {
     pub y: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     t: &Theme,
     root: WeakEntity<RootView>,
@@ -40,6 +42,8 @@ pub fn render_sidebar(
     spaces: &[SpaceRecord],
     folders: &[FolderRecord],
     fades: &HashMap<String, f32>,
+    tooltip_display: Option<&str>,
+    tooltip_progress: f32,
 ) -> AnyElement {
     let t_copy = *t;
     let add_space_fade = fades.get("sb-add-space").copied().unwrap_or(0.0);
@@ -121,6 +125,7 @@ pub fn render_sidebar(
                 .child(
                     div()
                         .id("add-space-btn")
+                        .relative()
                         .w(rem(18.))
                         .h(rem(18.))
                         .rounded(rem(5.))
@@ -140,13 +145,21 @@ pub fn render_sidebar(
                                         if *hovered { 1.0 } else { 0.0 },
                                         cx,
                                     );
+                                    if *hovered {
+                                        r.set_toolbar_tooltip_hover(Some("sb-add-space"), cx);
+                                    } else {
+                                        r.clear_toolbar_tooltip_hover("sb-add-space", cx);
+                                    }
                                 });
                             }
                         })
                         .on_mouse_down(MouseButton::Left, {
                             let root = root.clone();
                             move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| r.open_create_space_modal(cx));
+                                let _ = root.update(cx, |r, cx| {
+                                    r.dismiss_toolbar_tooltip("sb-add-space", cx);
+                                    r.open_create_space_modal(cx);
+                                });
                                 cx.stop_propagation();
                             }
                         })
@@ -160,6 +173,17 @@ pub fn render_sidebar(
                                     t.text_primary,
                                     add_space_fade,
                                 ))),
+                        )
+                        .when(
+                            tooltip_display == Some("sb-add-space") && tooltip_progress > 0.005,
+                            |el| {
+                                el.child(render_anchored_tooltip(
+                                    "Create Space",
+                                    None,
+                                    tooltip_progress,
+                                    t,
+                                ))
+                            },
                         ),
                 ),
         )
@@ -298,6 +322,7 @@ pub fn render_sidebar(
                                         .child(
                                             div()
                                                 .id(format!("more-space-{space_id}"))
+                                                .relative()
                                                 .w(rem(18.))
                                                 .h(rem(18.))
                                                 .rounded(rem(5.))
@@ -319,13 +344,27 @@ pub fn render_sidebar(
                                                                 if *hovered { 1.0 } else { 0.0 },
                                                                 cx,
                                                             );
+                                                            if *hovered {
+                                                                r.set_toolbar_tooltip_hover(
+                                                                    Some(more_key.clone()),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                r.clear_toolbar_tooltip_hover(
+                                                                    &more_key, cx,
+                                                                );
+                                                            }
                                                         });
                                                     }
                                                 })
                                                 .on_mouse_down(MouseButton::Left, {
                                                     let root = root.clone();
+                                                    let more_key = more_key.clone();
                                                     move |ev, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
+                                                            r.dismiss_toolbar_tooltip(
+                                                                &more_key, cx,
+                                                            );
                                                             r.toggle_sidebar_item_menu(
                                                                 SidebarMenuTarget::Space(space_id),
                                                                 ev.position.x.as_f32(),
@@ -346,12 +385,25 @@ pub fn render_sidebar(
                                                             t_copy.text_primary,
                                                             more_fade,
                                                         ))),
+                                                )
+                                                .when(
+                                                    tooltip_display == Some(more_key.as_str())
+                                                        && tooltip_progress > 0.005,
+                                                    |el| {
+                                                        el.child(render_anchored_tooltip(
+                                                            "Space Options",
+                                                            None,
+                                                            tooltip_progress,
+                                                            &t_copy,
+                                                        ))
+                                                    },
                                                 ),
                                         )
                                         // `+` create folder button
                                         .child(
                                             div()
                                                 .id(format!("add-folder-in-{space_id}"))
+                                                .relative()
                                                 .w(rem(18.))
                                                 .h(rem(18.))
                                                 .rounded(rem(5.))
@@ -373,14 +425,28 @@ pub fn render_sidebar(
                                                                 if *hovered { 1.0 } else { 0.0 },
                                                                 cx,
                                                             );
+                                                            if *hovered {
+                                                                r.set_toolbar_tooltip_hover(
+                                                                    Some(add_f_key.clone()),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                r.clear_toolbar_tooltip_hover(
+                                                                    &add_f_key, cx,
+                                                                );
+                                                            }
                                                         });
                                                     }
                                                 })
                                                 .on_mouse_down(MouseButton::Left, {
                                                     let root = root.clone();
+                                                    let add_f_key = add_f_key.clone();
                                                     move |_, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
-                                                            r.open_create_folder_modal(space_id, cx)
+                                                            r.dismiss_toolbar_tooltip(
+                                                                &add_f_key, cx,
+                                                            );
+                                                            r.open_create_folder_modal(space_id, cx);
                                                         });
                                                         cx.stop_propagation();
                                                     }
@@ -395,6 +461,18 @@ pub fn render_sidebar(
                                                             t_copy.text_primary,
                                                             add_f_fade,
                                                         ))),
+                                                )
+                                                .when(
+                                                    tooltip_display == Some(add_f_key.as_str())
+                                                        && tooltip_progress > 0.005,
+                                                    |el| {
+                                                        el.child(render_anchored_tooltip(
+                                                            "Create Folder",
+                                                            None,
+                                                            tooltip_progress,
+                                                            &t_copy,
+                                                        ))
+                                                    },
                                                 ),
                                         ),
                                 ),
@@ -491,6 +569,7 @@ pub fn render_sidebar(
                                 .child(
                                     div()
                                         .id(format!("more-folder-{fid}"))
+                                        .relative()
                                         .w(rem(18.))
                                         .h(rem(18.))
                                         .rounded(rem(5.))
@@ -517,13 +596,25 @@ pub fn render_sidebar(
                                                         if *hovered { 1.0 } else { 0.0 },
                                                         cx,
                                                     );
+                                                    if *hovered {
+                                                        r.set_toolbar_tooltip_hover(
+                                                            Some(f_more_key.clone()),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        r.clear_toolbar_tooltip_hover(
+                                                            &f_more_key, cx,
+                                                        );
+                                                    }
                                                 });
                                             }
                                         })
                                         .on_mouse_down(MouseButton::Left, {
                                             let root = root.clone();
+                                            let f_more_key = f_more_key.clone();
                                             move |ev, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
+                                                    r.dismiss_toolbar_tooltip(&f_more_key, cx);
                                                     r.toggle_sidebar_item_menu(
                                                         SidebarMenuTarget::Folder(fid),
                                                         ev.position.x.as_f32(),
@@ -544,6 +635,18 @@ pub fn render_sidebar(
                                                     t_copy.text_primary,
                                                     f_more_fade,
                                                 ))),
+                                        )
+                                        .when(
+                                            tooltip_display == Some(f_more_key.as_str())
+                                                && tooltip_progress > 0.005,
+                                            |el| {
+                                                el.child(render_anchored_tooltip(
+                                                    "Folder Options",
+                                                    None,
+                                                    tooltip_progress,
+                                                    &t_copy,
+                                                ))
+                                            },
                                         ),
                                 )
                         }))

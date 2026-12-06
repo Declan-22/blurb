@@ -44,6 +44,7 @@ pub struct FolderRecord {
     pub name: String,
     pub icon: String,
     pub color: u32,
+    pub description: String,
 }
 
 #[derive(Clone, Debug)]
@@ -132,11 +133,12 @@ impl Store {
                  description TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS folders (
-                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                 space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
-                 name     TEXT NOT NULL,
-                 icon     TEXT NOT NULL DEFAULT 'folder',
-                 color    INTEGER NOT NULL DEFAULT 0
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 space_id    INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 name        TEXT NOT NULL,
+                 icon        TEXT NOT NULL DEFAULT 'folder',
+                 color       INTEGER NOT NULL DEFAULT 0,
+                 description TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS meetings (
                  id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -166,6 +168,12 @@ impl Store {
         )
         .expect("init blurb db");
 
+        // Idempotent migration for existing databases created before `folders.description`.
+        let _ = conn.execute(
+            "ALTER TABLE folders ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
         let store = Self { conn };
         store.seed_if_empty();
         store
@@ -194,9 +202,9 @@ impl Store {
             "Local AI architecture, audio capture, and release planning.",
         );
 
-        let physics_id = self.create_folder(my_notes_id, "AP Physics", "flask", 0x5d8758ff);
-        let work_id = self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff);
-        let _eng_id = self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff);
+        let physics_id = self.create_folder(my_notes_id, "AP Physics", "flask", 0x5d8758ff, "");
+        let work_id = self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff, "");
+        let _eng_id = self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff, "");
 
         let demo_raw = "granola ai\n\n# Tutorial\nthese are my jot down notes:\n[x] need to get start with work\n[ ] finish blurb\n[ ] go to school";
         let demo_enhanced = "# Tutorial\n- Blurb listens locally to desktop audio and your microphone without sending data to the cloud.\n- Jot short bullet points or `# Headers` during the call — Blurb keeps your headers and fleshes them out using the transcript.\n- Action items: start work tasks, finish Blurb Phase 1, and head to school.";
@@ -337,12 +345,25 @@ impl Store {
         );
     }
 
+    pub fn update_space(&self, id: i64, name: &str, icon: &str, color: u32, description: &str) {
+        let _ = self.conn.execute(
+            "UPDATE spaces SET name = ?1, icon = ?2, color = ?3, description = ?4 WHERE id = ?5",
+            rusqlite::params![name, icon, color as i64, description, id],
+        );
+    }
+
+    pub fn delete_space(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM spaces WHERE id = ?1", rusqlite::params![id]);
+    }
+
     // ---------- Folders ----------
 
     pub fn folders(&self) -> Vec<FolderRecord> {
         let Ok(mut stmt) = self
             .conn
-            .prepare("SELECT id, space_id, name, icon, color FROM folders ORDER BY id")
+            .prepare("SELECT id, space_id, name, icon, color, description FROM folders ORDER BY id")
         else {
             return Vec::new();
         };
@@ -354,6 +375,7 @@ impl Store {
                 name: r.get(2)?,
                 icon: r.get(3)?,
                 color: color as u32,
+                description: r.get(5)?,
             })
         });
         match rows {
@@ -362,10 +384,17 @@ impl Store {
         }
     }
 
-    pub fn create_folder(&self, space_id: i64, name: &str, icon: &str, color: u32) -> i64 {
+    pub fn create_folder(
+        &self,
+        space_id: i64,
+        name: &str,
+        icon: &str,
+        color: u32,
+        description: &str,
+    ) -> i64 {
         let _ = self.conn.execute(
-            "INSERT INTO folders (space_id, name, icon, color) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![space_id, name, icon, color as i64],
+            "INSERT INTO folders (space_id, name, icon, color, description) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![space_id, name, icon, color as i64, description],
         );
         self.conn.last_insert_rowid()
     }
@@ -375,6 +404,27 @@ impl Store {
             "UPDATE folders SET icon = ?1, color = ?2 WHERE id = ?3",
             rusqlite::params![icon, color as i64, id],
         );
+    }
+
+    pub fn update_folder(
+        &self,
+        id: i64,
+        space_id: i64,
+        name: &str,
+        icon: &str,
+        color: u32,
+        description: &str,
+    ) {
+        let _ = self.conn.execute(
+            "UPDATE folders SET space_id = ?1, name = ?2, icon = ?3, color = ?4, description = ?5 WHERE id = ?6",
+            rusqlite::params![space_id, name, icon, color as i64, description, id],
+        );
+    }
+
+    pub fn delete_folder(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM folders WHERE id = ?1", rusqlite::params![id]);
     }
 
     // ---------- Meetings ----------

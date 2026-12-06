@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use super::root::{NoteTab, RootView};
+use super::tooltip::render_anchored_tooltip;
 use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const TOP_BAR_HEIGHT: f32 = 36.0;
@@ -270,7 +271,6 @@ impl gpui::RenderOnce for TopBar {
                     div()
                         .h_full()
                         .min_w(px((self.sidebar_width - sp).max(0.)))
-                        .pt(rem(2.))
                         .pl(rem(6.))
                         .flex_shrink_0()
                         .flex()
@@ -343,7 +343,7 @@ fn render_menu_button(
 ) -> AnyElement {
     let act = animation.clamp(0., 1.);
     let k = act.max(hover_fade);
-    let bg = crate::theme::lerp_rgb(t.bg_sunken, t.bg_hover, k);
+    let bg = crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, k);
 
     div()
         .id("app-menu-button")
@@ -354,7 +354,7 @@ fn render_menu_button(
         .h(rem(TOP_BAR_BUTTON_SIZE))
         .ml(rem(2.))
         .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(rem(6.))
+        .rounded(rem(9.))
         .cursor_pointer()
         .bg(rgba(bg))
         .on_hover({
@@ -397,11 +397,10 @@ fn render_sidebar_button(
         .justify_center()
         .w(rem(TOP_BAR_BUTTON_SIZE))
         .h(rem(TOP_BAR_BUTTON_SIZE))
-        .ml(rem(2.))
         .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(rem(6.))
+        .rounded(rem(9.))
         .cursor_pointer()
-        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_hover, fade)))
+        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, fade)))
         .on_hover({
             let root = root.clone();
             move |hovered, _, cx| {
@@ -444,9 +443,9 @@ fn render_settings_button(
         .h(rem(TOP_BAR_BUTTON_SIZE))
         .ml(rem(2.))
         .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(rem(6.))
+        .rounded(rem(9.))
         .cursor_pointer()
-        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_hover, fade)))
+        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, fade)))
         .on_hover({
             let root = root.clone();
             move |hovered, _, cx| {
@@ -618,6 +617,10 @@ impl gpui::RenderOnce for TabBar {
             total_tabs_w,
             tab_widths,
             tab_viewport_width,
+            hovered_pin_tab,
+            hovered_close_tab,
+            tooltip_display,
+            tooltip_progress,
         ) = self
             .root
             .upgrade()
@@ -631,6 +634,10 @@ impl gpui::RenderOnce for TabBar {
                     s.total_tabs_width(),
                     s.tab_widths.clone(),
                     s.tab_viewport_width.clone(),
+                    s.hovered_pin_tab,
+                    s.hovered_close_tab,
+                    s.toolbar_tooltip_display,
+                    s.toolbar_tooltip_progress,
                 )
             })
             .unwrap_or_else(|| {
@@ -642,6 +649,10 @@ impl gpui::RenderOnce for TabBar {
                     0.0,
                     Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
                     Rc::new(Cell::new(0.0)),
+                    None,
+                    None,
+                    None,
+                    0.0,
                 )
             });
 
@@ -685,6 +696,21 @@ impl gpui::RenderOnce for TabBar {
         };
         let show_left_fade = scroll_offset > 1.0 || dragged_overflows_left;
         let show_right_fade = scroll_offset + 1.0 < max_scroll || dragged_overflows_right;
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let pinned_total_w: f32 = {
+            let map = tab_widths.borrow();
+            let mut sum = 0.0_f32;
+            for tab in &self.tabs {
+                if tab.pinned {
+                    sum += map.get(&tab.meeting_id).copied().unwrap_or(128.0);
+                }
+            }
+            if sum > 0.0 {
+                sum + FOLDER_RADIUS * (1.0 - self.sidebar_progress)
+            } else {
+                0.0
+            }
+        };
         let vp_width_ref = tab_viewport_width.clone();
 
         div()
@@ -738,7 +764,11 @@ impl gpui::RenderOnce for TabBar {
                     .on_mouse_move(move |event: &gpui::MouseMoveEvent, _, cx| {
                         let _ = root_for_move.update(cx, |root, cx| {
                             root.update_tab_scroll(event.position.x.as_f32(), tab_vp_w, cx);
-                            root.update_tab_reorder(event.position.x.as_f32(), cx);
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                root.update_tab_reorder(event.position.x.as_f32(), cx);
+                            } else if root.tab_reorder.is_some() {
+                                root.end_tab_reorder(cx);
+                            }
                         });
                     })
                     .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
@@ -787,20 +817,36 @@ impl gpui::RenderOnce for TabBar {
                                 } else {
                                     tab_slide_offsets.get(&tab_id).copied().unwrap_or(0.0)
                                 };
+                                // Lock pinned tabs in place so they never scroll off-screen.
+                                let pinned_lock_dx = if is_pinned { scroll_offset } else { 0.0 };
 
-                                // Strict Peeklet z-index bands:
-                                //   inactive:       10..499
-                                //   active:         500..503
-                                //   dragged:        600..603
-                                //   edge fades:     700 / 710
-                                //   solid drag gap: 750
-                                //   window ctrls:   800
+                                // Strict z-index bands (pinned tabs always sit above all unpinned tabs):
+                                //   unpinned inactive: 10..299
+                                //   unpinned active:   350..353
+                                //   pinned backdrop:   415
+                                //   pinned inactive:   420..499
+                                //   pinned active:     520..523
+                                //   dragged:           600..603
+                                //   edge fades:        700 / 710
+                                //   solid drag gap:    750
+                                //   window ctrls:      800
+                                let is_first_unpinned_active = is_active
+                                    && !is_pinned
+                                    && pinned_count > 0
+                                    && i == pinned_count
+                                    && scroll_offset < 1.0;
                                 let base_z = if is_dragging {
                                     600
-                                } else if is_active {
+                                } else if is_pinned && is_active {
+                                    520
+                                } else if is_first_unpinned_active {
                                     500
+                                } else if is_pinned {
+                                    420 + (self.tabs.len() - i).min(18) * 4
+                                } else if is_active {
+                                    350
                                 } else {
-                                    10 + (self.tabs.len() - i).min(120) * 4
+                                    10 + (self.tabs.len() - i).min(70) * 4
                                 };
                                 let tab_bg = if is_active {
                                     t.bg_canvas
@@ -828,7 +874,7 @@ impl gpui::RenderOnce for TabBar {
                                     .rounded_tl(rem(FOLDER_RADIUS))
                                     .rounded_tr(rem(FOLDER_RADIUS))
                                     .relative()
-                                    .left(px(visual_dx))
+                                    .left(px(visual_dx + pinned_lock_dx))
                                     .bg(rgba(0x00000000))
                                     .child(
                                         canvas(
@@ -855,34 +901,6 @@ impl gpui::RenderOnce for TabBar {
                                             });
                                         }
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |ev: &gpui::MouseDownEvent, _, cx| {
-                                            let _ = root.update(cx, |root, cx| {
-                                                root.close_tab_context_menu(cx);
-                                                root.begin_tab_reorder(
-                                                    tab_id,
-                                                    ev.position.x.as_f32(),
-                                                    cx,
-                                                );
-                                            });
-                                            cx.stop_propagation();
-                                        },
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        move |ev: &gpui::MouseDownEvent, _, cx| {
-                                            let _ = root_right_click.update(cx, |root, cx| {
-                                                root.open_tab_context_menu(
-                                                    tab_id,
-                                                    ev.position.x.as_f32(),
-                                                    ev.position.y.as_f32(),
-                                                    cx,
-                                                );
-                                            });
-                                            cx.stop_propagation();
-                                        },
-                                    )
                                     .child(
                                         deferred(folder_tab_shape(
                                             tab_bg,
@@ -907,7 +925,6 @@ impl gpui::RenderOnce for TabBar {
                                         ))
                                         .with_priority(base_z + 1),
                                     )
-                                    // Recording dot in the right slot when not hovered
                                     .child(
                                         deferred(
                                             div()
@@ -939,6 +956,7 @@ impl gpui::RenderOnce for TabBar {
                                             div()
                                                 .relative()
                                                 .id(format!("tab-surface-{tab_id}"))
+                                                .occlude()
                                                 .min_w(px(0.))
                                                 .flex_1()
                                                 .h_full()
@@ -946,6 +964,7 @@ impl gpui::RenderOnce for TabBar {
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
+                                                .cursor_pointer()
                                                 .pl(rem(if is_pinned {
                                                     8.0
                                                 } else {
@@ -953,6 +972,96 @@ impl gpui::RenderOnce for TabBar {
                                                 }))
                                                 .pr(rem(28.))
                                                 .when(is_pinned, |el| el.gap(rem(5.)))
+                                                .on_scroll_wheel({
+                                                    let root = root.clone();
+                                                    move |ev: &gpui::ScrollWheelEvent, _, cx| {
+                                                        let delta = match ev.delta {
+                                                            gpui::ScrollDelta::Pixels(p) => {
+                                                                let dx = p.x.as_f32();
+                                                                let dy = p.y.as_f32();
+                                                                if dx.abs() > dy.abs() {
+                                                                    -dx
+                                                                } else {
+                                                                    -dy
+                                                                }
+                                                            }
+                                                            gpui::ScrollDelta::Lines(p) => {
+                                                                if p.x.abs() > p.y.abs() {
+                                                                    -p.x * 48.0
+                                                                } else {
+                                                                    -p.y * 48.0
+                                                                }
+                                                            }
+                                                        };
+                                                        let _ = root.update(cx, |root, cx| {
+                                                            root.scroll_tabs(delta, tab_vp_w, cx);
+                                                        });
+                                                        cx.stop_propagation();
+                                                    }
+                                                })
+                                                .on_mouse_move({
+                                                    let root = root.clone();
+                                                    move |ev: &gpui::MouseMoveEvent, _, cx| {
+                                                        let _ = root.update(cx, |root, cx| {
+                                                            if root.tab_reorder.is_some() {
+                                                                if ev.pressed_button
+                                                                    == Some(MouseButton::Left)
+                                                                {
+                                                                    root.update_tab_reorder(
+                                                                        ev.position.x.as_f32(),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    root.end_tab_reorder(cx);
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    {
+                                                        let root = root.clone();
+                                                        move |ev: &gpui::MouseDownEvent, _, cx| {
+                                                            let _ = root.update(cx, |root, cx| {
+                                                                root.close_tab_context_menu(cx);
+                                                                root.begin_tab_reorder(
+                                                                    tab_id,
+                                                                    ev.position.x.as_f32(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    },
+                                                )
+                                                .on_mouse_up(
+                                                    MouseButton::Left,
+                                                    {
+                                                        let root = root.clone();
+                                                        move |_, _, cx| {
+                                                            let _ = root.update(cx, |root, cx| {
+                                                                root.end_tab_reorder(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    },
+                                                )
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    move |ev: &gpui::MouseDownEvent, _, cx| {
+                                                        let _ =
+                                                            root_right_click.update(cx, |root, cx| {
+                                                                root.open_tab_context_menu(
+                                                                    tab_id,
+                                                                    ev.position.x.as_f32(),
+                                                                    ev.position.y.as_f32(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
                                                 .on_hover({
                                                     let root = self.root.clone();
                                                     move |hovered, _, cx| {
@@ -982,62 +1091,100 @@ impl gpui::RenderOnce for TabBar {
                                                     } else {
                                                         t.bg_active
                                                     };
-                                                    el.child(
-                                                        div()
-                                                            .id(format!("tab-pin-{tab_id}"))
-                                                            .w(rem(16.))
-                                                            .min_w(rem(16.))
-                                                            .h(rem(16.))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded(rem(4.))
-                                                            .cursor_pointer()
-                                                            .bg(rgba(with_alpha(
-                                                                pin_hover_bg,
-                                                                pin_fade,
-                                                            )))
-                                                            .on_hover(move |hovered, _, cx| {
-                                                                let _ = root_pin_hover.update(
+                                                    let pin_hovered = hovered_pin_tab == Some(tab_id);
+                                                    let pin_btn = div()
+                                                        .id(format!("tab-pin-{tab_id}"))
+                                                        .w(rem(16.))
+                                                        .min_w(rem(16.))
+                                                        .h(rem(16.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(rem(4.))
+                                                        .cursor_pointer()
+                                                        .bg(rgba(with_alpha(
+                                                            pin_hover_bg,
+                                                            pin_fade,
+                                                        )))
+                                                        .on_hover(move |hovered, _, cx| {
+                                                            let _ = root_pin_hover.update(
+                                                                cx,
+                                                                |root, cx| {
+                                                                    root.animate_fade(
+                                                                        &pin_fade_key,
+                                                                        if *hovered {
+                                                                            1.0
+                                                                        } else {
+                                                                            0.0
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                    if *hovered {
+                                                                        root.hovered_pin_tab = Some(tab_id);
+                                                                        root.set_toolbar_tooltip_hover(
+                                                                            Some("tab-unpin"),
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        if root.hovered_pin_tab == Some(tab_id) {
+                                                                            root.hovered_pin_tab = None;
+                                                                        }
+                                                                        root.clear_toolbar_tooltip_hover(
+                                                                            "tab-unpin",
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            );
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, _, cx| {
+                                                                let _ = root_pin_click.update(
                                                                     cx,
                                                                     |root, cx| {
-                                                                        root.animate_fade(
-                                                                            &pin_fade_key,
-                                                                            if *hovered {
-                                                                                1.0
-                                                                            } else {
-                                                                                0.0
-                                                                            },
+                                                                        root.dismiss_toolbar_tooltip(
+                                                                            "tab-unpin",
                                                                             cx,
+                                                                        );
+                                                                        root.toggle_pin_tab(
+                                                                            tab_id, cx,
                                                                         );
                                                                     },
                                                                 );
-                                                            })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_pin_click.update(
-                                                                        cx,
-                                                                        |root, cx| {
-                                                                            root.toggle_pin_tab(
-                                                                                tab_id, cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .data(TAB_PIN_ICON)
+                                                                .w(rem(12.))
+                                                                .h(rem(12.))
+                                                                .text_color(rgba(lerp_rgb(
+                                                                    t.text_faint,
+                                                                    t.text_secondary,
+                                                                    pin_fade,
+                                                                ))),
+                                                        );
+                                                    el.child(
+                                                        div()
+                                                            .relative()
+                                                            .flex_shrink_0()
+                                                            .child(pin_btn)
+                                                            .when(
+                                                                pin_hovered
+                                                                    && tooltip_display == Some("tab-unpin")
+                                                                    && tooltip_progress > 0.005,
+                                                                |w| {
+                                                                    w.child(render_anchored_tooltip(
+                                                                        "Unpin Tab",
+                                                                        None,
+                                                                        tooltip_progress,
+                                                                        &t,
+                                                                    ))
                                                                 },
-                                                            )
-                                                            .child(
-                                                                svg()
-                                                                    .data(TAB_PIN_ICON)
-                                                                    .w(rem(12.))
-                                                                    .h(rem(12.))
-                                                                    .text_color(rgba(lerp_rgb(
-                                                                        t.text_faint,
-                                                                        t.text_secondary,
-                                                                        pin_fade,
-                                                                    ))),
                                                             ),
                                                     )
                                                 })
@@ -1069,13 +1216,18 @@ impl gpui::RenderOnce for TabBar {
                                                 )
                                                 .child({
                                                     let root = self.root.clone();
-                                                    let close_hovered = root
+                                                    let close_fade_key = format!("tab-close-{tab_id}");
+                                                    let close_fade = root
                                                         .upgrade()
-                                                        .map(|view| {
-                                                            view.read(cx).hovered_close_tab
-                                                                == Some(tab_id)
-                                                        })
-                                                        .unwrap_or(false);
+                                                        .map(|r| r.read(cx).fade(&close_fade_key))
+                                                        .unwrap_or(0.0);
+                                                    let close_hover_bg = if is_active {
+                                                        t.bg_hover
+                                                    } else {
+                                                        t.bg_active
+                                                    };
+                                                    let close_hovered_this =
+                                                        hovered_close_tab == Some(tab_id);
                                                     div()
                                                         .absolute()
                                                         .right(rem(4.))
@@ -1088,6 +1240,7 @@ impl gpui::RenderOnce for TabBar {
                                                         .justify_center()
                                                         .child(
                                                             div()
+                                                                .relative()
                                                                 .id(format!("tab-close-{tab_id}"))
                                                                 .w(rem(16.))
                                                                 .min_w(rem(16.))
@@ -1096,19 +1249,42 @@ impl gpui::RenderOnce for TabBar {
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .rounded(rem(4.))
-                                                                .when(close_hovered, |button| {
-                                                                    button.bg(rgba(t.bg_hover))
-                                                                })
+                                                                .cursor_pointer()
+                                                                .bg(rgba(with_alpha(
+                                                                    close_hover_bg,
+                                                                    close_fade,
+                                                                )))
                                                                 .on_hover({
                                                                     let root = root.clone();
+                                                                    let close_fade_key =
+                                                                        close_fade_key.clone();
                                                                     move |hovered, _, cx| {
                                                                         let _ = root.update(
                                                                             cx,
                                                                             |root, cx| {
+                                                                                root.animate_fade(
+                                                                                    &close_fade_key,
+                                                                                    if *hovered {
+                                                                                        1.0
+                                                                                    } else {
+                                                                                        0.0
+                                                                                    },
+                                                                                    cx,
+                                                                                );
                                                                                 if *hovered {
                                                                                     root.hovered_close_tab = Some(tab_id);
-                                                                                } else if root.hovered_close_tab == Some(tab_id) {
-                                                                                    root.hovered_close_tab = None;
+                                                                                    root.set_toolbar_tooltip_hover(
+                                                                                        Some("tab-close"),
+                                                                                        cx,
+                                                                                    );
+                                                                                } else {
+                                                                                    if root.hovered_close_tab == Some(tab_id) {
+                                                                                        root.hovered_close_tab = None;
+                                                                                    }
+                                                                                    root.clear_toolbar_tooltip_hover(
+                                                                                        "tab-close",
+                                                                                        cx,
+                                                                                    );
                                                                                 }
                                                                                 cx.notify();
                                                                             },
@@ -1121,6 +1297,10 @@ impl gpui::RenderOnce for TabBar {
                                                                         let _ = root.update(
                                                                             cx,
                                                                             |root, cx| {
+                                                                                root.dismiss_toolbar_tooltip(
+                                                                                    "tab-close",
+                                                                                    cx,
+                                                                                );
                                                                                 root.close_tab_by_id(
                                                                                     tab_id, cx,
                                                                                 );
@@ -1134,13 +1314,24 @@ impl gpui::RenderOnce for TabBar {
                                                                         .data(TAB_CLOSE_ICON)
                                                                         .w(rem(12.))
                                                                         .h(rem(12.))
-                                                                        .text_color(rgba(
-                                                                            if close_hovered {
-                                                                                t.text_primary
-                                                                            } else {
-                                                                                t.text_secondary
-                                                                            },
-                                                                        )),
+                                                                        .text_color(rgba(lerp_rgb(
+                                                                            t.text_secondary,
+                                                                            t.text_primary,
+                                                                            close_fade,
+                                                                        ))),
+                                                                )
+                                                                .when(
+                                                                    close_hovered_this
+                                                                        && tooltip_display == Some("tab-close")
+                                                                        && tooltip_progress > 0.005,
+                                                                    |w| {
+                                                                        w.child(render_anchored_tooltip(
+                                                                            "Close Tab",
+                                                                            Some("Ctrl+W"),
+                                                                            tooltip_progress,
+                                                                            &t,
+                                                                        ))
+                                                                    },
                                                                 ),
                                                         )
                                                 }),
@@ -1149,8 +1340,28 @@ impl gpui::RenderOnce for TabBar {
                                     )
                             })),
                     )
-                    // Tight left-edge gradient fade tucked directly against the divider
-                    .when(show_left_fade, |vp| {
+                    // Opaque backdrop behind locked pinned tabs — inset by FOLDER_RADIUS on
+                    // the right so it never crops an unpinned tab peeking behind the pinned
+                    // tab's rounded top-right corner.
+                    .when(pinned_total_w > FOLDER_RADIUS + 1.0 && scroll_offset > 0.5, |vp| {
+                        let mask_w = (pinned_total_w - FOLDER_RADIUS).max(0.0);
+                        vp.child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(mask_w))
+                                    .bg(rgba(t.bg_sunken))
+                                    .border_b_1()
+                                    .border_color(rgba(t.border_color)),
+                            )
+                            .with_priority(415),
+                        )
+                    })
+                    // Left-edge gradient fade ONLY when there are no pinned tabs.
+                    .when(show_left_fade && pinned_total_w <= 1.0, |vp| {
                         vp.child(
                             deferred(
                                 div()

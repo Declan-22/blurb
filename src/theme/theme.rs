@@ -1,4 +1,4 @@
-use super::color::{self, Palette};
+use super::color::{self, Palette, TagColor};
 use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 
 pub const FONT_UI: &str = "Geist";
@@ -40,6 +40,7 @@ pub struct Theme {
     pub bg_elevated: u32,
     pub bg_hover: u32,
     pub bg_active: u32,
+    pub bg_active_hover: u32,
 
     pub border_subtle: u32,
     pub border_color: u32,
@@ -59,6 +60,8 @@ pub struct Theme {
 
     pub shadow: u32,
     pub shadow_subtle: u32,
+
+    pub tag_colors: [TagColor; 10],
 }
 
 impl Theme {
@@ -69,6 +72,7 @@ impl Theme {
             bg_elevated: p.bg_elevated,
             bg_hover: p.bg_hover,
             bg_active: p.bg_active,
+            bg_active_hover: p.bg_active_hover,
 
             border_subtle: p.border_subtle,
             border_color: p.border_color,
@@ -88,7 +92,16 @@ impl Theme {
 
             shadow: p.shadow,
             shadow_subtle: p.shadow_subtle,
+
+            tag_colors: p.tag_colors,
         }
+    }
+
+    /// Resolve a stored Space/Folder color field (either index `0..10` or legacy hex)
+    /// into the active theme's `(bg, border, fg)` `TagColor`.
+    pub fn tag_color(&self, raw: u32) -> TagColor {
+        let idx = color_index_from_stored(raw);
+        self.tag_colors[idx]
     }
 
     pub fn is_dark(&self) -> bool {
@@ -140,5 +153,21 @@ impl Theme {
 
     pub fn dark() -> Self {
         Self::from_palette(color::DARK)
+    }
+}
+
+/// Maps either a modern `0..10` palette index or a legacy `0xRRGGBBAA` hex color to `0..10`.
+pub fn color_index_from_stored(raw: u32) -> usize {
+    if raw < 10 {
+        return raw as usize;
+    }
+    match raw {
+        0x5d8758ff => 5, // Sage Green
+        0x8fa300ff => 4, // Chartreuse
+        0xc87a28ff => 2, // Warm Orange
+        0xb95954ff => 1, // Coral Red
+        0x5377a6ff => 7, // Steel Blue
+        0x8661a8ff => 8, // Soft Violet
+        _ => 0,          // Neutral Gray
     }
 }

@@ -2,10 +2,11 @@ pub mod color;
 pub mod state;
 pub mod theme;
 
+pub use color::TagColor;
 pub use state::{active, init, mode, toggle};
 pub use theme::{
     FONT_MONO, FONT_SERIF, FONT_UI, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, Theme, ThemeMode,
-    WEIGHT_MEDIUM, lerp_rgb, with_alpha,
+    WEIGHT_MEDIUM, color_index_from_stored, lerp_rgb, with_alpha,
 };
 
 /// Convert a design-time pixel value (at 100% UI scale, where 1rem = 16px)

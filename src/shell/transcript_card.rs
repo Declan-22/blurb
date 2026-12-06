@@ -28,6 +28,7 @@ pub fn render_transcript_overlay(
     tooltip_progress: f32,
     search_query: &str,
     search_open: bool,
+    search_caret_visible: bool,
 ) -> AnyElement {
     let p = progress.clamp(0.0, 1.0);
     // Smooth cubic ease-in-out curve for size morphing
@@ -217,11 +218,10 @@ pub fn render_transcript_overlay(
                             .opacity(card_opacity)
                             .flex()
                             .flex_col()
-                            // Card header
+                            // Card header: symmetric 6px x & y padding; button radius = 14 - 6 = 8px
                             .child(
                                 div()
-                                    .h(rem(36.))
-                                    .px(rem(12.))
+                                    .p(rem(6.))
                                     .flex_shrink_0()
                                     .flex()
                                     .flex_row()
@@ -236,9 +236,9 @@ pub fn render_transcript_overlay(
                                             .child(
                                                 div()
                                                     .id("transcript-search-btn")
-                                                    .w(rem(24.))
-                                                    .h(rem(24.))
-                                                    .rounded(rem(6.))
+                                                    .w(rem(26.))
+                                                    .h(rem(26.))
+                                                    .rounded(rem(8.))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -265,11 +265,14 @@ pub fn render_transcript_overlay(
                                                 el.child(
                                                     div()
                                                         .px(rem(8.))
-                                                        .py(rem(2.))
-                                                        .rounded(rem(6.))
+                                                        .py(rem(3.))
+                                                        .rounded(rem(7.))
                                                         .bg(rgba(t.bg_sunken))
                                                         .border_1()
                                                         .border_color(rgba(t.border_color))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
                                                         .font_family(FONT_UI)
                                                         .text_size(rem(12.))
                                                         .text_color(rgba(
@@ -283,16 +286,28 @@ pub fn render_transcript_overlay(
                                                             "Type to filter transcript…".to_string()
                                                         } else {
                                                             search_query.to_string()
-                                                        }),
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .ml(px(1.))
+                                                                .w(px(1.))
+                                                                .h(rem(13.))
+                                                                .bg(rgba(t.text_primary))
+                                                                .opacity(if search_caret_visible {
+                                                                    1.0
+                                                                } else {
+                                                                    0.0
+                                                                }),
+                                                        ),
                                                 )
                                             }),
                                     )
                                     .child(
                                         div()
                                             .id("transcript-minimize-btn")
-                                            .w(rem(24.))
-                                            .h(rem(24.))
-                                            .rounded(rem(6.))
+                                            .w(rem(26.))
+                                            .h(rem(26.))
+                                            .rounded(rem(8.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -328,15 +343,6 @@ pub fn render_transcript_overlay(
                                     .flex()
                                     .flex_col()
                                     .gap(rem(7.))
-                                    .child(
-                                        div()
-                                            .pb(rem(4.))
-                                            .text_center()
-                                            .font_family(FONT_UI)
-                                            .text_size(rem(11.))
-                                            .text_color(rgba(t.text_muted))
-                                            .child("100% local transcription · Always get consent when transcribing others."),
-                                    )
                                     .when(filtered.is_empty(), |el| {
                                         el.child(
                                             div()

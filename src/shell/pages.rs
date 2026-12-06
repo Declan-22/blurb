@@ -7,11 +7,9 @@ use chrono::{Datelike, Duration, Local, TimeZone};
 use gpui::{AnyElement, FontWeight, MouseButton, WeakEntity, div, prelude::*, px, rgba, svg};
 
 use super::root::RootView;
-use crate::icons::{
-    CUSTOM_ICON_COLORS, CUSTOM_ICON_KEYS, ICON_CPU, ICON_NOTE, ICON_PLUS, icon_by_name,
-};
+use crate::icons::{FILLED_ICONS, ICON_CHECK, ICON_NOTE, ICON_PLUS, icon_by_name};
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
-use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI, Theme, rem, with_alpha};
+use crate::theme::{FONT_SERIF, FONT_UI, Theme, color_index_from_stored, rem};
 
 fn date_bucket_label(timestamp_secs: i64) -> String {
     let today = Local::now().date_naive();
@@ -85,12 +83,7 @@ pub fn render_collection_page(
             // Home has NO header, NO icon, NO subtitle — literally just the compact notes list.
         }
         CollectionKind::Folder(fl, space_name) => {
-            // Granola Folder layout: left-aligned icon + serif title, subtle description, [Notes] + [+ Add notes] bar.
-            let icon_color = if fl.color == 0 {
-                t.text_secondary
-            } else {
-                fl.color
-            };
+            let tag = t.tag_color(fl.color);
             inner = inner
                 .child(
                     div()
@@ -105,12 +98,14 @@ pub fn render_collection_page(
                                 .w(rem(32.))
                                 .h(rem(32.))
                                 .rounded(rem(8.))
-                                .bg(rgba(with_alpha(icon_color, 0.16)))
+                                .bg(rgba(tag.bg))
+                                .border_1()
+                                .border_color(rgba(tag.border))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgba(with_alpha(icon_color, 0.24))))
+                                .hover(|s| s.border_color(rgba(t.border_strong)))
                                 .on_mouse_down(MouseButton::Left, {
                                     let root = root.clone();
                                     move |_, _, cx| {
@@ -123,7 +118,7 @@ pub fn render_collection_page(
                                         .data(icon_by_name(&fl.icon))
                                         .w(rem(17.))
                                         .h(rem(17.))
-                                        .text_color(rgba(icon_color)),
+                                        .text_color(rgba(tag.fg)),
                                 ),
                         )
                         .child(
@@ -151,16 +146,16 @@ pub fn render_collection_page(
                         .font_family(FONT_UI)
                         .text_size(rem(13.))
                         .text_color(rgba(t.text_muted))
-                        .child(format!("Add description · {space_name}")),
+                        .child(if fl.description.trim().is_empty() {
+                            format!("Add description · {space_name}")
+                        } else {
+                            format!("{} · {space_name}", fl.description)
+                        }),
                 )
                 .child(render_notes_action_bar(t, root.clone(), "+ Add notes"));
         }
         CollectionKind::Space(sp, folder_count) => {
-            let icon_color = if sp.color == 0 {
-                t.text_secondary
-            } else {
-                sp.color
-            };
+            let tag = t.tag_color(sp.color);
             inner = inner
                 .items_center()
                 .child(
@@ -169,9 +164,9 @@ pub fn render_collection_page(
                         .w(rem(34.))
                         .h(rem(34.))
                         .rounded(rem(9.))
-                        .bg(rgba(with_alpha(icon_color, 0.15)))
+                        .bg(rgba(tag.bg))
                         .border_1()
-                        .border_color(rgba(t.border_color))
+                        .border_color(rgba(tag.border))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -189,7 +184,7 @@ pub fn render_collection_page(
                                 .data(icon_by_name(&sp.icon))
                                 .w(rem(17.))
                                 .h(rem(17.))
-                                .text_color(rgba(icon_color)),
+                                .text_color(rgba(tag.fg)),
                         ),
                 )
                 .when(icon_picker_open, |el| {
@@ -469,90 +464,117 @@ fn render_icon_customizer(
 ) -> AnyElement {
     let t_copy = *t;
     let cur_icon_owned = cur_icon.to_string();
+    let cur_idx = color_index_from_stored(cur_color);
+    let active_tag = t.tag_colors[cur_idx];
 
     div()
         .mt(rem(10.))
-        .p(rem(8.))
-        .rounded(rem(10.))
+        .w(rem(312.))
+        .p(rem(10.))
+        .rounded(rem(12.))
         .bg(rgba(t.bg_canvas))
         .border_1()
         .border_color(rgba(t.border_color))
         .shadow(vec![t.shadow_lg()])
         .flex()
         .flex_col()
-        .gap(rem(8.))
+        .gap(rem(10.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
-                .gap(rem(4.))
-                .children(CUSTOM_ICON_KEYS.iter().map(|(key, _)| {
-                    let key_s = (*key).to_string();
-                    let active = cur_icon_owned == *key;
+                .justify_between()
+                .children((0..10).map(|idx| {
+                    let tc = t_copy.tag_colors[idx];
+                    let icon_keep = cur_icon_owned.clone();
+                    let selected = cur_idx == idx;
+                    let root = root.clone();
                     div()
-                        .id(format!("pick-icon-{key}"))
-                        .w(rem(26.))
-                        .h(rem(26.))
-                        .rounded(rem(6.))
+                        .id(format!("pick-col-{idx}"))
+                        .w(rem(22.))
+                        .h(rem(22.))
+                        .rounded(rem(99.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .bg(rgba(if active {
-                            t_copy.bg_active
-                        } else {
-                            0x00000000
-                        }))
-                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                        .on_mouse_down(MouseButton::Left, {
-                            let root = root.clone();
-                            move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| {
-                                    r.set_custom_icon(is_space, entity_id, &key_s, cur_color, cx)
-                                });
-                                cx.stop_propagation();
-                            }
-                        })
-                        .child(
-                            svg()
-                                .data(icon_by_name(key))
-                                .w(rem(15.))
-                                .h(rem(15.))
-                                .text_color(rgba(if cur_color == 0 {
-                                    t_copy.text_primary
-                                } else {
-                                    cur_color
-                                })),
-                        )
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(rem(6.))
-                .children(CUSTOM_ICON_COLORS.iter().copied().map(|col| {
-                    let icon_keep = cur_icon_owned.clone();
-                    let selected = cur_color == col;
-                    div()
-                        .id(format!("pick-col-{col:x}"))
-                        .w(rem(16.))
-                        .h(rem(16.))
-                        .rounded(rem(99.))
-                        .bg(rgba(col))
-                        .cursor_pointer()
                         .when(selected, |el| {
                             el.border_2().border_color(rgba(t_copy.text_primary))
                         })
-                        .on_mouse_down(MouseButton::Left, {
-                            let root = root.clone();
-                            move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| {
-                                    r.set_custom_icon(is_space, entity_id, &icon_keep, col, cx)
-                                });
-                                cx.stop_propagation();
-                            }
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| {
+                                r.set_custom_icon(is_space, entity_id, &icon_keep, idx as u32, cx)
+                            });
+                            cx.stop_propagation();
                         })
+                        .child(
+                            div()
+                                .w(rem(16.))
+                                .h(rem(16.))
+                                .rounded(rem(99.))
+                                .bg(rgba(tc.fg)),
+                        )
+                })),
+        )
+        .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(rem(2.))
+                .children(FILLED_ICONS.chunks(10).enumerate().map(|(row_i, row)| {
+                    div()
+                        .id(format!("cust-row-{row_i}"))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .children(row.iter().map(|(key, svg_bytes)| {
+                            let key_s = (*key).to_string();
+                            let active = cur_icon_owned == *key;
+                            let root = root.clone();
+                            div()
+                                .id(format!("pick-icon-{key}"))
+                                .w(rem(27.))
+                                .h(rem(27.))
+                                .rounded(rem(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(rgba(if active {
+                                    active_tag.bg
+                                } else {
+                                    0x00000000
+                                }))
+                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.set_custom_icon(
+                                            is_space,
+                                            entity_id,
+                                            &key_s,
+                                            cur_idx as u32,
+                                            cx,
+                                        )
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    svg()
+                                        .data(*svg_bytes)
+                                        .w(rem(15.))
+                                        .h(rem(15.))
+                                        .text_color(rgba(if active {
+                                            active_tag.fg
+                                        } else {
+                                            t_copy.text_secondary
+                                        })),
+                                )
+                        }))
                 })),
         )
         .into_any_element()
@@ -567,36 +589,36 @@ pub fn render_models_page(
     let asr_options = [
         (
             "moonshine-base",
-            "Moonshine Base (ONNX)",
-            "~140 MB RAM · MIT · DirectML / CoreML GPU",
-            "Ultra-fast on short VAD speech chunks. Recommended for lowest recording RAM.",
+            "Moonshine Base",
+            "~140 MB · ONNX · DirectML / CoreML",
+            "Fast on short speech chunks with the lowest recording footprint.",
         ),
         (
             "whisper-base-en",
-            "Whisper base.en (whisper.cpp)",
-            "~180 MB RAM · MIT · Vulkan / Metal GPU",
-            "Battle-tested accuracy and punctuation via transcribe-rs whisper-cpp.",
+            "Whisper base.en",
+            "~180 MB · whisper.cpp · Vulkan / Metal",
+            "Balanced English accuracy and punctuation via transcribe-rs.",
         ),
         (
             "parakeet-tdt-0.6b",
-            "Parakeet TDT 0.6B v2 (INT8 ONNX)",
-            "~400 MB RAM · Apache 2.0 · DirectML / CoreML GPU",
-            "Top-tier English transcription accuracy with fast streaming chunks.",
+            "Parakeet TDT 0.6B v2",
+            "~400 MB · INT8 ONNX · DirectML / CoreML",
+            "Highest English transcription accuracy.",
         ),
     ];
 
     let llm_options = [
         (
             "qwen3-0.6b-q4",
-            "Qwen3-0.6B (Q4_K_M · /no_think)",
-            "~400 MB file · ~600 MB peak RSS · Apache 2.0",
-            "Strict <800 MB peak default. Unloads immediately after 3–5s enhancement.",
+            "Qwen3 0.6B",
+            "~400 MB · Q4_K_M · Apache 2.0",
+            "Stays under 800 MB peak during enhancement, then unloads immediately.",
         ),
         (
             "qwen2.5-1.5b-q4",
-            "Qwen2.5-1.5B-Instruct (Q4_K_M)",
-            "~980 MB file · ~1.1 GB 5s burst · Apache 2.0",
-            "Optional higher-quality burst profile for 16–32 GB machines; drops back under 100 MB when done.",
+            "Qwen2.5 1.5B Instruct",
+            "~980 MB · Q4_K_M · Apache 2.0",
+            "Higher quality burst (~1.1 GB for ~5s), then drops back under 100 MB.",
         ),
     ];
 
@@ -610,37 +632,19 @@ pub fn render_models_page(
         .flex_col()
         .items_center()
         .px(rem(32.))
-        .py(rem(36.))
+        .py(rem(32.))
         .child(
             div()
                 .w_full()
-                .max_w(rem(680.))
+                .max_w(rem(640.))
                 .flex()
                 .flex_col()
-                .gap(rem(22.))
+                .gap(rem(24.))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(rem(10.))
-                        .child(
-                            div()
-                                .w(rem(32.))
-                                .h(rem(32.))
-                                .rounded(rem(8.))
-                                .bg(rgba(with_alpha(t.accent, 0.22)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    svg()
-                                        .data(ICON_CPU)
-                                        .w(rem(17.))
-                                        .h(rem(17.))
-                                        .text_color(rgba(t.text_primary)),
-                                ),
-                        )
+                        .flex_col()
+                        .gap(rem(4.))
                         .child(
                             div()
                                 .font_family(FONT_SERIF)
@@ -648,188 +652,162 @@ pub fn render_models_page(
                                 .text_size(rem(26.))
                                 .text_color(rgba(t.text_primary))
                                 .child("Models"),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(13.))
+                                .text_color(rgba(t.text_muted))
+                                .child("Models run locally and unload automatically when idle."),
                         ),
                 )
-                .child(
-                    div()
-                        .p(rem(12.))
-                        .rounded(rem(10.))
-                        .bg(rgba(t.bg_elevated))
-                        .border_1()
-                        .border_color(rgba(t.border_color))
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .child(render_stat_pill(t, "Idle App", "<100 MB"))
-                        .child(render_stat_pill(t, "Recording (ASR)", "~180–320 MB"))
-                        .child(render_stat_pill(t, "Enhancing (LLM)", "<800 MB peak"))
-                        .child(render_stat_pill(t, "Network", "0 packets")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(6.))
-                        .child(
-                            div()
-                                .font_family(FONT_UI)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(rem(13.))
-                                .text_color(rgba(t.text_primary))
-                                .child("Transcription Engine (transcribe-rs)"),
-                        )
-                        .children(asr_options.iter().map(|(id, name, meta, desc)| {
-                            render_model_card(
-                                t,
-                                root.clone(),
-                                true,
-                                id,
-                                name,
-                                meta,
-                                desc,
-                                selected_asr == *id,
-                            )
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(6.))
-                        .child(
-                            div()
-                                .font_family(FONT_UI)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(rem(13.))
-                                .text_color(rgba(t.text_primary))
-                                .child("Note Enhancement Model (llama-cpp-2)"),
-                        )
-                        .children(llm_options.iter().map(|(id, name, meta, desc)| {
-                            render_model_card(
-                                t,
-                                root.clone(),
-                                false,
-                                id,
-                                name,
-                                meta,
-                                desc,
-                                selected_llm == *id,
-                            )
-                        })),
-                ),
+                .child(render_model_section(
+                    t,
+                    root.clone(),
+                    "Transcription",
+                    true,
+                    &asr_options,
+                    selected_asr,
+                ))
+                .child(render_model_section(
+                    t,
+                    root,
+                    "Note Enhancement",
+                    false,
+                    &llm_options,
+                    selected_llm,
+                )),
         )
         .into_any_element()
 }
 
-fn render_stat_pill(t: &Theme, label: &'static str, value: &'static str) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(rem(2.))
-        .child(
-            div()
-                .font_family(FONT_UI)
-                .text_size(rem(11.))
-                .text_color(rgba(t.text_muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .font_family(FONT_MONO)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(rem(13.))
-                .text_color(rgba(t.text_primary))
-                .child(value),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_model_card(
+fn render_model_section(
     t: &Theme,
     root: WeakEntity<RootView>,
+    title: &'static str,
     is_asr: bool,
-    id: &'static str,
-    name: &'static str,
-    meta: &'static str,
-    desc: &'static str,
-    selected: bool,
+    options: &[(&'static str, &'static str, &'static str, &'static str)],
+    selected_id: &str,
 ) -> AnyElement {
+    let t_copy = *t;
+    let count = options.len();
+
     div()
-        .id(format!("model-card-{id}"))
-        .p(rem(12.))
-        .rounded(rem(10.))
-        .bg(rgba(if selected {
-            t.bg_elevated
-        } else {
-            t.bg_sunken
-        }))
-        .border_1()
-        .border_color(rgba(if selected {
-            t.accent
-        } else {
-            t.border_color
-        }))
-        .cursor_pointer()
-        .hover(|s| s.border_color(rgba(t.border_strong)))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            let _ = root.update(cx, |r, cx| {
-                if is_asr {
-                    r.set_selected_asr(id, cx);
-                } else {
-                    r.set_selected_llm(id, cx);
-                }
-            });
-            cx.stop_propagation();
-        })
         .flex()
         .flex_col()
-        .gap(rem(3.))
+        .gap(rem(6.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(rem(13.5))
-                        .text_color(rgba(t.text_primary))
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .px(rem(8.))
-                        .py(rem(2.))
-                        .rounded(rem(8.))
-                        .bg(rgba(if selected {
-                            with_alpha(t.accent, 0.28)
-                        } else {
-                            t.bg_hover
-                        }))
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(rem(11.))
-                        .text_color(rgba(t.text_primary))
-                        .child(if selected { "Selected" } else { "Select" }),
-                ),
-        )
-        .child(
-            div()
-                .font_family(FONT_MONO)
-                .text_size(rem(11.5))
-                .text_color(rgba(t.text_secondary))
-                .child(meta),
-        )
-        .child(
-            div()
-                .mt(rem(1.))
+                .px(rem(4.))
                 .font_family(FONT_UI)
-                .text_size(rem(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rem(12.))
                 .text_color(rgba(t.text_muted))
-                .child(desc),
+                .child(title),
+        )
+        .child(
+            div()
+                .w_full()
+                .rounded(rem(12.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(options.iter().enumerate().map(|(i, (id, name, meta, desc))| {
+                    let selected = selected_id == *id;
+                    let is_last = i + 1 == count;
+                    let id_str = *id;
+                    let root = root.clone();
+
+                    div()
+                        .id(format!("model-row-{id_str}"))
+                        .px(rem(14.))
+                        .py(rem(11.))
+                        .when(i == 0, |el| el.rounded_t(rem(11.)))
+                        .when(is_last, |el| el.rounded_b(rem(11.)))
+                        .when(!is_last, |el| {
+                            el.border_b_1().border_color(rgba(t_copy.border_color))
+                        })
+                        .bg(rgba(if selected {
+                            t_copy.bg_sunken
+                        } else {
+                            t_copy.bg_elevated
+                        }))
+                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| {
+                                if is_asr {
+                                    r.set_selected_asr(id_str, cx);
+                                } else {
+                                    r.set_selected_llm(id_str, cx);
+                                }
+                            });
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(rem(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(rem(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(rem(8.))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(13.5))
+                                                .text_color(rgba(t_copy.text_primary))
+                                                .child(*name),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(11.5))
+                                                .text_color(rgba(t_copy.text_muted))
+                                                .child(*meta),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .text_size(rem(12.5))
+                                        .text_color(rgba(t_copy.text_secondary))
+                                        .child(*desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(rem(20.))
+                                .h(rem(20.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |el| {
+                                    el.child(
+                                        svg()
+                                            .data(ICON_CHECK)
+                                            .w(rem(14.))
+                                            .h(rem(14.))
+                                            .text_color(rgba(t_copy.text_primary)),
+                                    )
+                                }),
+                        )
+                })),
         )
         .into_any_element()
 }

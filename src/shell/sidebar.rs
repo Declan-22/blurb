@@ -1,22 +1,48 @@
-//! Left navigation sidebar: Home, Models, and customizable Spaces -> Folders hierarchy.
+//! Left navigation sidebar: Home, Models, and customizable Spaces -> Folders hierarchy
+//! with smooth hover fades and slash-menu-styled item dropdowns (`...` or right-click).
 
-use gpui::{AnyElement, FontWeight, MouseButton, WeakEntity, div, prelude::*, px, rgba, svg};
+use std::collections::HashMap;
 
+use gpui::{
+    AnyElement, FontWeight, MouseButton, WeakEntity, Window, deferred, div, prelude::*, px, rgba,
+    svg,
+};
+
+use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
-use crate::icons::{ICON_CPU, ICON_HOME, ICON_PLUS, icon_by_name};
+use crate::icons::{
+    ICON_CPU, ICON_FOLDER_ADD, ICON_HOME, ICON_MORE_HORIZONTAL, ICON_PLUS, ICON_RENAME, ICON_TRASH,
+    icon_by_name,
+};
 use crate::persist::{FolderRecord, SpaceRecord, TabTarget};
-use crate::theme::{FONT_UI, Theme, rem};
+use crate::theme::{FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarMenuTarget {
+    Space(i64),
+    Folder(i64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarItemMenu {
+    pub target: SidebarMenuTarget,
+    pub x: f32,
+    pub y: f32,
+}
 
 pub fn render_sidebar(
     t: &Theme,
     root: WeakEntity<RootView>,
     active_target: Option<TabTarget>,
+    open_menu_target: Option<SidebarMenuTarget>,
     spaces: &[SpaceRecord],
     folders: &[FolderRecord],
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
+    let add_space_fade = fades.get("sb-add-space").copied().unwrap_or(0.0);
 
     div()
         .id("sidebar")
@@ -28,8 +54,8 @@ pub fn render_sidebar(
         .bg(rgba(t.bg_sunken))
         .border_r_1()
         .border_color(rgba(t.border_color))
-        .px(rem(8.))
-        .py(rem(10.))
+        .px(rem(4.))
+        .py(rem(8.))
         // Top nav: Home + Models
         .child(
             div()
@@ -38,11 +64,14 @@ pub fn render_sidebar(
                 .gap(rem(2.))
                 .child(render_nav_row(
                     "nav-home",
+                    "sb-nav-home",
                     "Home",
                     ICON_HOME,
                     t.text_secondary,
                     active_target == Some(TabTarget::Home),
+                    fades.get("sb-nav-home").copied().unwrap_or(0.0),
                     t,
+                    root.clone(),
                     {
                         let root = root.clone();
                         move |cx| {
@@ -52,11 +81,14 @@ pub fn render_sidebar(
                 ))
                 .child(render_nav_row(
                     "nav-models",
+                    "sb-nav-models",
                     "Models",
                     ICON_CPU,
                     t.text_secondary,
                     active_target == Some(TabTarget::Models),
+                    fades.get("sb-nav-models").copied().unwrap_or(0.0),
                     t,
+                    root.clone(),
                     {
                         let root = root.clone();
                         move |cx| {
@@ -68,9 +100,12 @@ pub fn render_sidebar(
         // Spaces header
         .child(
             div()
-                .mt(rem(18.))
+                .id("spaces-header-row")
+                .group("spaces-header-grp")
+                .mt(rem(16.))
                 .mb(rem(4.))
-                .px(rem(8.))
+                .pl(rem(6.))
+                .pr(rem(4.))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -80,24 +115,38 @@ pub fn render_sidebar(
                         .font_family(FONT_UI)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(rem(11.5))
-                        .text_color(rgba(t.text_muted))
+                        .text_color(rgba(t.text_secondary))
                         .child("Spaces"),
                 )
                 .child(
                     div()
                         .id("add-space-btn")
-                        .w(rem(20.))
-                        .h(rem(20.))
+                        .w(rem(18.))
+                        .h(rem(18.))
                         .rounded(rem(5.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .opacity(0.0)
+                        .group_hover("spaces-header-grp", |s| s.opacity(1.0))
+                        .bg(rgba(with_alpha(t.bg_active, add_space_fade)))
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "sb-add-space",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
                         .on_mouse_down(MouseButton::Left, {
                             let root = root.clone();
                             move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| r.create_space_quick(cx));
+                                let _ = root.update(cx, |r, cx| r.open_create_space_modal(cx));
                                 cx.stop_propagation();
                             }
                         })
@@ -106,7 +155,11 @@ pub fn render_sidebar(
                                 .data(ICON_PLUS)
                                 .w(rem(12.))
                                 .h(rem(12.))
-                                .text_color(rgba(t.text_muted)),
+                                .text_color(rgba(lerp_rgb(
+                                    t.text_secondary,
+                                    t.text_primary,
+                                    add_space_fade,
+                                ))),
                         ),
                 ),
         )
@@ -125,11 +178,23 @@ pub fn render_sidebar(
                     let space_folders: Vec<&FolderRecord> =
                         folders.iter().filter(|f| f.space_id == space_id).collect();
                     let is_space_active = active_target == Some(TabTarget::Space(space_id));
-                    let space_color = if space.color == 0 {
-                        t_copy.text_secondary
+                    let is_space_menu_open =
+                        open_menu_target == Some(SidebarMenuTarget::Space(space_id));
+                    let space_tag = t_copy.tag_color(space.color);
+                    let row_key = format!("sb-space-row-{space_id}");
+                    let row_fade = if is_space_active || is_space_menu_open {
+                        1.0
                     } else {
-                        space.color
+                        fades.get(&row_key).copied().unwrap_or(0.0)
                     };
+                    let more_key = format!("sb-more-space-{space_id}");
+                    let more_fade = if is_space_menu_open {
+                        1.0
+                    } else {
+                        fades.get(&more_key).copied().unwrap_or(0.0)
+                    };
+                    let add_f_key = format!("sb-add-folder-{space_id}");
+                    let add_f_fade = fades.get(&add_f_key).copied().unwrap_or(0.0);
 
                     div()
                         .flex()
@@ -139,25 +204,28 @@ pub fn render_sidebar(
                             div()
                                 .id(format!("space-row-{space_id}"))
                                 .group(format!("space-grp-{space_id}"))
-                                .h(rem(30.))
-                                .px(rem(8.))
-                                .rounded(rem(7.))
+                                .h(rem(26.))
+                                .pl(rem(5.))
+                                .pr(rem(4.))
+                                .rounded(rem(9.))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(rem(8.))
+                                .gap(rem(7.))
                                 .cursor_pointer()
-                                .bg(rgba(if is_space_active {
-                                    t_copy.bg_active
-                                } else {
-                                    0x00000000
-                                }))
-                                .hover(|s| {
-                                    s.bg(rgba(if is_space_active {
-                                        t_copy.bg_active
-                                    } else {
-                                        t_copy.bg_hover
-                                    }))
+                                .bg(rgba(with_alpha(t_copy.bg_active, row_fade)))
+                                .on_hover({
+                                    let root = root.clone();
+                                    let row_key = row_key.clone();
+                                    move |hovered, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                &row_key,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 })
                                 .on_mouse_down(MouseButton::Left, {
                                     let root = root.clone();
@@ -168,13 +236,39 @@ pub fn render_sidebar(
                                         cx.stop_propagation();
                                     }
                                 })
+                                .on_mouse_down(MouseButton::Right, {
+                                    let root = root.clone();
+                                    move |ev, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.toggle_sidebar_item_menu(
+                                                SidebarMenuTarget::Space(space_id),
+                                                ev.position.x.as_f32(),
+                                                ev.position.y.as_f32(),
+                                                cx,
+                                            );
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .child(
-                                    svg()
-                                        .data(icon_by_name(&space.icon))
-                                        .w(rem(15.))
-                                        .h(rem(15.))
+                                    div()
+                                        .w(rem(18.))
+                                        .h(rem(18.))
+                                        .rounded(rem(5.))
+                                        .bg(rgba(space_tag.bg))
+                                        .border_1()
+                                        .border_color(rgba(space_tag.border))
                                         .flex_shrink_0()
-                                        .text_color(rgba(space_color)),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .data(icon_by_name(&space.icon))
+                                                .w(rem(11.))
+                                                .h(rem(11.))
+                                                .text_color(rgba(space_tag.fg)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -184,84 +278,191 @@ pub fn render_sidebar(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .font_family(FONT_UI)
-                                        .font_weight(if is_space_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_size(rem(13.))
-                                        .text_color(rgba(t_copy.text_primary))
+                                        .text_color(rgba(t_copy.text_secondary))
                                         .child(space.name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .id(format!("add-folder-in-{space_id}"))
-                                        .w(rem(18.))
-                                        .h(rem(18.))
-                                        .rounded(rem(4.))
                                         .flex()
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
-                                        .opacity(0.0)
+                                        .gap(rem(2.))
+                                        .flex_shrink_0()
+                                        .opacity(if is_space_menu_open { 1.0 } else { 0.0 })
                                         .group_hover(format!("space-grp-{space_id}"), |s| {
                                             s.opacity(1.0)
                                         })
-                                        .hover(|s| s.bg(rgba(t_copy.bg_elevated)))
-                                        .on_mouse_down(MouseButton::Left, {
-                                            let root = root.clone();
-                                            move |_, _, cx| {
-                                                let _ = root.update(cx, |r, cx| {
-                                                    r.create_folder_quick(space_id, cx)
-                                                });
-                                                cx.stop_propagation();
-                                            }
-                                        })
+                                        // `...` options button to the left of `+`
                                         .child(
-                                            svg()
-                                                .data(ICON_PLUS)
-                                                .w(rem(11.))
-                                                .h(rem(11.))
-                                                .text_color(rgba(t_copy.text_muted)),
+                                            div()
+                                                .id(format!("more-space-{space_id}"))
+                                                .w(rem(18.))
+                                                .h(rem(18.))
+                                                .rounded(rem(5.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .bg(rgba(with_alpha(
+                                                    t_copy.bg_active_hover,
+                                                    more_fade,
+                                                )))
+                                                .on_hover({
+                                                    let root = root.clone();
+                                                    let more_key = more_key.clone();
+                                                    move |hovered, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.animate_fade(
+                                                                &more_key,
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .on_mouse_down(MouseButton::Left, {
+                                                    let root = root.clone();
+                                                    move |ev, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.toggle_sidebar_item_menu(
+                                                                SidebarMenuTarget::Space(space_id),
+                                                                ev.position.x.as_f32(),
+                                                                ev.position.y.as_f32(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                        cx.stop_propagation();
+                                                    }
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_MORE_HORIZONTAL)
+                                                        .w(rem(13.))
+                                                        .h(rem(13.))
+                                                        .text_color(rgba(lerp_rgb(
+                                                            t_copy.text_secondary,
+                                                            t_copy.text_primary,
+                                                            more_fade,
+                                                        ))),
+                                                ),
+                                        )
+                                        // `+` create folder button
+                                        .child(
+                                            div()
+                                                .id(format!("add-folder-in-{space_id}"))
+                                                .w(rem(18.))
+                                                .h(rem(18.))
+                                                .rounded(rem(5.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .bg(rgba(with_alpha(
+                                                    t_copy.bg_active_hover,
+                                                    add_f_fade,
+                                                )))
+                                                .on_hover({
+                                                    let root = root.clone();
+                                                    let add_f_key = add_f_key.clone();
+                                                    move |hovered, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.animate_fade(
+                                                                &add_f_key,
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .on_mouse_down(MouseButton::Left, {
+                                                    let root = root.clone();
+                                                    move |_, _, cx| {
+                                                        let _ = root.update(cx, |r, cx| {
+                                                            r.open_create_folder_modal(space_id, cx)
+                                                        });
+                                                        cx.stop_propagation();
+                                                    }
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_PLUS)
+                                                        .w(rem(12.))
+                                                        .h(rem(12.))
+                                                        .text_color(rgba(lerp_rgb(
+                                                            t_copy.text_secondary,
+                                                            t_copy.text_primary,
+                                                            add_f_fade,
+                                                        ))),
+                                                ),
                                         ),
                                 ),
                         )
                         .children(space_folders.into_iter().map(|folder| {
                             let fid = folder.id;
                             let is_active = active_target == Some(TabTarget::Folder(fid));
-                            let fcol = if folder.color == 0 {
-                                t_copy.text_secondary
+                            let is_folder_menu_open =
+                                open_menu_target == Some(SidebarMenuTarget::Folder(fid));
+                            let fcol = t_copy.tag_color(folder.color).fg;
+                            let f_row_key = format!("sb-folder-row-{fid}");
+                            let f_row_fade = if is_active || is_folder_menu_open {
+                                1.0
                             } else {
-                                folder.color
+                                fades.get(&f_row_key).copied().unwrap_or(0.0)
+                            };
+                            let f_more_key = format!("sb-more-folder-{fid}");
+                            let f_more_fade = if is_folder_menu_open {
+                                1.0
+                            } else {
+                                fades.get(&f_more_key).copied().unwrap_or(0.0)
                             };
 
                             div()
                                 .id(format!("folder-row-{fid}"))
-                                .h(rem(28.))
-                                .pl(rem(22.))
-                                .pr(rem(8.))
-                                .rounded(rem(7.))
+                                .group(format!("folder-grp-{fid}"))
+                                .h(rem(25.))
+                                .pl(rem(16.))
+                                .pr(rem(4.))
+                                .rounded(rem(9.))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(rem(8.))
+                                .gap(rem(7.))
                                 .cursor_pointer()
-                                .bg(rgba(if is_active {
-                                    t_copy.bg_active
-                                } else {
-                                    0x00000000
-                                }))
-                                .hover(|s| {
-                                    s.bg(rgba(if is_active {
-                                        t_copy.bg_active
-                                    } else {
-                                        t_copy.bg_hover
-                                    }))
+                                .bg(rgba(with_alpha(t_copy.bg_active, f_row_fade)))
+                                .on_hover({
+                                    let root = root.clone();
+                                    let f_row_key = f_row_key.clone();
+                                    move |hovered, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                &f_row_key,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 })
                                 .on_mouse_down(MouseButton::Left, {
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.open_or_focus(TabTarget::Folder(fid), cx)
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Right, {
+                                    let root = root.clone();
+                                    move |ev, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.toggle_sidebar_item_menu(
+                                                SidebarMenuTarget::Folder(fid),
+                                                ev.position.x.as_f32(),
+                                                ev.position.y.as_f32(),
+                                                cx,
+                                            );
                                         });
                                         cx.stop_propagation();
                                     }
@@ -282,18 +483,68 @@ pub fn render_sidebar(
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .font_family(FONT_UI)
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_size(rem(12.5))
-                                        .text_color(rgba(if is_active {
-                                            t_copy.text_primary
-                                        } else {
-                                            t_copy.text_secondary
-                                        }))
+                                        .text_color(rgba(t_copy.text_secondary))
                                         .child(folder.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("more-folder-{fid}"))
+                                        .w(rem(18.))
+                                        .h(rem(18.))
+                                        .rounded(rem(5.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .opacity(if is_folder_menu_open { 1.0 } else { 0.0 })
+                                        .group_hover(format!("folder-grp-{fid}"), |s| {
+                                            s.opacity(1.0)
+                                        })
+                                        .bg(rgba(with_alpha(
+                                            t_copy.bg_active_hover,
+                                            f_more_fade,
+                                        )))
+                                        .on_hover({
+                                            let root = root.clone();
+                                            let f_more_key = f_more_key.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        &f_more_key,
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |ev, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_sidebar_item_menu(
+                                                        SidebarMenuTarget::Folder(fid),
+                                                        ev.position.x.as_f32(),
+                                                        ev.position.y.as_f32(),
+                                                        cx,
+                                                    );
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_MORE_HORIZONTAL)
+                                                .w(rem(13.))
+                                                .h(rem(13.))
+                                                .text_color(rgba(lerp_rgb(
+                                                    t_copy.text_secondary,
+                                                    t_copy.text_primary,
+                                                    f_more_fade,
+                                                ))),
+                                        ),
                                 )
                         }))
                 })),
@@ -301,30 +552,279 @@ pub fn render_sidebar(
         .into_any_element()
 }
 
+/// Slash-menu-styled dropdown for Space (Create folder, Rename, Delete space)
+/// and Folder (Rename, Delete folder) items, opened via `...` or right-click.
+pub fn render_sidebar_item_menu(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    menu: SidebarItemMenu,
+    progress: f32,
+    fades: &HashMap<String, f32>,
+    window: &Window,
+) -> AnyElement {
+    let t_copy = *t;
+    let opacity = progress.clamp(0.0, 1.0);
+    let menu_w = 172.0_f32;
+    let item_count = match menu.target {
+        SidebarMenuTarget::Space(_) => 3.0,
+        SidebarMenuTarget::Folder(_) => 2.0,
+    };
+    let menu_h = item_count * ENTRY_HEIGHT + (item_count - 1.0) * 2.0 + PANEL_PADDING_Y * 2.0 + 4.0;
+    let vp = window.viewport_size();
+    let max_x = (vp.width.as_f32() - menu_w - 8.0).max(8.0);
+    let max_y = (vp.height.as_f32() - menu_h - 8.0).max(8.0);
+    let left = menu.x.clamp(8.0, max_x);
+    let top = menu.y.clamp(8.0, max_y);
+
+    let create_fade = fades.get("sb-menu-create-folder").copied().unwrap_or(0.0);
+    let rename_fade = fades.get("sb-menu-rename").copied().unwrap_or(0.0);
+    let delete_fade = fades.get("sb-menu-delete").copied().unwrap_or(0.0);
+    let delete_red = t.error;
+    let delete_hover_bg = t.tag_colors[1].bg;
+
+    let mut panel = div()
+        .id("sidebar-item-menu")
+        .occlude()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(rem(menu_w))
+        .px(rem(PANEL_PADDING_X))
+        .py(rem(PANEL_PADDING_Y))
+        .gap(rem(2.))
+        .rounded(rem(10.))
+        .bg(rgba(t.bg_canvas))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .shadow(vec![t.shadow_lg()])
+        .opacity(opacity)
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+    if let SidebarMenuTarget::Space(space_id) = menu.target {
+        panel = panel.child(
+            div()
+                .id("sb-menu-create-folder")
+                .h(rem(ENTRY_HEIGHT))
+                .px(rem(6.))
+                .rounded(rem(8.))
+                .cursor_pointer()
+                .bg(rgba(with_alpha(t_copy.bg_hover, create_fade)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(8.))
+                .on_hover({
+                    let root = root.clone();
+                    move |hovered, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.animate_fade(
+                                "sb-menu-create-folder",
+                                if *hovered { 1.0 } else { 0.0 },
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, {
+                    let root = root.clone();
+                    move |_, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.close_sidebar_item_menu(cx);
+                            r.open_create_folder_modal(space_id, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    svg()
+                        .data(ICON_FOLDER_ADD)
+                        .w(rem(14.))
+                        .h(rem(14.))
+                        .flex_shrink_0()
+                        .text_color(rgba(t_copy.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family(FONT_UI)
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(t_copy.text_primary))
+                        .child("Create folder"),
+                ),
+        );
+    }
+
+    let delete_label = match menu.target {
+        SidebarMenuTarget::Space(_) => "Delete space",
+        SidebarMenuTarget::Folder(_) => "Delete folder",
+    };
+
+    panel = panel
+        .child(
+            div()
+                .id("sb-menu-rename")
+                .h(rem(ENTRY_HEIGHT))
+                .px(rem(6.))
+                .rounded(rem(8.))
+                .cursor_pointer()
+                .bg(rgba(with_alpha(t_copy.bg_hover, rename_fade)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(8.))
+                .on_hover({
+                    let root = root.clone();
+                    move |hovered, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.animate_fade("sb-menu-rename", if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, {
+                    let root = root.clone();
+                    let target = menu.target;
+                    move |_, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.close_sidebar_item_menu(cx);
+                            match target {
+                                SidebarMenuTarget::Space(sid) => r.open_rename_space_modal(sid, cx),
+                                SidebarMenuTarget::Folder(fid) => {
+                                    r.open_rename_folder_modal(fid, cx)
+                                }
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    svg()
+                        .data(ICON_RENAME)
+                        .w(rem(14.))
+                        .h(rem(14.))
+                        .flex_shrink_0()
+                        .text_color(rgba(t_copy.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family(FONT_UI)
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(t_copy.text_primary))
+                        .child("Rename"),
+                ),
+        )
+        .child(
+            div()
+                .id("sb-menu-delete")
+                .h(rem(ENTRY_HEIGHT))
+                .px(rem(6.))
+                .rounded(rem(8.))
+                .cursor_pointer()
+                .bg(rgba(with_alpha(delete_hover_bg, delete_fade)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(8.))
+                .on_hover({
+                    let root = root.clone();
+                    move |hovered, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.animate_fade("sb-menu-delete", if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, {
+                    let root = root.clone();
+                    let target = menu.target;
+                    move |_, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.close_sidebar_item_menu(cx);
+                            match target {
+                                SidebarMenuTarget::Space(sid) => r.delete_space(sid, cx),
+                                SidebarMenuTarget::Folder(fid) => r.delete_folder(fid, cx),
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    svg()
+                        .data(ICON_TRASH)
+                        .w(rem(14.))
+                        .h(rem(14.))
+                        .flex_shrink_0()
+                        .text_color(rgba(delete_red)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family(FONT_UI)
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(delete_red))
+                        .child(delete_label),
+                ),
+        );
+
+    deferred(
+        div()
+            .id("sidebar-item-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, {
+                let root = root.clone();
+                move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| r.close_sidebar_item_menu(cx));
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let root = root.clone();
+                move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| r.close_sidebar_item_menu(cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(panel),
+    )
+    .with_priority(1060)
+    .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_nav_row(
     id: &'static str,
+    fade_key: &'static str,
     label: &'static str,
     icon: &'static [u8],
     icon_color: u32,
     is_active: bool,
+    hover_fade: f32,
     t: &Theme,
+    root: WeakEntity<RootView>,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> AnyElement {
-    let t_bg = if is_active { t.bg_active } else { 0x00000000 };
-    let t_hover = if is_active { t.bg_active } else { t.bg_hover };
+    let alpha = if is_active { 1.0 } else { hover_fade };
 
     div()
         .id(id)
-        .h(rem(30.))
-        .px(rem(8.))
-        .rounded(rem(7.))
+        .h(rem(26.))
+        .px(rem(6.))
+        .rounded(rem(9.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(rem(8.))
+        .gap(rem(7.))
         .cursor_pointer()
-        .bg(rgba(t_bg))
-        .hover(|s| s.bg(rgba(t_hover)))
+        .bg(rgba(with_alpha(t.bg_active, alpha)))
+        .on_hover(move |hovered, _, cx| {
+            let _ = root.update(cx, |r, cx| {
+                r.animate_fade(fade_key, if *hovered { 1.0 } else { 0.0 }, cx);
+            });
+        })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             on_click(cx);
             cx.stop_propagation();
@@ -340,13 +840,9 @@ fn render_nav_row(
         .child(
             div()
                 .font_family(FONT_UI)
-                .font_weight(if is_active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
+                .font_weight(FontWeight::NORMAL)
                 .text_size(rem(13.))
-                .text_color(rgba(t.text_primary))
+                .text_color(rgba(t.text_secondary))
                 .child(label),
         )
         .into_any_element()

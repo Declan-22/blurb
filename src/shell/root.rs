@@ -10,16 +10,25 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent,
-    Point, Render, Window, deferred, div, prelude::*, px, rgba, svg,
+    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseMoveEvent, Point, Render, Window, canvas, deferred, div, fill, point,
+    prelude::*, px, rgba, size as gpui_size, svg,
 };
 
 use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
-use super::note_editor::{NoteDoc, render_block_editor, render_enhanced_view};
+use super::modals::{
+    CreateModalField, CreateModalKind, CreateModalState, render_create_modal,
+};
+use super::note_editor::{
+    BlockKind, NoteDoc, SlashCommand, SlashMenuState, col_for_x_in_block, render_block_editor,
+    render_enhanced_view, shape_text_line,
+};
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
-use super::sidebar::{SIDEBAR_WIDTH, render_sidebar};
+use super::sidebar::{
+    SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
+};
 use super::transcript_card::render_transcript_overlay;
 use crate::icons::{ICON_CALENDAR, ICON_FOLDER, ICON_LINES, ICON_SPARK, ICON_USERS, icon_by_name};
 use crate::persist::{
@@ -72,8 +81,11 @@ pub struct RootView {
 
     // Peeklet-identical tab bar state
     pub hovered_tab: Option<i64>,
+    pub hovered_pin_tab: Option<i64>,
     pub hovered_close_tab: Option<i64>,
     pub tab_scroll_offset: f32,
+    tab_scroll_target: f32,
+    tab_scroll_animating: bool,
     tab_scroll_drag: Option<(f32, f32)>,
     pub tab_reorder: Option<TabReorderDrag>,
     pub tab_slide_offsets: HashMap<i64, f32>,
@@ -101,25 +113,42 @@ pub struct RootView {
     sidebar_animating: bool,
     folder_picker_open: bool,
     icon_picker_open: bool,
+    create_modal: Option<CreateModalState>,
+    sidebar_item_menu: Option<SidebarItemMenu>,
+    sidebar_item_menu_progress: f32,
 
     // Peeklet-identical delayed + fade-in tooltip state
     toolbar_tooltip_hover: Option<&'static str>,
-    toolbar_tooltip_display: Option<&'static str>,
+    pub toolbar_tooltip_display: Option<&'static str>,
     toolbar_tooltip_visible: Option<&'static str>,
     toolbar_tooltip_suppressed: Option<&'static str>,
     toolbar_tooltip_warm: bool,
     toolbar_tooltip_gen: u64,
     toolbar_tooltip_cool_gen: u64,
-    toolbar_tooltip_progress: f32,
+    pub toolbar_tooltip_progress: f32,
     toolbar_tooltip_animating: bool,
 
     // Active meeting state
     active_meeting_id: Option<i64>,
     note_doc: NoteDoc,
+    note_selecting: bool,
+    slash_menu: Option<SlashMenuState>,
+    block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32)>>>,
+    title_cursor: usize,
+    title_anchor: Option<usize>,
+    title_selecting: bool,
+    title_origin_x: Rc<Cell<f32>>,
     undo_stack: Vec<String>,
     redo_stack: Vec<String>,
     view_mode: NoteViewMode,
+    view_mode_progress: f32,
+    view_mode_target: f32,
+    view_mode_animating: bool,
     focus_target: FocusTarget,
+    // Peeklet-identical 530ms blinking cursor state
+    caret_blink_epoch: Instant,
+    last_caret_visible: bool,
+    blink_started: bool,
     segments: Vec<TranscriptSegment>,
     transcript_expanded: bool,
     transcript_progress: f32,
@@ -180,8 +209,11 @@ impl RootView {
             active_tab: 0,
             active_page,
             hovered_tab: None,
+            hovered_pin_tab: None,
             hovered_close_tab: None,
             tab_scroll_offset: 0.0,
+            tab_scroll_target: 0.0,
+            tab_scroll_animating: false,
             tab_scroll_drag: None,
             tab_reorder: None,
             tab_slide_offsets: HashMap::new(),
@@ -204,6 +236,9 @@ impl RootView {
             sidebar_animating: false,
             folder_picker_open: false,
             icon_picker_open: false,
+            create_modal: None,
+            sidebar_item_menu: None,
+            sidebar_item_menu_progress: 0.0,
             toolbar_tooltip_hover: None,
             toolbar_tooltip_display: None,
             toolbar_tooltip_visible: None,
@@ -215,14 +250,27 @@ impl RootView {
             toolbar_tooltip_animating: false,
             active_meeting_id: None,
             note_doc: NoteDoc::from_markdown(""),
+            note_selecting: false,
+            slash_menu: None,
+            block_text_bounds: Rc::new(RefCell::new(HashMap::new())),
+            title_cursor: 0,
+            title_anchor: None,
+            title_selecting: false,
+            title_origin_x: Rc::new(Cell::new(0.0)),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             view_mode: NoteViewMode::MyNotes,
+            view_mode_progress: 0.0,
+            view_mode_target: 0.0,
+            view_mode_animating: false,
             focus_target: FocusTarget::Notes,
+            caret_blink_epoch: Instant::now(),
+            last_caret_visible: true,
+            blink_started: false,
             segments: Vec::new(),
-            transcript_expanded: true,
-            transcript_progress: 1.0,
-            transcript_target: 1.0,
+            transcript_expanded: false,
+            transcript_progress: 0.0,
+            transcript_target: 0.0,
             transcript_animating: false,
             recording_meeting_id: None,
             transcript_search_open: false,
@@ -239,22 +287,52 @@ impl RootView {
             .or_else(|| self.tabs.get(self.active_tab).map(|t| TabTarget::Meeting(t.meeting_id)))
     }
 
+    fn commit_placeholder_title_if_empty(&mut self) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        let needs_commit = self
+            .meetings
+            .iter()
+            .find(|m| m.id == mid)
+            .is_some_and(|m| m.title.trim().is_empty());
+        if needs_commit {
+            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                m.title = "Untitled meeting".into();
+            }
+            self.store.update_meeting_title(mid, "Untitled meeting");
+            self.sync_tab_title_for(mid, "Untitled meeting");
+            self.title_cursor = "Untitled meeting".len();
+            self.title_anchor = None;
+        }
+    }
+
     fn sync_active_meeting(&mut self) {
         let target = self.current_target();
         if let Some(TabTarget::Meeting(mid)) = target {
             if self.active_meeting_id != Some(mid) {
+                self.commit_placeholder_title_if_empty();
                 self.active_meeting_id = Some(mid);
+                self.block_text_bounds.borrow_mut().clear();
                 if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                     self.note_doc = NoteDoc::from_markdown(&m.raw_notes);
+                    self.title_cursor = m.title.chars().count();
                 } else {
                     self.note_doc = NoteDoc::from_markdown("");
+                    self.title_cursor = 0;
                 }
+                self.title_anchor = None;
+                self.title_selecting = false;
+                self.slash_menu = None;
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.clear_fades_with_prefix("chk-");
                 self.segments = self.store.segments_for_meeting(mid);
                 self.view_mode = NoteViewMode::MyNotes;
+                self.view_mode_progress = 0.0;
+                self.view_mode_target = 0.0;
                 self.focus_target = FocusTarget::Notes;
+                self.reset_caret_blink();
                 self.transcript_search_open = false;
                 self.transcript_search_query.clear();
                 self.folder_picker_open = false;
@@ -450,16 +528,91 @@ impl RootView {
     }
 
     pub fn scroll_tabs(&mut self, delta: f32, viewport_w: f32, cx: &mut Context<Self>) {
+        self.tab_scroll_animating = false;
         let max = self.max_tab_scroll(viewport_w);
         let next = (self.tab_scroll_offset + delta).clamp(0.0, max);
         if (next - self.tab_scroll_offset).abs() > 0.01 {
             self.tab_scroll_offset = next;
+            self.tab_scroll_target = next;
             cx.notify();
         }
     }
 
     pub fn begin_tab_scroll(&mut self, x: f32) {
+        self.tab_scroll_animating = false;
         self.tab_scroll_drag = Some((x, self.tab_scroll_offset));
+    }
+
+    /// Smoothly animates `tab_scroll_offset` so `tab_id` (if unpinned) lands centered
+    /// within the visible unpinned portion of `#tab-viewport`, clamped to `[0, max_scroll]`.
+    fn animate_center_tab(&mut self, tab_id: i64, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) else {
+            return;
+        };
+        if self.tabs[idx].pinned {
+            return;
+        }
+        let vp_w = self.tab_viewport_width.get();
+        if vp_w <= 1.0 {
+            return;
+        }
+        let map = self.tab_widths.borrow();
+        let mut pinned_w = 0.0_f32;
+        let mut unpinned_left = 0.0_f32;
+        for (i, t) in self.tabs.iter().enumerate() {
+            let w = map.get(&t.meeting_id).copied().unwrap_or(TAB_FALLBACK_WIDTH);
+            if t.pinned {
+                pinned_w += w;
+            } else if i < idx {
+                unpinned_left += w;
+            }
+        }
+        let tab_w = map.get(&tab_id).copied().unwrap_or(TAB_FALLBACK_WIDTH);
+        drop(map);
+
+        let visible_unpinned_w = (vp_w - pinned_w).max(80.0);
+        let tab_center = unpinned_left + tab_w * 0.5;
+        let max_scroll = self.max_tab_scroll(vp_w);
+        let target = (tab_center - visible_unpinned_w * 0.5).clamp(0.0, max_scroll);
+
+        self.tab_scroll_target = target;
+        if (self.tab_scroll_offset - target).abs() < 0.5 {
+            self.tab_scroll_offset = target;
+            return;
+        }
+        if self.tab_scroll_animating {
+            return;
+        }
+        self.tab_scroll_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        if !root.tab_scroll_animating {
+                            done = true;
+                            return;
+                        }
+                        let delta = root.tab_scroll_target - root.tab_scroll_offset;
+                        if delta.abs() < 0.5 {
+                            root.tab_scroll_offset = root.tab_scroll_target;
+                            root.tab_scroll_animating = false;
+                            done = true;
+                        } else {
+                            root.tab_scroll_offset += delta * 0.24;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn update_tab_scroll(&mut self, x: f32, viewport_w: f32, cx: &mut Context<Self>) {
@@ -498,6 +651,7 @@ impl RootView {
             self.menu_open = false;
             self.icon_picker_open = false;
             self.sync_active_meeting();
+            self.animate_center_tab(tab_id, cx);
             cx.notify();
         }
     }
@@ -1007,6 +1161,7 @@ impl RootView {
                     self.active_tab = self.tabs.len() - 1;
                     self.persist_tabs();
                 }
+                self.animate_center_tab(mid, cx);
             }
             page => {
                 self.active_page = Some(page);
@@ -1031,10 +1186,12 @@ impl RootView {
             _ => (self.spaces.first().map(|s| s.id).unwrap_or(1), None),
         };
         let now = Local::now().timestamp();
+        // Start with an empty title so "Untitled meeting" renders as faint placeholder text
+        // with the cursor at column 0 until the user types or leaves the title.
         let mid = self.store.create_meeting(
             default_space.0,
             default_space.1,
-            "Untitled meeting",
+            "",
             now,
             "Me",
             1,
@@ -1044,33 +1201,284 @@ impl RootView {
         self.meetings = self.store.meetings();
         self.open_or_focus(TabTarget::Meeting(mid), cx);
         self.focus_target = FocusTarget::Title;
+        self.title_cursor = 0;
+        self.title_anchor = None;
+        self.reset_caret_blink();
         cx.notify();
     }
 
-    pub fn create_space_quick(&mut self, cx: &mut Context<Self>) {
-        let n = self.spaces.len() + 1;
-        let sid = self.store.create_space(
-            &format!("Space {n}"),
-            "spark",
-            0x5377a6ff,
-            "Custom local space.",
-        );
-        self.spaces = self.store.spaces();
-        self.open_or_focus(TabTarget::Space(sid), cx);
+    pub fn open_create_space_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        self.create_modal = Some(CreateModalState::new_space());
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
     }
 
-    pub fn create_folder_quick(&mut self, space_id: i64, cx: &mut Context<Self>) {
-        let count = self
-            .folders
-            .iter()
-            .filter(|f| f.space_id == space_id)
-            .count()
-            + 1;
-        let fid = self
-            .store
-            .create_folder(space_id, &format!("Folder {count}"), "folder", 0x5d8758ff);
+    pub fn open_create_folder_modal(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        self.create_modal = Some(CreateModalState::new_folder(space_id));
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_rename_space_modal(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        let Some(space) = self.spaces.iter().find(|s| s.id == space_id).cloned() else {
+            return;
+        };
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        self.create_modal = Some(CreateModalState::edit_space(&space));
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_rename_folder_modal(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        let Some(folder) = self.folders.iter().find(|f| f.id == folder_id).cloned() else {
+            return;
+        };
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        self.create_modal = Some(CreateModalState::edit_folder(&folder));
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar_item_menu(
+        &mut self,
+        target: SidebarMenuTarget,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_item_menu.is_some_and(|m| m.target == target) {
+            self.close_sidebar_item_menu(cx);
+            return;
+        }
+        self.close_menu(cx);
+        self.tab_context_menu = None;
+        self.sidebar_item_menu = Some(SidebarItemMenu { target, x, y });
+        self.sidebar_item_menu_progress = 0.0;
+        // Reset item hover fades for a clean opening state
+        for key in ["sb-menu-create-folder", "sb-menu-rename", "sb-menu-delete"] {
+            self.fades.insert(key.to_string(), 0.0);
+            self.fade_targets.insert(key.to_string(), 0.0);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        if root.sidebar_item_menu.is_none() {
+                            return false;
+                        }
+                        root.sidebar_item_menu_progress +=
+                            (1.0 - root.sidebar_item_menu_progress) * 0.36;
+                        if (1.0 - root.sidebar_item_menu_progress).abs() < 0.01 {
+                            root.sidebar_item_menu_progress = 1.0;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_sidebar_item_menu(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_item_menu.take().is_some() {
+            self.sidebar_item_menu_progress = 0.0;
+            cx.notify();
+        }
+    }
+
+    pub fn delete_space(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        self.store.delete_space(space_id);
+        self.spaces = self.store.spaces();
         self.folders = self.store.folders();
-        self.open_or_focus(TabTarget::Folder(fid), cx);
+        self.meetings = self.store.meetings();
+        // Prune open tabs whose meeting was cascaded away
+        let valid_ids: std::collections::HashSet<i64> =
+            self.meetings.iter().map(|m| m.id).collect();
+        let before = self.tabs.len();
+        self.tabs.retain(|t| valid_ids.contains(&t.meeting_id));
+        if self.tabs.len() != before {
+            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.persist_tabs();
+        }
+        if matches!(self.active_page, Some(TabTarget::Space(sid)) if sid == space_id)
+            || matches!(self.active_page, Some(TabTarget::Folder(fid)) if !self.folders.iter().any(|f| f.id == fid))
+        {
+            self.active_page = Some(TabTarget::Home);
+        }
+        self.sync_active_meeting();
+        cx.notify();
+    }
+
+    pub fn delete_folder(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        self.store.delete_folder(folder_id);
+        self.folders = self.store.folders();
+        self.meetings = self.store.meetings();
+        if matches!(self.active_page, Some(TabTarget::Folder(fid)) if fid == folder_id) {
+            self.active_page = Some(TabTarget::Home);
+        }
+        cx.notify();
+    }
+
+    fn start_create_modal_fade(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(modal) = root.create_modal.as_mut() else {
+                            return false;
+                        };
+                        modal.progress += (1.0 - modal.progress) * 0.34;
+                        if (1.0 - modal.progress).abs() < 0.01 {
+                            modal.progress = 1.0;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_create_modal(&mut self, cx: &mut Context<Self>) {
+        if self.create_modal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn close_modal_popovers(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            if modal.picker_open || modal.space_dropdown_open {
+                modal.picker_open = false;
+                modal.space_dropdown_open = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn set_modal_field(&mut self, field: CreateModalField, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.focused_field = field;
+            modal.picker_open = false;
+            modal.space_dropdown_open = false;
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_modal_icon_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.picker_open = !modal.picker_open;
+            modal.space_dropdown_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_modal_space_dropdown(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.space_dropdown_open = !modal.space_dropdown_open;
+            modal.picker_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_modal_color(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.color_idx = idx.min(9);
+            cx.notify();
+        }
+    }
+
+    pub fn set_modal_icon(&mut self, icon: &str, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.icon = icon.to_string();
+            modal.picker_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_modal_space(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.kind = CreateModalKind::Folder { space_id };
+            modal.space_dropdown_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn submit_create_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.create_modal.take() else {
+            return;
+        };
+        let name = modal.name.trim();
+        if name.is_empty() {
+            self.create_modal = Some(modal);
+            return;
+        }
+        let desc = modal.description.trim();
+        let color = modal.color_idx.min(9) as u32;
+        match (modal.editing_id, modal.kind) {
+            (Some(sid), CreateModalKind::Space) => {
+                self.store.update_space(sid, name, &modal.icon, color, desc);
+                self.spaces = self.store.spaces();
+                cx.notify();
+            }
+            (Some(fid), CreateModalKind::Folder { space_id }) => {
+                self.store
+                    .update_folder(fid, space_id, name, &modal.icon, color, desc);
+                self.folders = self.store.folders();
+                cx.notify();
+            }
+            (None, CreateModalKind::Space) => {
+                let sid = self.store.create_space(name, &modal.icon, color, desc);
+                self.spaces = self.store.spaces();
+                self.open_or_focus(TabTarget::Space(sid), cx);
+            }
+            (None, CreateModalKind::Folder { space_id }) => {
+                let fid = self
+                    .store
+                    .create_folder(space_id, name, &modal.icon, color, desc);
+                self.folders = self.store.folders();
+                self.open_or_focus(TabTarget::Folder(fid), cx);
+            }
+        }
     }
 
     pub fn set_selected_asr(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1087,12 +1495,215 @@ impl RootView {
 
     // ---------- Meeting Editor & Transcript Controls ----------
 
-    pub fn focus_note_block(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub fn execute_slash_command(&mut self, cmd: SlashCommand, cx: &mut Context<Self>) {
+        if let Some(sm) = self.slash_menu.take() {
+            let prev = self.note_doc.to_markdown();
+            if self.note_doc.apply_slash_command(sm.block_idx, sm.slash_col, cmd) {
+                self.undo_stack.push(prev);
+                self.redo_stack.clear();
+                self.save_active_notes();
+            }
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn begin_note_block_select(
+        &mut self,
+        idx: usize,
+        click_x: f32,
+        double_click: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_target == FocusTarget::Title {
+            self.commit_placeholder_title_if_empty();
+        }
         self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
+        self.slash_menu = None;
         self.close_menu(cx);
-        self.note_doc.focus_block_end(idx);
+        if double_click {
+            self.note_doc.select_block(idx);
+            self.note_selecting = false;
+        } else {
+            let col = if let Some(b) = self.note_doc.blocks.get(idx) {
+                let origin_x = self
+                    .block_text_bounds
+                    .borrow()
+                    .get(&idx)
+                    .map(|(ox, _, _)| *ox)
+                    .unwrap_or(click_x);
+                col_for_x_in_block(
+                    window,
+                    &b.text,
+                    b.kind == BlockKind::Heading,
+                    (click_x - origin_x).max(0.0),
+                )
+            } else {
+                0
+            };
+            self.note_doc.set_cursor(idx, col, shift);
+            self.note_selecting = true;
+        }
+        self.reset_caret_blink();
         cx.notify();
+    }
+
+    pub fn drag_extend_note_select(
+        &mut self,
+        idx: usize,
+        move_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.note_selecting || self.focus_target != FocusTarget::Notes {
+            return;
+        }
+        let col = if let Some(b) = self.note_doc.blocks.get(idx) {
+            let origin_x = self
+                .block_text_bounds
+                .borrow()
+                .get(&idx)
+                .map(|(ox, _, _)| *ox)
+                .unwrap_or(move_x);
+            col_for_x_in_block(
+                window,
+                &b.text,
+                b.kind == BlockKind::Heading,
+                (move_x - origin_x).max(0.0),
+            )
+        } else {
+            0
+        };
+        if self.note_doc.cursor_block != idx || self.note_doc.cursor_col != col {
+            self.note_doc.set_cursor(idx, col, true);
+            cx.notify();
+        }
+    }
+
+    /// Global drag-select across margins: resolves whichever block is closest to `pos.y`
+    /// (clamping to first/last block when above/below) and computes the column from `pos.x`.
+    fn drag_extend_note_from_point(
+        &mut self,
+        pos: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.note_selecting || self.focus_target != FocusTarget::Notes {
+            return;
+        }
+        let y = pos.y.as_f32();
+        let x = pos.x.as_f32();
+        let best_idx = {
+            let map = self.block_text_bounds.borrow();
+            let mut best: Option<(usize, f32)> = None;
+            for (&idx, &(_, top, bottom)) in map.iter() {
+                if idx >= self.note_doc.blocks.len() {
+                    continue;
+                }
+                let dist = if y < top {
+                    top - y
+                } else if y > bottom {
+                    y - bottom
+                } else {
+                    0.0
+                };
+                if best.is_none_or(|(_, bd)| dist < bd) {
+                    best = Some((idx, dist));
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+        if let Some(idx) = best_idx {
+            self.drag_extend_note_select(idx, x, window, cx);
+        }
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        ((self.caret_blink_epoch.elapsed().as_millis() / 530) % 2) == 0
+    }
+
+    pub fn reset_caret_blink(&mut self) {
+        self.caret_blink_epoch = Instant::now();
+        self.last_caret_visible = true;
+    }
+
+    fn ensure_blink_loop(&mut self, cx: &mut Context<Self>) {
+        if self.blink_started {
+            return;
+        }
+        self.blink_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let vis = root.caret_visible();
+                        if vis != root.last_caret_visible {
+                            root.last_caret_visible = vis;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_view_mode(&mut self, mode: NoteViewMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        if mode == NoteViewMode::MyNotes {
+            self.focus_target = FocusTarget::Notes;
+            self.reset_caret_blink();
+        }
+        let target = match mode {
+            NoteViewMode::MyNotes => 0.0,
+            NoteViewMode::Enhanced => 1.0,
+        };
+        self.view_mode_target = target;
+        if (self.view_mode_progress - target).abs() < 0.001 {
+            self.view_mode_progress = target;
+            cx.notify();
+            return;
+        }
+        if self.view_mode_animating {
+            cx.notify();
+            return;
+        }
+        self.view_mode_animating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let delta = root.view_mode_target - root.view_mode_progress;
+                        if delta.abs() < 0.005 {
+                            root.view_mode_progress = root.view_mode_target;
+                            root.view_mode_animating = false;
+                            done = true;
+                        } else {
+                            root.view_mode_progress += delta * 0.26;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_note_checkbox(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -1180,6 +1791,7 @@ impl RootView {
             self.transcript_search_query.clear();
             self.focus_target = FocusTarget::Notes;
         }
+        self.reset_caret_blink();
         cx.notify();
     }
 
@@ -1203,44 +1815,428 @@ impl RootView {
         }
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_meeting_id.is_none() {
-            return;
+    fn title_byte_at(s: &str, char_idx: usize) -> usize {
+        s.char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(s.len())
+    }
+
+    fn title_selection_range(&self) -> Option<(usize, usize)> {
+        let a = self.title_anchor?;
+        if a == self.title_cursor {
+            None
+        } else if a < self.title_cursor {
+            Some((a, self.title_cursor))
+        } else {
+            Some((self.title_cursor, a))
         }
+    }
+
+    fn title_col_for_x(&self, title: &str, click_x: f32, window: &mut Window) -> usize {
+        if title.is_empty() {
+            return 0;
+        }
+        let origin_x = self.title_origin_x.get();
+        let local_x = (click_x - origin_x).max(0.0);
+        if local_x <= 0.0 {
+            return 0;
+        }
+        let scale = window.rem_size().as_f32() / 16.0;
+        let shaped = shape_text_line(
+            window,
+            title,
+            rgba(0xffffffff).into(),
+            30.0 * scale,
+            FontWeight::BOLD,
+            FONT_SERIF,
+        );
+        let byte_idx = shaped.closest_index_for_x(px(local_x)).min(title.len());
+        title[..byte_idx].chars().count()
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mods = ev.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform {
+        let key = ev.keystroke.key.as_str();
+        let key_char = ev.keystroke.key_char.as_deref();
+
+        // Modal keyboard capture (Name & Description inputs, Escape, Tab, Enter, Paste)
+        if self.create_modal.is_some() {
+            if key == "escape" {
+                let had_popover = self
+                    .create_modal
+                    .as_ref()
+                    .is_some_and(|m| m.picker_open || m.space_dropdown_open);
+                if had_popover {
+                    self.close_modal_popovers(cx);
+                } else {
+                    self.close_create_modal(cx);
+                }
+                return;
+            }
+            if key == "tab" {
+                if let Some(modal) = self.create_modal.as_mut() {
+                    modal.focused_field = match modal.focused_field {
+                        CreateModalField::Name => CreateModalField::Description,
+                        CreateModalField::Description => CreateModalField::Name,
+                    };
+                    modal.picker_open = false;
+                    modal.space_dropdown_open = false;
+                    self.reset_caret_blink();
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "enter" {
+                let is_name = self
+                    .create_modal
+                    .as_ref()
+                    .is_some_and(|m| m.focused_field == CreateModalField::Name);
+                let can_submit = self
+                    .create_modal
+                    .as_ref()
+                    .is_some_and(|m| !m.name.trim().is_empty());
+                if is_name && can_submit {
+                    self.submit_create_modal(cx);
+                } else if !is_name {
+                    if let Some(modal) = self.create_modal.as_mut() {
+                        modal.description.push(' ');
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            if (mods.control || mods.platform) && !mods.alt {
+                if key == "v" {
+                    if let Some(raw) = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text().map(|s| s.to_string()))
+                    {
+                        let clean = raw.replace(['\r', '\n'], " ");
+                        if let Some(modal) = self.create_modal.as_mut() {
+                            match modal.focused_field {
+                                CreateModalField::Name => modal.name.push_str(&clean),
+                                CreateModalField::Description => modal.description.push_str(&clean),
+                            }
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                }
+                return;
+            }
+            if key == "backspace" {
+                if let Some(modal) = self.create_modal.as_mut() {
+                    match modal.focused_field {
+                        CreateModalField::Name => {
+                            modal.name.pop();
+                        }
+                        CreateModalField::Description => {
+                            modal.description.pop();
+                        }
+                    }
+                    self.reset_caret_blink();
+                    cx.notify();
+                }
+                return;
+            }
+            if !mods.control && !mods.alt && !mods.platform {
+                let insert_str: Option<&str> = if key == "space" {
+                    Some(" ")
+                } else if let Some(s) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
+                    Some(s)
+                } else if key.chars().count() == 1 {
+                    Some(key)
+                } else {
+                    None
+                };
+                if let Some(text) = insert_str {
+                    if let Some(modal) = self.create_modal.as_mut() {
+                        match modal.focused_field {
+                            CreateModalField::Name => modal.name.push_str(text),
+                            CreateModalField::Description => modal.description.push_str(text),
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                }
+            }
             return;
         }
 
-        let key = ev.keystroke.key.as_str();
-        let key_char = ev.keystroke.key_char.as_deref();
+        // Dismiss sidebar item dropdown on Escape
+        if self.sidebar_item_menu.is_some() && key == "escape" {
+            self.close_sidebar_item_menu(cx);
+            return;
+        }
+
+        if self.active_meeting_id.is_none() {
+            return;
+        }
+
+        // Clipboard & Select-All shortcuts in Title or Notes
+        if (mods.control || mods.platform) && !mods.alt {
+            if self.focus_target == FocusTarget::Title {
+                let Some(mid) = self.active_meeting_id else {
+                    return;
+                };
+                match key {
+                    "a" => {
+                        if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                            self.title_anchor = Some(0);
+                            self.title_cursor = m.title.chars().count();
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "c" => {
+                        if let Some((s, e)) = self.title_selection_range() {
+                            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    m.title[sb..eb].to_string(),
+                                ));
+                            }
+                        }
+                        return;
+                    }
+                    "x" => {
+                        if let Some((s, e)) = self.title_selection_range() {
+                            let mut updated = None;
+                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    m.title[sb..eb].to_string(),
+                                ));
+                                m.title.drain(sb..eb);
+                                self.title_cursor = s;
+                                self.title_anchor = None;
+                                updated = Some(m.title.clone());
+                            }
+                            if let Some(t) = updated {
+                                self.store.update_meeting_title(mid, &t);
+                                self.sync_tab_title_for(mid, &t);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "v" => {
+                        if let Some(raw) = cx
+                            .read_from_clipboard()
+                            .and_then(|item| item.text().map(|s| s.to_string()))
+                        {
+                            let clean = raw.replace(['\r', '\n'], " ");
+                            let sel = self.title_selection_range();
+                            let mut updated = None;
+                            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                                if let Some((s, e)) = sel {
+                                    let sb = Self::title_byte_at(&m.title, s);
+                                    let eb = Self::title_byte_at(&m.title, e);
+                                    m.title.drain(sb..eb);
+                                    self.title_cursor = s;
+                                    self.title_anchor = None;
+                                }
+                                let bi = Self::title_byte_at(&m.title, self.title_cursor);
+                                m.title.insert_str(bi, &clean);
+                                self.title_cursor += clean.chars().count();
+                                updated = Some(m.title.clone());
+                            }
+                            if let Some(t) = updated {
+                                self.store.update_meeting_title(mid, &t);
+                                self.sync_tab_title_for(mid, &t);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes {
+                match key {
+                    "a" => {
+                        self.note_doc.select_all();
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    "c" => {
+                        if let Some(sel) = self.note_doc.selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        }
+                        return;
+                    }
+                    "x" => {
+                        if let Some(sel) = self.note_doc.selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                            let prev = self.note_doc.to_markdown();
+                            if self.note_doc.delete_selection() {
+                                self.undo_stack.push(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes();
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "v" => {
+                        if let Some(text) = cx
+                            .read_from_clipboard()
+                            .and_then(|item| item.text().map(|s| s.to_string()))
+                        {
+                            let prev = self.note_doc.to_markdown();
+                            if self.note_doc.insert_str(&text) {
+                                self.undo_stack.push(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes();
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if mods.alt {
+            return;
+        }
+
+        self.reset_caret_blink();
 
         match self.focus_target {
             FocusTarget::Title => {
                 let Some(mid) = self.active_meeting_id else {
                     return;
                 };
+                let extend = mods.shift;
+                let sel = self.title_selection_range();
                 let mut updated_title = None;
                 if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                    let len = m.title.chars().count();
+                    self.title_cursor = self.title_cursor.min(len);
                     match key {
+                        "left" => {
+                            if !extend {
+                                if let Some((s, _)) = sel {
+                                    self.title_cursor = s;
+                                    self.title_anchor = None;
+                                } else {
+                                    self.title_cursor = self.title_cursor.saturating_sub(1);
+                                }
+                            } else {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                                self.title_cursor = self.title_cursor.saturating_sub(1);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        "right" => {
+                            if !extend {
+                                if let Some((_, e)) = sel {
+                                    self.title_cursor = e;
+                                    self.title_anchor = None;
+                                } else if self.title_cursor < len {
+                                    self.title_cursor += 1;
+                                }
+                            } else {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                                if self.title_cursor < len {
+                                    self.title_cursor += 1;
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        "home" => {
+                            if extend {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                            } else {
+                                self.title_anchor = None;
+                            }
+                            self.title_cursor = 0;
+                            cx.notify();
+                            return;
+                        }
+                        "end" => {
+                            if extend {
+                                if self.title_anchor.is_none() {
+                                    self.title_anchor = Some(self.title_cursor);
+                                }
+                            } else {
+                                self.title_anchor = None;
+                            }
+                            self.title_cursor = len;
+                            cx.notify();
+                            return;
+                        }
                         "backspace" => {
-                            m.title.pop();
-                            updated_title = Some(m.title.clone());
+                            if let Some((s, e)) = sel {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                m.title.drain(sb..eb);
+                                self.title_cursor = s;
+                                self.title_anchor = None;
+                                updated_title = Some(m.title.clone());
+                            } else if self.title_cursor > 0 {
+                                let eb = Self::title_byte_at(&m.title, self.title_cursor);
+                                let sb = Self::title_byte_at(&m.title, self.title_cursor - 1);
+                                m.title.drain(sb..eb);
+                                self.title_cursor -= 1;
+                                updated_title = Some(m.title.clone());
+                            }
                         }
                         "enter" | "down" => {
+                            self.commit_placeholder_title_if_empty();
+                            self.title_anchor = None;
                             self.focus_target = FocusTarget::Notes;
                             cx.notify();
                             return;
                         }
                         "space" => {
-                            m.title.push(' ');
+                            if let Some((s, e)) = sel {
+                                let sb = Self::title_byte_at(&m.title, s);
+                                let eb = Self::title_byte_at(&m.title, e);
+                                m.title.drain(sb..eb);
+                                self.title_cursor = s;
+                                self.title_anchor = None;
+                            }
+                            let bi = Self::title_byte_at(&m.title, self.title_cursor);
+                            m.title.insert(bi, ' ');
+                            self.title_cursor += 1;
                             updated_title = Some(m.title.clone());
                         }
                         _ => {
                             if let Some(ch) =
                                 key_char.filter(|s| !s.chars().any(|c| c.is_control()))
                             {
-                                m.title.push_str(ch);
+                                if let Some((s, e)) = sel {
+                                    let sb = Self::title_byte_at(&m.title, s);
+                                    let eb = Self::title_byte_at(&m.title, e);
+                                    m.title.drain(sb..eb);
+                                    self.title_cursor = s;
+                                    self.title_anchor = None;
+                                }
+                                let bi = Self::title_byte_at(&m.title, self.title_cursor);
+                                m.title.insert_str(bi, ch);
+                                self.title_cursor += ch.chars().count();
                                 updated_title = Some(m.title.clone());
                             }
                         }
@@ -1278,35 +2274,84 @@ impl RootView {
                 if self.view_mode != NoteViewMode::MyNotes {
                     return;
                 }
+                // Intercept navigation & Enter/Escape while the `/` slash menu is open.
+                if let Some(sm) = self.slash_menu.clone() {
+                    if let Some(query) = self.note_doc.slash_query(sm.block_idx, sm.slash_col) {
+                        let items = SlashCommand::filtered(&query);
+                        match key {
+                            "escape" => {
+                                self.slash_menu = None;
+                                cx.notify();
+                                return;
+                            }
+                            "up" if !items.is_empty() => {
+                                if let Some(s) = self.slash_menu.as_mut() {
+                                    s.selected = if s.selected == 0 {
+                                        items.len() - 1
+                                    } else {
+                                        s.selected - 1
+                                    };
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "down" if !items.is_empty() => {
+                                if let Some(s) = self.slash_menu.as_mut() {
+                                    s.selected = (s.selected + 1) % items.len();
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "enter" if !items.is_empty() => {
+                                let cmd = items[sm.selected.min(items.len() - 1)];
+                                self.execute_slash_command(cmd, cx);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.slash_menu = None;
+                    }
+                }
+
                 let prev = self.note_doc.to_markdown();
+                let extend = mods.shift;
+                let typed_slash = key_char == Some("/");
+                let col_before = self.note_doc.cursor_col;
+                let block_before = self.note_doc.cursor_block;
+
                 let changed = match key {
+                    "tab" => self.note_doc.indent_current(mods.shift),
                     "enter" => self.note_doc.enter(),
                     "backspace" => self.note_doc.backspace(),
                     "left" => {
-                        self.note_doc.move_left();
+                        self.note_doc.move_left(extend);
                         false
                     }
                     "right" => {
-                        self.note_doc.move_right();
+                        self.note_doc.move_right(extend);
                         false
                     }
                     "up" => {
-                        self.note_doc.move_up();
+                        self.note_doc.move_up(extend);
                         false
                     }
                     "down" => {
-                        self.note_doc.move_down();
+                        self.note_doc.move_down(extend);
                         false
                     }
                     "home" => {
-                        self.note_doc.move_home();
+                        self.note_doc.move_home(extend);
                         false
                     }
                     "end" => {
-                        self.note_doc.move_end();
+                        self.note_doc.move_end(extend);
                         false
                     }
-                    "space" => self.note_doc.insert_str(" "),
+                    "space" => {
+                        self.slash_menu = None;
+                        self.note_doc.insert_str(" ")
+                    }
                     _ => {
                         if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
                             self.note_doc.insert_str(ch)
@@ -1315,6 +2360,27 @@ impl RootView {
                         }
                     }
                 };
+
+                if typed_slash && changed {
+                    self.slash_menu = Some(SlashMenuState {
+                        block_idx: block_before,
+                        slash_col: col_before,
+                        selected: 0,
+                    });
+                } else if let Some(sm) = self.slash_menu.as_mut() {
+                    match self.note_doc.slash_query(sm.block_idx, sm.slash_col) {
+                        Some(q) => {
+                            let items = SlashCommand::filtered(&q);
+                            if items.is_empty() {
+                                self.slash_menu = None;
+                            } else {
+                                sm.selected = sm.selected.min(items.len() - 1);
+                            }
+                        }
+                        None => self.slash_menu = None,
+                    }
+                }
+
                 if changed {
                     self.undo_stack.push(prev);
                     self.redo_stack.clear();
@@ -1383,50 +2449,215 @@ impl RootView {
                             .max_w(rem(660.))
                             .flex()
                             .flex_col()
-                            // Editable Libre Baskerville Serif Title
-                            .child(
+                            // Editable Libre Baskerville Serif Title with ShapedLine click-to-cursor & highlight
+                            .child({
+                                let title_str = meeting.title.clone();
+                                let title_focused = self.focus_target == FocusTarget::Title;
+                                let title_sel = if title_focused {
+                                    self.title_selection_range().map(|(s, e)| {
+                                        (
+                                            Self::title_byte_at(&title_str, s),
+                                            Self::title_byte_at(&title_str, e),
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                let title_caret_byte = if title_focused
+                                    && title_sel.is_none()
+                                    && self.caret_visible()
+                                {
+                                    Some(Self::title_byte_at(&title_str, self.title_cursor))
+                                } else {
+                                    None
+                                };
+                                let origin_ref = self.title_origin_x.clone();
+                                let title_for_down = title_str.clone();
+                                let title_for_move = title_str.clone();
+                                let sel_color = t.selection;
+                                let caret_color = t.text_primary;
+
                                 div()
                                     .id("meeting-title")
+                                    .relative()
+                                    .w_full()
+                                    .min_h(rem(38.))
                                     .cursor_text()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .font_family(FONT_SERIF)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(rem(30.))
-                                    .line_height(rem(38.))
-                                    .text_color(rgba(if meeting.title.is_empty() {
-                                        t.text_faint
-                                    } else {
-                                        t.text_primary
-                                    }))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                             this.focus_target = FocusTarget::Title;
                                             this.folder_picker_open = false;
                                             this.close_menu(cx);
+                                            if ev.click_count >= 2 {
+                                                this.title_anchor = Some(0);
+                                                this.title_cursor = title_for_down.chars().count();
+                                                this.title_selecting = false;
+                                            } else {
+                                                let col = this.title_col_for_x(
+                                                    &title_for_down,
+                                                    ev.position.x.as_f32(),
+                                                    window,
+                                                );
+                                                if ev.modifiers.shift {
+                                                    if this.title_anchor.is_none() {
+                                                        this.title_anchor = Some(this.title_cursor);
+                                                    }
+                                                } else {
+                                                    this.title_anchor = None;
+                                                }
+                                                this.title_cursor = col;
+                                                this.title_selecting = true;
+                                            }
+                                            this.reset_caret_blink();
                                             cx.notify();
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(if meeting.title.is_empty() {
-                                        "Untitled meeting".to_string()
-                                    } else {
-                                        meeting.title.clone()
-                                    })
-                                    .when(self.focus_target == FocusTarget::Title, |el| {
-                                        el.child(
-                                            div()
-                                                .ml(px(2.))
-                                                .w(px(2.))
-                                                .h(rem(28.))
-                                                .bg(rgba(t.text_primary)),
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, window, cx| {
+                                            if this.title_selecting
+                                                && ev.pressed_button == Some(MouseButton::Left)
+                                            {
+                                                let col = this.title_col_for_x(
+                                                    &title_for_move,
+                                                    ev.position.x.as_f32(),
+                                                    window,
+                                                );
+                                                if this.title_anchor.is_none() {
+                                                    this.title_anchor = Some(this.title_cursor);
+                                                }
+                                                if this.title_cursor != col {
+                                                    this.title_cursor = col;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    // Record title origin.x
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, _, _| {
+                                                origin_ref.set(bounds.origin.x.as_f32());
+                                            },
                                         )
-                                    }),
-                            )
-                            // Pill row: [My notes | ✨] [📅 Today 👥 2] [📁 Add to folder]
-                            .child(
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    // Title selection highlight behind uninterrupted text
+                                    .when_some(title_sel, |el, (s_byte, e_byte)| {
+                                        let text_for_sel = title_str.clone();
+                                        el.child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, _| {
+                                                    let scale = window.rem_size().as_f32() / 16.0;
+                                                    let shaped = shape_text_line(
+                                                        window,
+                                                        &text_for_sel,
+                                                        rgba(0xffffffff).into(),
+                                                        30.0 * scale,
+                                                        FontWeight::BOLD,
+                                                        FONT_SERIF,
+                                                    );
+                                                    let x0 = shaped.x_for_index(s_byte);
+                                                    let x1 = shaped.x_for_index(e_byte);
+                                                    let w = (x1 - x0).max(px(6.0 * scale));
+                                                    let rect = Bounds::new(
+                                                        point(
+                                                            bounds.origin.x + x0,
+                                                            bounds.origin.y + px(2.0 * scale),
+                                                        ),
+                                                        gpui_size(
+                                                            w,
+                                                            (bounds.size.height - px(4.0 * scale))
+                                                                .max(px(8.0)),
+                                                        ),
+                                                    );
+                                                    window.paint_quad(
+                                                        fill(rect, rgba(sel_color))
+                                                            .corner_radii(px(4.0 * scale)),
+                                                    );
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                    })
+                                    // Uninterrupted title text
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .font_family(FONT_SERIF)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(rem(30.))
+                                            .line_height(rem(38.))
+                                            .text_color(rgba(if title_str.is_empty() {
+                                                t.text_faint
+                                            } else {
+                                                t.text_primary
+                                            }))
+                                            .child(if title_str.is_empty() {
+                                                "Untitled meeting".to_string()
+                                            } else {
+                                                title_str.clone()
+                                            }),
+                                    )
+                                    // DPI-snapped blinking caret on top
+                                    .when_some(title_caret_byte, |el, c_byte| {
+                                        let text_for_caret = title_str;
+                                        el.child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, window, _| {
+                                                    let scale = window.rem_size().as_f32() / 16.0;
+                                                    let x = if text_for_caret.is_empty() || c_byte == 0 {
+                                                        px(0.0)
+                                                    } else {
+                                                        let shaped = shape_text_line(
+                                                            window,
+                                                            &text_for_caret,
+                                                            rgba(0xffffffff).into(),
+                                                            30.0 * scale,
+                                                            FontWeight::BOLD,
+                                                            FONT_SERIF,
+                                                        );
+                                                        shaped.x_for_index(c_byte)
+                                                    };
+                                                    let sf = window.scale_factor();
+                                                    let cx_pos = ((bounds.origin.x + x).as_f32() * sf)
+                                                        .round()
+                                                        / sf;
+                                                    let cw = (1.0 * sf).round().max(1.0) / sf;
+                                                    let ch = px(30.0 * scale);
+                                                    let cy = bounds.origin.y
+                                                        + (bounds.size.height - ch) * 0.5;
+                                                    let rect = Bounds::new(
+                                                        point(px(cx_pos), cy),
+                                                        gpui_size(px(cw), ch),
+                                                    );
+                                                    window.paint_quad(fill(rect, rgba(caret_color)));
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                    })
+                            })
+                            // Pill row: 0px padded sliding [My notes | ✨] toggle + matching height metadata pills
+                            .child({
+                                let p = self.view_mode_progress.clamp(0.0, 1.0);
+                                let eased = p * p * (3.0 - 2.0 * p);
+                                let left_w = 94.0 - 60.0 * eased;
+                                let right_w = 34.0 + 66.0 * eased;
+                                let ind_left = left_w * eased;
+                                let ind_w = left_w * (1.0 - eased) + right_w * eased;
+                                let my_notes_op = (1.0 - eased * 1.8).clamp(0.0, 1.0);
+                                let enhanced_op = ((eased - 0.35) / 0.65).clamp(0.0, 1.0);
+
                                 div()
                                     .mt(rem(14.))
                                     .flex()
@@ -1434,44 +2665,51 @@ impl RootView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap(rem(8.))
+                                    // Segmented toggle with 0 padding & sliding active indicator
                                     .child(
                                         div()
-                                            .p(rem(3.))
-                                            .rounded(rem(14.))
+                                            .relative()
+                                            .h(rem(28.))
+                                            .rounded(rem(10.))
                                             .bg(rgba(t.bg_sunken))
                                             .border_1()
                                             .border_color(rgba(t.border_color))
                                             .flex()
                                             .flex_row()
                                             .items_center()
+                                            .overflow_hidden()
+                                            // Sliding active highlight
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(rem(ind_left))
+                                                    .w(rem(ind_w))
+                                                    .rounded(rem(9.))
+                                                    .bg(rgba(t.bg_elevated))
+                                                    .shadow(vec![t.shadow_sm()]),
+                                            )
+                                            // Left segment: My notes (collapses to icon-only when Enhanced)
                                             .child(
                                                 div()
                                                     .id("pill-my-notes")
-                                                    .px(rem(10.))
-                                                    .py(rem(4.))
-                                                    .rounded(rem(11.))
+                                                    .relative()
+                                                    .w(rem(left_w))
+                                                    .h_full()
                                                     .cursor_pointer()
-                                                    .bg(rgba(
-                                                        if self.view_mode == NoteViewMode::MyNotes {
-                                                            t.bg_elevated
-                                                        } else {
-                                                            0x00000000
-                                                        },
-                                                    ))
-                                                    .when(
-                                                        self.view_mode == NoteViewMode::MyNotes,
-                                                        |el| el.shadow(vec![t.shadow_sm()]),
-                                                    )
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(rem(6.))
+                                                    .justify_center()
+                                                    .gap(rem(6.0 * (1.0 - eased)))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.view_mode = NoteViewMode::MyNotes;
-                                                            this.focus_target = FocusTarget::Notes;
-                                                            cx.notify();
+                                                            this.set_view_mode(
+                                                                NoteViewMode::MyNotes,
+                                                                cx,
+                                                            );
                                                             cx.stop_propagation();
                                                         }),
                                                     )
@@ -1480,44 +2718,44 @@ impl RootView {
                                                             .data(ICON_LINES)
                                                             .w(rem(13.))
                                                             .h(rem(13.))
+                                                            .flex_shrink_0()
                                                             .text_color(rgba(t.text_secondary)),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_UI)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_size(rem(12.5))
-                                                            .text_color(rgba(t.text_primary))
-                                                            .child("My notes"),
-                                                    ),
+                                                    .when(my_notes_op > 0.01, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .w(rem(56.0 * (1.0 - eased)))
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .opacity(my_notes_op)
+                                                                .font_family(FONT_UI)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(rem(12.5))
+                                                                .text_color(rgba(t.text_primary))
+                                                                .child("My notes"),
+                                                        )
+                                                    }),
                                             )
+                                            // Right segment: Enhanced (expands smoothly with label)
                                             .child(
                                                 div()
                                                     .id("pill-enhanced")
-                                                    .px(rem(10.))
-                                                    .py(rem(4.))
-                                                    .rounded(rem(11.))
+                                                    .relative()
+                                                    .w(rem(right_w))
+                                                    .h_full()
                                                     .cursor_pointer()
-                                                    .bg(rgba(
-                                                        if self.view_mode == NoteViewMode::Enhanced {
-                                                            t.bg_elevated
-                                                        } else {
-                                                            0x00000000
-                                                        },
-                                                    ))
-                                                    .when(
-                                                        self.view_mode == NoteViewMode::Enhanced,
-                                                        |el| el.shadow(vec![t.shadow_sm()]),
-                                                    )
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(rem(5.))
+                                                    .justify_center()
+                                                    .gap(rem(5.0 * eased))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.view_mode = NoteViewMode::Enhanced;
-                                                            cx.notify();
+                                                            this.set_view_mode(
+                                                                NoteViewMode::Enhanced,
+                                                                cx,
+                                                            );
                                                             cx.stop_propagation();
                                                         }),
                                                     )
@@ -1526,36 +2764,36 @@ impl RootView {
                                                             .data(ICON_SPARK)
                                                             .w(rem(13.))
                                                             .h(rem(13.))
+                                                            .flex_shrink_0()
                                                             .text_color(rgba(
-                                                                if self.view_mode
-                                                                    == NoteViewMode::Enhanced
-                                                                {
-                                                                    t.accent
-                                                                } else {
-                                                                    t.text_secondary
-                                                                },
+                                                                crate::theme::lerp_rgb(
+                                                                    t.text_secondary,
+                                                                    t.accent,
+                                                                    eased,
+                                                                ),
                                                             )),
                                                     )
-                                                    .when(
-                                                        self.view_mode == NoteViewMode::Enhanced,
-                                                        |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .font_family(FONT_UI)
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_size(rem(12.5))
-                                                                    .text_color(rgba(t.text_primary))
-                                                                    .child("Enhanced"),
-                                                            )
-                                                        },
-                                                    ),
+                                                    .when(enhanced_op > 0.01, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .w(rem(62.0 * eased))
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .opacity(enhanced_op)
+                                                                .font_family(FONT_UI)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(rem(12.5))
+                                                                .text_color(rgba(t.text_primary))
+                                                                .child("Enhanced"),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(
                                         div()
+                                            .h(rem(28.))
                                             .px(rem(10.))
-                                            .py(rem(5.))
-                                            .rounded(rem(14.))
+                                            .rounded(rem(10.))
                                             .bg(rgba(t.bg_sunken))
                                             .border_1()
                                             .border_color(rgba(t.border_color))
@@ -1615,9 +2853,9 @@ impl RootView {
                                             .child(
                                                 div()
                                                     .id("pill-add-folder")
+                                                    .h(rem(28.))
                                                     .px(rem(10.))
-                                                    .py(rem(5.))
-                                                    .rounded(rem(14.))
+                                                    .rounded(rem(10.))
                                                     .bg(rgba(t.bg_sunken))
                                                     .border_1()
                                                     .border_color(rgba(t.border_color))
@@ -1659,8 +2897,8 @@ impl RootView {
                                                     cx,
                                                 ))
                                             }),
-                                    ),
-                            )
+                                    )
+                            })
                             // Note body
                             .child(div().mt(rem(24.)).w_full().child(match self.view_mode {
                                 NoteViewMode::MyNotes => render_block_editor(
@@ -1668,7 +2906,10 @@ impl RootView {
                                     root.clone(),
                                     &self.note_doc,
                                     self.focus_target == FocusTarget::Notes,
+                                    self.caret_visible(),
                                     &self.fades,
+                                    self.block_text_bounds.clone(),
+                                    self.slash_menu.as_ref(),
                                 ),
                                 NoteViewMode::Enhanced => {
                                     render_enhanced_view(t, &meeting.enhanced_notes)
@@ -1687,6 +2928,7 @@ impl RootView {
                 self.toolbar_tooltip_progress,
                 &self.transcript_search_query,
                 self.transcript_search_open,
+                self.focus_target == FocusTarget::TranscriptSearch && self.caret_visible(),
             ))
             .into_any_element()
     }
@@ -1749,11 +2991,7 @@ impl RootView {
                 .children(self.folders.iter().map(|f| {
                     let fid = f.id;
                     let sid = f.space_id;
-                    let col = if f.color == 0 {
-                        t_copy.text_secondary
-                    } else {
-                        f.color
-                    };
+                    let col = t_copy.tag_color(f.color).fg;
                     div()
                         .id(format!("fp-folder-{fid}"))
                         .h(rem(ENTRY_HEIGHT))
@@ -1798,6 +3036,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_blink_loop(cx);
         let t = *theme::active(cx);
         let root = cx.entity().downgrade();
         let active_target = self.current_target();
@@ -1985,24 +3224,69 @@ impl Render for RootView {
             .id("blurb-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.tab_reorder.is_some() {
-                    this.update_tab_reorder(ev.position.x.as_f32(), cx);
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_tab_reorder(ev.position.x.as_f32(), cx);
+                    } else {
+                        this.end_tab_reorder(cx);
+                    }
+                }
+                if this.note_selecting {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.drag_extend_note_from_point(ev.position, window, cx);
+                    } else {
+                        this.note_selecting = false;
+                    }
+                }
+                if this.title_selecting {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        if let Some(mid) = this.active_meeting_id {
+                            if let Some(title) = this
+                                .meetings
+                                .iter()
+                                .find(|m| m.id == mid)
+                                .map(|m| m.title.clone())
+                            {
+                                let col = this.title_col_for_x(
+                                    &title,
+                                    ev.position.x.as_f32(),
+                                    window,
+                                );
+                                if this.title_anchor.is_none() {
+                                    this.title_anchor = Some(this.title_cursor);
+                                }
+                                if this.title_cursor != col {
+                                    this.title_cursor = col;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    } else {
+                        this.title_selecting = false;
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.note_selecting = false;
+                    this.title_selecting = false;
                     this.end_tab_reorder(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.menu_open || this.folder_picker_open || this.icon_picker_open {
+                    if this.menu_open
+                        || this.folder_picker_open
+                        || this.icon_picker_open
+                        || this.slash_menu.is_some()
+                    {
                         this.close_menu(cx);
                         this.folder_picker_open = false;
                         this.icon_picker_open = false;
+                        this.slash_menu = None;
                         cx.notify();
                     }
                 }),
@@ -2053,8 +3337,10 @@ impl Render for RootView {
                                             &t,
                                             root.clone(),
                                             active_target,
+                                            self.sidebar_item_menu.map(|m| m.target),
                                             &self.spaces,
                                             &self.folders,
+                                            &self.fades,
                                         )),
                                 ),
                         )
@@ -2074,6 +3360,28 @@ impl Render for RootView {
             })
             // Peeklet's `context_menu.rs` tab right-click menu
             .children(tab_ctx_overlay)
+            // Sidebar Space / Folder `...` & right-click dropdown menu
+            .when_some(self.sidebar_item_menu, |el, menu| {
+                el.child(render_sidebar_item_menu(
+                    &t,
+                    root.clone(),
+                    menu,
+                    self.sidebar_item_menu_progress,
+                    &self.fades,
+                    window,
+                ))
+            })
+            // Centered fade-in Create / Rename Space & Folder modal
+            .when_some(self.create_modal.as_ref(), |el, modal| {
+                el.child(render_create_modal(
+                    &t,
+                    root.clone(),
+                    modal,
+                    &self.spaces,
+                    self.caret_visible(),
+                    &self.fades,
+                ))
+            })
             // Subtle recording bar under top bar
             .when(self.recording_meeting_id.is_some(), |el| {
                 el.child(

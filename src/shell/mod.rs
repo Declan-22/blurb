@@ -3,6 +3,7 @@ pub mod chrome;
 pub mod context_menu;
 pub mod dropdown;
 pub mod menu;
+pub mod modals;
 pub mod note_editor;
 pub mod pages;
 pub mod root;

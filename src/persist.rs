@@ -1,0 +1,542 @@
+//! Local SQLite persistence for Blurb (`blurb.db` under platform data dir).
+//! Owns spaces, folders, meetings, transcript segments, open tabs, and settings.
+
+use std::path::PathBuf;
+use chrono::{Duration, Local};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerChannel {
+    /// Desktop / system loopback audio (rendered on the left).
+    Desktop,
+    /// User microphone audio (rendered on the right, accent-tinted).
+    Mic,
+}
+
+impl SpeakerChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mic => "mic",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "mic" => Self::Mic,
+            _ => Self::Desktop,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SpaceRecord {
+    pub id: i64,
+    pub name: String,
+    pub icon: String,
+    pub color: u32,
+    pub description: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderRecord {
+    pub id: i64,
+    pub space_id: i64,
+    pub name: String,
+    pub icon: String,
+    pub color: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeetingRecord {
+    pub id: i64,
+    pub space_id: i64,
+    pub folder_id: Option<i64>,
+    pub title: String,
+    /// Unix timestamp (seconds).
+    pub created_at: i64,
+    pub participants: String,
+    pub participant_count: i64,
+    pub raw_notes: String,
+    pub enhanced_notes: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranscriptSegment {
+    pub id: i64,
+    pub meeting_id: i64,
+    pub channel: SpeakerChannel,
+    pub speaker_label: String,
+    pub start_ms: i64,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabTarget {
+    Home,
+    Models,
+    Space(i64),
+    Folder(i64),
+    Meeting(i64),
+}
+
+impl TabTarget {
+    pub fn encode(&self) -> (String, i64) {
+        match *self {
+            Self::Home => ("home".into(), 0),
+            Self::Models => ("models".into(), 0),
+            Self::Space(id) => ("space".into(), id),
+            Self::Folder(id) => ("folder".into(), id),
+            Self::Meeting(id) => ("meeting".into(), id),
+        }
+    }
+
+    pub fn decode(kind: &str, ref_id: i64) -> Self {
+        match kind {
+            "home" => Self::Home,
+            "models" => Self::Models,
+            "space" => Self::Space(ref_id),
+            "folder" => Self::Folder(ref_id),
+            _ => Self::Meeting(ref_id),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TabRecord {
+    pub target: TabTarget,
+    pub pinned: bool,
+}
+
+pub struct Store {
+    conn: rusqlite::Connection,
+}
+
+impl Store {
+    pub fn open_default() -> Self {
+        let dir = dirs::data_dir()
+            .map(|d| d.join("blurb"))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let _ = std::fs::create_dir_all(&dir);
+        let conn = rusqlite::Connection::open(dir.join("blurb.db")).expect("open blurb db");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS settings (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS spaces (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name        TEXT NOT NULL,
+                 icon        TEXT NOT NULL DEFAULT 'lock',
+                 color       INTEGER NOT NULL DEFAULT 0,
+                 description TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS folders (
+                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                 space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 name     TEXT NOT NULL,
+                 icon     TEXT NOT NULL DEFAULT 'folder',
+                 color    INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS meetings (
+                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                 space_id          INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 folder_id         INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+                 title             TEXT NOT NULL,
+                 created_at        INTEGER NOT NULL,
+                 participants      TEXT NOT NULL DEFAULT 'Me',
+                 participant_count INTEGER NOT NULL DEFAULT 1,
+                 raw_notes         TEXT NOT NULL DEFAULT '',
+                 enhanced_notes    TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS transcript_segments (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 meeting_id    INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                 channel       TEXT NOT NULL,
+                 speaker_label TEXT NOT NULL DEFAULT '',
+                 start_ms      INTEGER NOT NULL DEFAULT 0,
+                 text          TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tabs (
+                 position INTEGER PRIMARY KEY,
+                 kind     TEXT NOT NULL,
+                 ref_id   INTEGER NOT NULL DEFAULT 0,
+                 pinned   INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .expect("init blurb db");
+
+        let store = Self { conn };
+        store.seed_if_empty();
+        store
+    }
+
+    fn seed_if_empty(&self) {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM spaces", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 0 {
+            return;
+        }
+
+        let now = Local::now();
+        let my_notes_id = self.create_space(
+            "My notes",
+            "lock",
+            0x686764ff,
+            "Notes from all of your private folders.",
+        );
+        let hq_id = self.create_space(
+            "Blurb HQ",
+            "spark",
+            0x8fa300ff,
+            "Local AI architecture, audio capture, and release planning.",
+        );
+
+        let physics_id = self.create_folder(my_notes_id, "AP Physics", "flask", 0x5d8758ff);
+        let work_id = self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff);
+        let _eng_id = self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff);
+
+        let demo_raw = "granola ai\n\n# Tutorial\nthese are my jot down notes:\n[x] need to get start with work\n[ ] finish blurb\n[ ] go to school";
+        let demo_enhanced = "# Tutorial\n- Blurb listens locally to desktop audio and your microphone without sending data to the cloud.\n- Jot short bullet points or `# Headers` during the call — Blurb keeps your headers and fleshes them out using the transcript.\n- Action items: start work tasks, finish Blurb Phase 1, and head to school.";
+
+        let demo_id = self.create_meeting(
+            my_notes_id,
+            None,
+            "Demo meeting",
+            (now - Duration::minutes(12)).timestamp(),
+            "Sam Stephenson",
+            2,
+            demo_raw,
+            demo_enhanced,
+        );
+
+        let demo_segments: &[(&str, &str, i64, &str)] = &[
+            ("desktop", "Sam", 0, "Hey, my name's Sam, and in the next 2 minutes, I'm going to show you how to use Blurb to transcribe your meetings locally and turn your short, scrappy notes into something much more useful."),
+            ("desktop", "Sam", 12_000, "The notepad behaves like a clean block editor, with a few clever tricks built in for meetings."),
+            ("desktop", "Sam", 24_000, "At the bottom of your screen you can minimize the transcript into a compact waveform pill, or expand it anytime to search what was said."),
+            ("desktop", "Sam", 38_000, "Instead of transcribing everything manually, just jot down # Headers and quick thoughts that matter to you. At the end of the meeting, Blurb expands each header using only the transcript."),
+            ("mic", "Me", 52_000, "Yeah."),
+            ("mic", "Me", 56_000, "Um, no, I agree with this workflow for sure."),
+            ("mic", "Me", 62_000, "But yeah, staying completely offline under 100 MB idle is huge."),
+        ];
+        for (ch, label, ms, text) in demo_segments {
+            let _ = self.add_segment(demo_id, SpeakerChannel::from_str(ch), label, *ms, text);
+        }
+
+        let short_id = self.create_meeting(
+            my_notes_id,
+            None,
+            "Short recording",
+            (now - Duration::minutes(3)).timestamp(),
+            "Me",
+            1,
+            "# Quick thoughts\n- Check transcribe-rs DirectML feature flag on Windows\n- Keep idle RSS below 100 MB",
+            "",
+        );
+        let _ = self.add_segment(
+            short_id,
+            SpeakerChannel::Mic,
+            "Me",
+            0,
+            "Testing microphone capture and checking how fast the block editor feels.",
+        );
+
+        let arch_id = self.create_meeting(
+            my_notes_id,
+            Some(work_id),
+            "Q2 Architecture Review",
+            (now - Duration::days(1)).timestamp(),
+            "Alex, Maya",
+            3,
+            "# Memory Budget\n- Drop ASR before loading Qwen3-0.6B\n\n# Next Steps\n[ ] Benchmark DirectML vs Vulkan",
+            "# Memory Budget\n- Confirmed sequential lifecycle: GPUI stays under 100 MB idle, ASR uses ~200 MB during calls, and Qwen3-0.6B bursts under 800 MB before unloading.\n\n# Next Steps\n- Benchmark `ort-directml` vs `whisper-vulkan` on integrated GPUs.",
+        );
+
+        let _lab_id = self.create_meeting(
+            my_notes_id,
+            Some(physics_id),
+            "Lab 4 — Harmonic Motion",
+            (now - Duration::days(6)).timestamp(),
+            "Dr. Chen",
+            2,
+            "# Formulas\n- Period depends on mass and spring constant\n[ ] Plot damping curve before Friday",
+            "",
+        );
+
+        self.set_tabs(&[
+            TabRecord {
+                target: TabTarget::Meeting(demo_id),
+                pinned: false,
+            },
+            TabRecord {
+                target: TabTarget::Meeting(short_id),
+                pinned: false,
+            },
+            TabRecord {
+                target: TabTarget::Meeting(arch_id),
+                pinned: false,
+            },
+        ]);
+    }
+
+    // ---------- Settings ----------
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .ok()
+    }
+
+    pub fn set(&self, key: &str, value: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        );
+    }
+
+    // ---------- Spaces ----------
+
+    pub fn spaces(&self) -> Vec<SpaceRecord> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, name, icon, color, description FROM spaces ORDER BY id")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            let color: i64 = r.get(3)?;
+            Ok(SpaceRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                icon: r.get(2)?,
+                color: color as u32,
+                description: r.get(4)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn create_space(&self, name: &str, icon: &str, color: u32, description: &str) -> i64 {
+        let _ = self.conn.execute(
+            "INSERT INTO spaces (name, icon, color, description) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![name, icon, color as i64, description],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_space_icon(&self, id: i64, icon: &str, color: u32) {
+        let _ = self.conn.execute(
+            "UPDATE spaces SET icon = ?1, color = ?2 WHERE id = ?3",
+            rusqlite::params![icon, color as i64, id],
+        );
+    }
+
+    // ---------- Folders ----------
+
+    pub fn folders(&self) -> Vec<FolderRecord> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, space_id, name, icon, color FROM folders ORDER BY id")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            let color: i64 = r.get(4)?;
+            Ok(FolderRecord {
+                id: r.get(0)?,
+                space_id: r.get(1)?,
+                name: r.get(2)?,
+                icon: r.get(3)?,
+                color: color as u32,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn create_folder(&self, space_id: i64, name: &str, icon: &str, color: u32) -> i64 {
+        let _ = self.conn.execute(
+            "INSERT INTO folders (space_id, name, icon, color) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![space_id, name, icon, color as i64],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_folder_icon(&self, id: i64, icon: &str, color: u32) {
+        let _ = self.conn.execute(
+            "UPDATE folders SET icon = ?1, color = ?2 WHERE id = ?3",
+            rusqlite::params![icon, color as i64, id],
+        );
+    }
+
+    // ---------- Meetings ----------
+
+    pub fn meetings(&self) -> Vec<MeetingRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes
+             FROM meetings ORDER BY created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(MeetingRecord {
+                id: r.get(0)?,
+                space_id: r.get(1)?,
+                folder_id: r.get(2)?,
+                title: r.get(3)?,
+                created_at: r.get(4)?,
+                participants: r.get(5)?,
+                participant_count: r.get(6)?,
+                raw_notes: r.get(7)?,
+                enhanced_notes: r.get(8)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_meeting(
+        &self,
+        space_id: i64,
+        folder_id: Option<i64>,
+        title: &str,
+        created_at: i64,
+        participants: &str,
+        participant_count: i64,
+        raw_notes: &str,
+        enhanced_notes: &str,
+    ) -> i64 {
+        let _ = self.conn.execute(
+            "INSERT INTO meetings (space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                space_id,
+                folder_id,
+                title,
+                created_at,
+                participants,
+                participant_count,
+                raw_notes,
+                enhanced_notes
+            ],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_meeting_title(&self, id: i64, title: &str) {
+        let _ = self.conn.execute(
+            "UPDATE meetings SET title = ?1 WHERE id = ?2",
+            rusqlite::params![title, id],
+        );
+    }
+
+    pub fn update_meeting_raw_notes(&self, id: i64, raw_notes: &str) {
+        let _ = self.conn.execute(
+            "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+            rusqlite::params![raw_notes, id],
+        );
+    }
+
+    pub fn update_meeting_folder(&self, id: i64, space_id: i64, folder_id: Option<i64>) {
+        let _ = self.conn.execute(
+            "UPDATE meetings SET space_id = ?1, folder_id = ?2 WHERE id = ?3",
+            rusqlite::params![space_id, folder_id, id],
+        );
+    }
+
+    // ---------- Transcript Segments ----------
+
+    pub fn segments_for_meeting(&self, meeting_id: i64) -> Vec<TranscriptSegment> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, meeting_id, channel, speaker_label, start_ms, text
+             FROM transcript_segments WHERE meeting_id = ?1 ORDER BY start_ms ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([meeting_id], |r| {
+            let ch: String = r.get(2)?;
+            Ok(TranscriptSegment {
+                id: r.get(0)?,
+                meeting_id: r.get(1)?,
+                channel: SpeakerChannel::from_str(&ch),
+                speaker_label: r.get(3)?,
+                start_ms: r.get(4)?,
+                text: r.get(5)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn add_segment(
+        &self,
+        meeting_id: i64,
+        channel: SpeakerChannel,
+        speaker_label: &str,
+        start_ms: i64,
+        text: &str,
+    ) -> i64 {
+        let _ = self.conn.execute(
+            "INSERT INTO transcript_segments (meeting_id, channel, speaker_label, start_ms, text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![meeting_id, channel.as_str(), speaker_label, start_ms, text],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    // ---------- Tabs ----------
+
+    pub fn tabs(&self) -> Vec<TabRecord> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT kind, ref_id, pinned FROM tabs ORDER BY position")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            let kind: String = r.get(0)?;
+            let ref_id: i64 = r.get(1)?;
+            let pinned: i64 = r.get(2).unwrap_or(0);
+            Ok(TabRecord {
+                target: TabTarget::decode(&kind, ref_id),
+                pinned: pinned != 0,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn set_tabs(&self, tabs: &[TabRecord]) {
+        let _ = self.conn.execute("DELETE FROM tabs", []);
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("INSERT INTO tabs (position, kind, ref_id, pinned) VALUES (?1, ?2, ?3, ?4)")
+        else {
+            return;
+        };
+        for (pos, tab) in tabs.iter().enumerate() {
+            let (kind, ref_id) = tab.target.encode();
+            let _ = stmt.execute(rusqlite::params![
+                pos as i64,
+                kind,
+                ref_id,
+                if tab.pinned { 1i64 } else { 0i64 },
+            ]);
+        }
+    }
+}

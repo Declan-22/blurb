@@ -8,7 +8,10 @@ use gpui::{AnyElement, FontWeight, MouseButton, WeakEntity, div, prelude::*, px,
 
 use super::root::RootView;
 use crate::icons::{FILLED_ICONS, ICON_CHECK, ICON_NOTE, ICON_PLUS, icon_by_name};
-use crate::models::{DownloadProgress, PARAKEET_V3_ID, is_model_downloaded};
+use crate::models::{
+    DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID, QWEN3_1_7B_ID, QWEN3_4B_ID, files_for_model,
+    is_model_downloaded,
+};
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
 use crate::theme::{FONT_SERIF, FONT_UI, Theme, color_index_from_stored, rem};
 
@@ -592,7 +595,7 @@ pub fn render_models_page(
         (
             PARAKEET_V3_ID,
             "Parakeet TDT 0.6B v3",
-            "~670 MB · INT8 ONNX · DirectML / CoreML",
+            "~670 MB · INT8 ONNX · CPU",
             "Multilingual FastConformer-TDT (25 languages) via transcribe-rs.",
         ),
         (
@@ -611,16 +614,22 @@ pub fn render_models_page(
 
     let llm_options = [
         (
-            "qwen3-0.6b-q4",
+            QWEN3_0_6B_ID,
             "Qwen3 0.6B",
-            "~400 MB · Q4_K_M · Apache 2.0",
-            "Stays under 800 MB peak during enhancement, then unloads immediately.",
+            "~400 MB · Q4_K_M · Vulkan GPU / CPU · Apache 2.0",
+            "Fastest local synthesis under 800 MB peak; best for short notes.",
         ),
         (
-            "qwen2.5-1.5b-q4",
-            "Qwen2.5 1.5B Instruct",
-            "~980 MB · Q4_K_M · Apache 2.0",
-            "Higher quality burst (~1.1 GB for ~5s), then drops back under 100 MB.",
+            QWEN3_1_7B_ID,
+            "Qwen3 1.7B",
+            "~1.28 GB · Q4_K_M · Vulkan GPU / CPU · Apache 2.0",
+            "Much stronger detail retention on 10–30 min transcripts; unloads immediately.",
+        ),
+        (
+            QWEN3_4B_ID,
+            "Qwen3 4B",
+            "~2.5 GB · Q4_K_M · Vulkan GPU / CPU · Apache 2.0",
+            "Closest to cloud/Granola synthesis quality on long transcripts; unloads immediately.",
         ),
     ];
 
@@ -679,7 +688,7 @@ pub fn render_models_page(
                     false,
                     &llm_options,
                     selected_llm,
-                    None,
+                    download,
                 )),
         )
         .into_any_element()
@@ -726,7 +735,7 @@ fn render_model_section(
                     let id_str = *id;
                     let root_row = root.clone();
                     let root_dl = root.clone();
-                    let is_downloadable = is_asr && id_str == PARAKEET_V3_ID;
+                    let is_downloadable = !files_for_model(id_str).is_empty();
                     let downloaded = is_downloadable && is_model_downloaded(id_str);
                     let dl_state = download.filter(|d| d.model_id == id_str);
                     let is_downloading = dl_state.is_some_and(|d| !d.done);

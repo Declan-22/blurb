@@ -76,9 +76,12 @@ impl RecordingSession {
                     return;
                 }
             };
+            // Reclaim ONNX Runtime's temporary model-unpacking scratch pages immediately.
+            trim_working_set();
 
             if stop_bg.load(Ordering::Relaxed) {
                 drop(model);
+                trim_working_set();
                 push(TranscriptEvent::Stopped);
                 return;
             }
@@ -93,6 +96,7 @@ impl RecordingSession {
                 Ok(c) => c,
                 Err(e) => {
                     drop(model);
+                    trim_working_set();
                     push(TranscriptEvent::Error(e));
                     push(TranscriptEvent::Stopped);
                     return;
@@ -110,8 +114,9 @@ impl RecordingSession {
                     while let Ok(utt) = rx.try_recv() {
                         transcribe_utterance(&mut model, utt, &opts, &push);
                     }
-                    // Explicitly drop the model to release ONNX memory immediately
+                    // Explicitly drop the model and trim freed heap pages immediately
                     drop(model);
+                    trim_working_set();
                     push(TranscriptEvent::Stopped);
                     return;
                 }
@@ -124,6 +129,7 @@ impl RecordingSession {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         drop(capture);
                         drop(model);
+                        trim_working_set();
                         push(TranscriptEvent::Stopped);
                         return;
                     }
@@ -183,3 +189,26 @@ fn transcribe_utterance(
         }
     }
 }
+
+/// Ask Windows to immediately trim freed/unused pages from this process's working set
+/// (called right after ONNX model load to shed protobuf scratch buffers, and right after
+/// model drop on Stop so Task Manager immediately reflects <100 MB idle RAM).
+#[cfg(target_os = "windows")]
+pub fn trim_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut std::ffi::c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_working_set() {}

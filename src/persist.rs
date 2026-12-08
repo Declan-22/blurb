@@ -498,6 +498,13 @@ impl Store {
         );
     }
 
+    pub fn update_meeting_enhanced_notes(&self, id: i64, enhanced_notes: &str) {
+        let _ = self.conn.execute(
+            "UPDATE meetings SET enhanced_notes = ?1 WHERE id = ?2",
+            rusqlite::params![enhanced_notes, id],
+        );
+    }
+
     pub fn update_meeting_folder(&self, id: i64, space_id: i64, folder_id: Option<i64>) {
         let _ = self.conn.execute(
             "UPDATE meetings SET space_id = ?1, folder_id = ?2 WHERE id = ?3",

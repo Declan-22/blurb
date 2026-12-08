@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, MouseButton, ShapedLine,
-    TextRun, WeakEntity, Window, canvas, deferred, div, fill, point, prelude::*, px, rgba,
-    size as gpui_size, svg,
+    AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, HighlightStyle, Hsla,
+    MouseButton, ShapedLine, StyledText, TextRun, WeakEntity, Window, canvas, deferred, div, fill,
+    point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
@@ -96,25 +96,66 @@ pub fn shape_text_line(
         .shape_line(text.to_string().into(), px(size), &[run], None)
 }
 
-/// Convert a screen X coordinate inside block `block_idx` into the exact character column.
-pub fn col_for_x_in_block(
+/// Convert a local `(local_x, local_y)` coordinate inside a wrapped block into the exact
+/// character column using GPUI's native `WrappedLine` layout.
+pub fn col_for_pos_in_block(
     window: &mut Window,
     text: &str,
     is_heading: bool,
     local_x: f32,
+    local_y: f32,
+    wrap_width: f32,
 ) -> usize {
-    if text.is_empty() || local_x <= 0.0 {
+    if text.is_empty() {
         return 0;
     }
     let scale = window.rem_size().as_f32() / 16.0;
     let size = (if is_heading { 16.0 } else { 14.5 }) * scale;
+    let line_h = (if is_heading { 24.0 } else { 22.0 }) * scale;
     let weight = if is_heading {
         FontWeight::SEMIBOLD
     } else {
         FontWeight::NORMAL
     };
-    let shaped = shape_text_line(window, text, rgba(0xffffffff).into(), size, weight, FONT_UI);
-    let byte_idx = shaped.closest_index_for_x(px(local_x)).min(text.len());
+    let font = Font {
+        family: FONT_UI.into(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight,
+        style: FontStyle::Normal,
+    };
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: rgba(0xffffffff).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let wrap_opt = if wrap_width > 10.0 {
+        Some(px(wrap_width))
+    } else {
+        None
+    };
+    let byte_idx = if let Ok(lines) =
+        window
+            .text_system()
+            .shape_text(text.to_string().into(), px(size), &[run], wrap_opt, None)
+    {
+        if let Some(wrapped) = lines.first() {
+            match wrapped.closest_index_for_position(
+                point(px(local_x.max(0.0)), px(local_y.max(0.0))),
+                px(line_h),
+            ) {
+                Ok(i) | Err(i) => i.min(text.len()),
+            }
+        } else {
+            0
+        }
+    } else {
+        let shaped = shape_text_line(window, text, rgba(0xffffffff).into(), size, weight, FONT_UI);
+        shaped.closest_index_for_x(px(local_x.max(0.0))).min(text.len())
+    };
     text[..byte_idx].chars().count()
 }
 
@@ -151,11 +192,15 @@ impl NoteDoc {
             let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
             let indent = ((leading_spaces / 2).min(6)) as u8;
             let trimmed = &line[leading_spaces..];
-            if let Some(rest) = line.strip_prefix("# ") {
+            let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if hash_count >= 1
+                && hash_count <= 6
+                && trimmed.as_bytes().get(hash_count) == Some(&b' ')
+            {
                 blocks.push(NoteBlock {
                     kind: BlockKind::Heading,
                     indent: 0,
-                    text: rest.to_string(),
+                    text: trimmed[hash_count + 1..].to_string(),
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("[x] ")
@@ -640,7 +685,7 @@ pub fn render_block_editor(
     is_editor_focused: bool,
     caret_visible: bool,
     fades: &HashMap<String, f32>,
-    block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32)>>>,
+    block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     slash_menu: Option<&SlashMenuState>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -679,6 +724,7 @@ pub fn render_block_editor(
                                 (
                                     bounds.origin.x.as_f32(),
                                     bounds.top().as_f32(),
+                                    bounds.size.width.as_f32(),
                                     bounds.bottom().as_f32(),
                                 ),
                             );
@@ -696,8 +742,17 @@ pub fn render_block_editor(
                     let double_click = ev.click_count >= 2;
                     let shift = ev.modifiers.shift;
                     let click_x = ev.position.x.as_f32();
+                    let click_y = ev.position.y.as_f32();
                     let _ = root.update(cx, |r, cx| {
-                        r.begin_note_block_select(idx, click_x, double_click, shift, window, cx);
+                        r.begin_note_block_select(
+                            idx,
+                            click_x,
+                            click_y,
+                            double_click,
+                            shift,
+                            window,
+                            cx,
+                        );
                     });
                     cx.stop_propagation();
                 }
@@ -708,8 +763,9 @@ pub fn render_block_editor(
                 move |ev: &gpui::MouseMoveEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let move_x = ev.position.x.as_f32();
+                        let move_y = ev.position.y.as_f32();
                         let _ = root.update(cx, |r, cx| {
-                            r.drag_extend_note_select(idx, move_x, window, cx);
+                            r.drag_extend_note_select(idx, move_x, move_y, window, cx);
                         });
                     }
                 }
@@ -1040,60 +1096,44 @@ fn render_block_text(
     div()
         .relative()
         .flex_1()
+        .w_full()
         .min_w(px(0.))
         .min_h(line_h)
-        .flex()
-        .items_center()
-        // Paint selection highlight BEHIND the uninterrupted text string (zero layout shift!)
-        .when(sel_bytes.is_some(), |el| {
-            let text_for_sel = text_owned.clone();
-            let (s_byte, e_byte) = sel_bytes.unwrap();
-            el.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let scale = window.rem_size().as_f32() / 16.0;
-                        let shaped = shape_text_line(
-                            window,
-                            &text_for_sel,
-                            rgba(0xffffffff).into(),
-                            font_size_px * scale,
-                            weight,
-                            FONT_UI,
-                        );
-                        let x0 = shaped.x_for_index(s_byte);
-                        let x1 = shaped.x_for_index(e_byte);
-                        let w = (x1 - x0).max(px(6.0 * scale));
-                        let rect = Bounds::new(
-                            point(bounds.origin.x + x0, bounds.origin.y + px(1.0 * scale)),
-                            gpui_size(w, (bounds.size.height - px(2.0 * scale)).max(px(4.0))),
-                        );
-                        window.paint_quad(fill(rect, rgba(sel_color)).corner_radii(px(3.0 * scale)));
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-        })
-        // Single uninterrupted text node — characters NEVER shift or re-kern!
-        .child(
+        // Normal block flow (not flex) so GPUI wraps long text cleanly across lines!
+        .child({
+            let display_text = if text.is_empty() && is_heading && caret_col.is_none() {
+                "Heading".to_string()
+            } else {
+                text_owned.clone()
+            };
+            let text_content: AnyElement = if let Some((s_byte, e_byte)) = sel_bytes {
+                if s_byte < e_byte && e_byte <= display_text.len() {
+                    let hl_style = HighlightStyle {
+                        background_color: Some(rgba(sel_color).into()),
+                        ..Default::default()
+                    };
+                    StyledText::new(display_text)
+                        .with_highlights(vec![(s_byte..e_byte, hl_style)])
+                        .into_any_element()
+                } else {
+                    div().child(display_text).into_any_element()
+                }
+            } else {
+                div().child(display_text).into_any_element()
+            };
+
             div()
                 .w_full()
+                .min_w(px(0.))
                 .min_h(line_h)
-                .flex()
-                .items_center()
                 .font_family(FONT_UI)
                 .font_weight(weight)
                 .text_size(font_size)
                 .line_height(line_h)
                 .text_color(rgba(if text.is_empty() { t.text_faint } else { color }))
-                .child(if text.is_empty() && is_heading && caret_col.is_none() {
-                    "Heading".to_string()
-                } else {
-                    text_owned.clone()
-                }),
-        )
-        // Paint blinking caret ON TOP of the text at exact ShapedLine x_for_index (zero layout shift!)
+                .child(text_content)
+        })
+        // Paint blinking caret ON TOP of the text at exact WrappedLine position_for_index
         .when(has_overlay && caret_byte.is_some() && caret_visible && sel_bytes.is_none(), |el| {
             let text_for_caret = text_owned;
             let c_byte = caret_byte.unwrap();
@@ -1102,24 +1142,60 @@ fn render_block_text(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
                         let scale = window.rem_size().as_f32() / 16.0;
-                        let x = if text_for_caret.is_empty() || c_byte == 0 {
-                            px(0.0)
+                        let lh = line_h_px * scale;
+                        let pos = if text_for_caret.is_empty() || c_byte == 0 {
+                            point(px(0.0), px(0.0))
                         } else {
-                            let shaped = shape_text_line(
-                                window,
-                                &text_for_caret,
-                                rgba(0xffffffff).into(),
-                                font_size_px * scale,
+                            let font = Font {
+                                family: FONT_UI.into(),
+                                features: FontFeatures::default(),
+                                fallbacks: None,
                                 weight,
-                                FONT_UI,
-                            );
-                            shaped.x_for_index(c_byte)
+                                style: FontStyle::Normal,
+                            };
+                            let run = TextRun {
+                                len: text_for_caret.len(),
+                                font,
+                                color: rgba(0xffffffff).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            window
+                                .text_system()
+                                .shape_text(
+                                    text_for_caret.clone().into(),
+                                    px(font_size_px * scale),
+                                    &[run],
+                                    Some(bounds.size.width),
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|lines| {
+                                    lines
+                                        .first()
+                                        .and_then(|w| w.position_for_index(c_byte, px(lh)))
+                                })
+                                .unwrap_or_else(|| {
+                                    let shaped = shape_text_line(
+                                        window,
+                                        &text_for_caret,
+                                        rgba(0xffffffff).into(),
+                                        font_size_px * scale,
+                                        weight,
+                                        FONT_UI,
+                                    );
+                                    point(shaped.x_for_index(c_byte), px(0.0))
+                                })
                         };
                         let sf = window.scale_factor();
-                        let caret_x = ((bounds.origin.x + x).as_f32() * sf).round() / sf;
+                        let caret_x =
+                            ((bounds.origin.x + pos.x).as_f32() * sf).round() / sf;
                         let caret_w = (1.0 * sf).round().max(1.0) / sf;
                         let ch = px(caret_h_px * scale);
-                        let cy = bounds.origin.y + (bounds.size.height - ch) * 0.5;
+                        let cy = px(bounds.origin.y.as_f32()
+                            + pos.y.as_f32()
+                            + (lh - caret_h_px * scale) * 0.5);
                         let rect = Bounds::new(
                             point(px(caret_x), cy),
                             gpui_size(px(caret_w), ch),
@@ -1134,19 +1210,35 @@ fn render_block_text(
         .into_any_element()
 }
 
-/// Renders the AI-Enhanced view (preserving the user's `# Headings`).
-pub fn render_enhanced_view(t: &Theme, enhanced_markdown: &str) -> AnyElement {
-    if enhanced_markdown.trim().is_empty() {
+/// Renders the Enhanced Notes view with live streaming, checklists, Copy/Regenerate buttons,
+/// identical click-drag `ShapedLine` text selection (`Ctrl+A` / `Ctrl+C`),
+/// and 100% verbatim transcript quote hover cards powered by `crate::enhance::ground_bullet`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_enhanced_view(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    enhanced_markdown: &str,
+    enhanced_doc: &NoteDoc,
+    enhanced_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    segments: &[crate::persist::TranscriptSegment],
+    is_enhancing: bool,
+    status_text: Option<&str>,
+    hovered_bullet: Option<usize>,
+) -> AnyElement {
+    let t_copy = *t;
+
+    if enhanced_markdown.trim().is_empty() && !is_enhancing {
         return div()
             .w_full()
-            .p(rem(20.))
-            .rounded(rem(10.))
+            .p(rem(18.))
+            .rounded(rem(12.))
             .bg(rgba(t.bg_sunken))
             .border_1()
             .border_color(rgba(t.border_color))
             .flex()
             .flex_col()
-            .gap(rem(6.))
+            .items_start()
+            .gap(rem(8.))
             .child(
                 div()
                     .font_family(FONT_UI)
@@ -1160,71 +1252,427 @@ pub fn render_enhanced_view(t: &Theme, enhanced_markdown: &str) -> AnyElement {
                     .font_family(FONT_UI)
                     .text_size(rem(13.))
                     .text_color(rgba(t.text_muted))
-                    .child("Jot down rough notes or `# Headers` during your meeting. When you enhance (Phase 3), Blurb will preserve your headers and expand them locally using the transcript."),
+                    .child("Blurb preserves your `# Headers` and expands your rough jottings locally using the transcript."),
+            )
+            .when_some(status_text, |el, st| {
+                el.child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(rem(12.))
+                        .text_color(rgba(t.text_secondary))
+                        .child(st.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .id("enhance-now-btn")
+                    .mt(rem(4.))
+                    .h(rem(30.))
+                    .px(rem(14.))
+                    .rounded(rem(8.))
+                    .bg(rgba(t.accent))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_UI)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(rem(12.5))
+                    .text_color(rgba(t.bg_elevated))
+                    .on_mouse_down(MouseButton::Left, {
+                        let root = root.clone();
+                        move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| r.start_enhancement(cx));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child("Enhance notes"),
             )
             .into_any_element();
     }
-
-    let doc = NoteDoc::from_markdown(enhanced_markdown);
-    let t_copy = *t;
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(rem(8.))
-        .children(doc.blocks.into_iter().map(|b| match b.kind {
-            BlockKind::Heading => div()
-                .mt(rem(8.))
-                .font_family(FONT_UI)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(rem(16.))
-                .text_color(rgba(t_copy.text_primary))
-                .child(b.text)
-                .into_any_element(),
-            BlockKind::Bullet => div()
-                .pl(rem(4.))
-                .py(rem(2.))
-                .px(rem(6.))
-                .rounded(rem(6.))
-                .hover(|s| s.bg(rgba(with_alpha(t_copy.accent, 0.14))))
+        .gap(rem(3.))
+        // Subtle top bar: status + Copy / Regenerate / Stop
+        .child(
+            div()
+                .mb(rem(4.))
                 .flex()
                 .flex_row()
-                .items_start()
-                .gap(rem(9.))
+                .items_center()
+                .justify_between()
+                .gap(rem(8.))
                 .child(
                     div()
-                        .mt(rem(9.))
-                        .w(rem(12.))
+                        .font_family(FONT_UI)
+                        .text_size(rem(12.))
+                        .text_color(rgba(t.text_muted))
+                        .child(if let Some(st) = status_text.filter(|s| !s.is_empty()) {
+                            st.to_string()
+                        } else if is_enhancing {
+                            "Enhancing locally…".to_string()
+                        } else {
+                            "Hover a bullet to view its verbatim transcript quote".to_string()
+                        }),
+                )
+                .child(if is_enhancing {
+                    div()
+                        .id("enhance-stop-btn")
+                        .h(rem(24.))
+                        .px(rem(10.))
+                        .rounded(rem(7.))
+                        .bg(rgba(t.bg_sunken))
+                        .border_1()
+                        .border_color(rgba(t.border_color))
+                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(
-                            svg()
-                                .data(BULLET_RING_SVG)
-                                .w(rem(8.))
-                                .h(rem(8.))
-                                .text_color(rgba(t_copy.accent)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
                         .font_family(FONT_UI)
-                        .text_size(rem(14.5))
-                        .line_height(rem(22.))
-                        .text_color(rgba(t_copy.text_primary))
-                        .child(b.text),
-                )
-                .into_any_element(),
-            _ => div()
-                .font_family(FONT_UI)
-                .text_size(rem(14.5))
-                .line_height(rem(22.))
-                .text_color(rgba(t_copy.text_primary))
-                .child(b.text)
-                .into_any_element(),
-        }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(rem(11.5))
+                        .text_color(rgba(t.error))
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| r.cancel_enhancement(cx));
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child("Stop")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(6.))
+                        .child(
+                            div()
+                                .id("enhance-copy-btn")
+                                .h(rem(24.))
+                                .px(rem(10.))
+                                .rounded(rem(7.))
+                                .bg(rgba(t.bg_sunken))
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(11.5))
+                                .text_color(rgba(t.text_secondary))
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = root.clone();
+                                    move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| r.copy_enhanced_notes(cx));
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .id("enhance-regen-btn")
+                                .h(rem(24.))
+                                .px(rem(10.))
+                                .rounded(rem(7.))
+                                .bg(rgba(t.bg_sunken))
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(11.5))
+                                .text_color(rgba(t.text_secondary))
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = root.clone();
+                                    move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| r.start_enhancement(cx));
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child("Regenerate"),
+                        )
+                        .into_any_element()
+                }),
+        )
+        .children(
+            enhanced_doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !(b.kind == BlockKind::Paragraph && b.text.trim().is_empty()))
+                .enumerate()
+                .map(|(vis_idx, (idx, b))| {
+                    let sel_cols = enhanced_doc.block_selection_cols(idx);
+                    let is_heading = b.kind == BlockKind::Heading;
+                    let is_checked = matches!(b.kind, BlockKind::Checklist { checked: true });
+                    let bounds_ref = enhanced_bounds.clone();
+
+                    let text_el = div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    bounds_ref.borrow_mut().insert(
+                                        idx,
+                                        (
+                                            bounds.origin.x.as_f32(),
+                                            bounds.origin.y.as_f32(),
+                                            bounds.size.width.as_f32(),
+                                            (bounds.origin.y + bounds.size.height).as_f32(),
+                                        ),
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(render_block_text(
+                            &b.text,
+                            None,
+                            sel_cols,
+                            false,
+                            is_heading,
+                            is_checked,
+                            &t_copy,
+                        ));
+
+                    let root_down = root.clone();
+                    let on_down = move |ev: &gpui::MouseDownEvent,
+                                        window: &mut gpui::Window,
+                                        cx: &mut gpui::App| {
+                        let x = ev.position.x.as_f32();
+                        let y = ev.position.y.as_f32();
+                        let dbl = ev.click_count >= 2;
+                        let shift = ev.modifiers.shift;
+                        let _ = root_down.update(cx, |r, cx| {
+                            r.begin_enhanced_block_select(idx, x, y, dbl, shift, window, cx);
+                        });
+                        cx.stop_propagation();
+                    };
+
+                    let root_move = root.clone();
+                    let on_move = move |ev: &gpui::MouseMoveEvent,
+                                        window: &mut gpui::Window,
+                                        cx: &mut gpui::App| {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            let x = ev.position.x.as_f32();
+                            let y = ev.position.y.as_f32();
+                            let _ = root_move.update(cx, |r, cx| {
+                                r.drag_extend_enhanced_select(idx, x, y, window, cx);
+                            });
+                        }
+                    };
+
+                    match b.kind {
+                        BlockKind::Heading => div()
+                            .id(format!("enh-hdg-{idx}"))
+                            .when(vis_idx > 0, |el| el.mt(rem(12.)))
+                            .mb(rem(2.))
+                            .cursor_text()
+                            .flex()
+                            .flex_row()
+                            .on_mouse_down(MouseButton::Left, on_down)
+                            .on_mouse_move(on_move)
+                            .child(text_el)
+                            .into_any_element(),
+                        BlockKind::Checklist { checked } => {
+                            let grounded = if is_enhancing {
+                                None
+                            } else {
+                                crate::enhance::ground_bullet(&b.text, segments)
+                            };
+                            let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
+                            let root_h = root.clone();
+                            div()
+                                .id(format!("enh-chk-{idx}"))
+                                .relative()
+                                .pl(rem(4.0 + b.indent as f32 * 20.0))
+                                .py(rem(1.5))
+                                .pr(rem(6.))
+                                .rounded(rem(6.))
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .on_mouse_move(on_move)
+                                .when(grounded.is_some(), |el| {
+                                    el.hover(|s| s.bg(rgba(with_alpha(t_copy.accent, 0.14))))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.set_hovered_enhanced_bullet(
+                                                    if *hovered { Some(idx) } else { None },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(rem(9.))
+                                .child(
+                                    div()
+                                        .mt(rem(4.))
+                                        .w(rem(14.))
+                                        .h(rem(14.))
+                                        .rounded(rem(4.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(if checked {
+                                            t_copy.accent
+                                        } else {
+                                            0x00000000
+                                        }))
+                                        .border_1()
+                                        .border_color(rgba(if checked {
+                                            t_copy.accent
+                                        } else {
+                                            t_copy.border_strong
+                                        }))
+                                        .when(checked, |el| {
+                                            el.child(
+                                                svg()
+                                                    .data(TODO_CHECK_SVG)
+                                                    .w(rem(10.))
+                                                    .h(rem(10.))
+                                                    .text_color(rgba(t_copy.bg_elevated)),
+                                            )
+                                        }),
+                                )
+                                .child(text_el)
+                                .when(is_hovered, |el| {
+                                    if let Some(q) = grounded {
+                                        el.child(render_quote_popover(&t_copy, &q))
+                                    } else {
+                                        el
+                                    }
+                                })
+                                .into_any_element()
+                        }
+                        BlockKind::Bullet => {
+                            let grounded = if is_enhancing {
+                                None
+                            } else {
+                                crate::enhance::ground_bullet(&b.text, segments)
+                            };
+                            let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
+                            let root_h = root.clone();
+                            div()
+                                .id(format!("enh-bul-{idx}"))
+                                .relative()
+                                .pl(rem(4.0 + b.indent as f32 * 20.0))
+                                .py(rem(1.5))
+                                .pr(rem(6.))
+                                .rounded(rem(6.))
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .on_mouse_move(on_move)
+                                .when(grounded.is_some(), |el| {
+                                    el.hover(|s| s.bg(rgba(with_alpha(t_copy.accent, 0.14))))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.set_hovered_enhanced_bullet(
+                                                    if *hovered { Some(idx) } else { None },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(rem(9.))
+                                .child(
+                                    div()
+                                        .mt(rem(9.))
+                                        .w(rem(12.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            svg()
+                                                .data(BULLET_RING_SVG)
+                                                .w(rem(8.))
+                                                .h(rem(8.))
+                                                .text_color(rgba(t_copy.accent)),
+                                        ),
+                                )
+                                .child(text_el)
+                                .when(is_hovered, |el| {
+                                    if let Some(q) = grounded {
+                                        el.child(render_quote_popover(&t_copy, &q))
+                                    } else {
+                                        el
+                                    }
+                                })
+                                .into_any_element()
+                        }
+                        BlockKind::Paragraph => div()
+                            .id(format!("enh-par-{idx}"))
+                            .cursor_text()
+                            .flex()
+                            .flex_row()
+                            .on_mouse_down(MouseButton::Left, on_down)
+                            .on_mouse_move(on_move)
+                            .child(text_el)
+                            .into_any_element(),
+                    }
+                }),
+        )
         .into_any_element()
+}
+
+fn render_quote_popover(t: &Theme, q: &crate::enhance::GroundedQuote) -> AnyElement {
+    deferred(
+        div()
+            .id("grounded-quote-tooltip")
+            .absolute()
+            .top_full()
+            .left(rem(20.))
+            .mt(rem(4.))
+            .max_w(rem(420.))
+            .px(rem(10.))
+            .py(rem(8.))
+            .rounded(rem(9.))
+            .bg(rgba(t.bg_elevated))
+            .border_1()
+            .border_color(rgba(t.border_strong))
+            .shadow(vec![t.shadow_lg()])
+            .flex()
+            .flex_col()
+            .gap(rem(3.))
+            .child(
+                div()
+                    .font_family(FONT_UI)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(rem(11.))
+                    .text_color(rgba(t.text_muted))
+                    .child(format!("{} · {}", q.speaker, q.timestamp)),
+            )
+            .child(
+                div()
+                    .font_family(FONT_UI)
+                    .text_size(rem(12.))
+                    .line_height(rem(16.5))
+                    .text_color(rgba(t.text_primary))
+                    .child(format!("“{}”", q.quote)),
+            ),
+    )
+    .with_priority(1080)
+    .into_any_element()
 }

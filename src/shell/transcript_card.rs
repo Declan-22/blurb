@@ -21,7 +21,8 @@ use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
-    ICON_CHECK, ICON_MINIMIZE, ICON_PLAY, ICON_SEARCH, ICON_SLIDERS, ICON_STOP, ICON_WAVEFORM,
+    ICON_CHECK, ICON_COPY, ICON_MINIMIZE, ICON_PLAY, ICON_SEARCH, ICON_SLIDERS, ICON_STOP,
+    ICON_WAVEFORM,
 };
 use crate::models::{PARAKEET_V3_ID, is_model_downloaded};
 use crate::persist::{SpeakerChannel, TranscriptSegment};
@@ -475,62 +476,128 @@ pub fn render_transcript_overlay(
                                     )
                                     .child(
                                         div()
-                                            .id("transcript-minimize-btn")
-                                            .relative()
-                                            .w(rem(26.))
-                                            .h(rem(26.))
-                                            .rounded(rem(8.))
                                             .flex()
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgba(t.bg_hover)))
-                                            .on_hover({
-                                                let root = root.clone();
-                                                move |hovered, _, cx| {
-                                                    let _ = root.update(cx, |r, cx| {
-                                                        if *hovered {
-                                                            r.set_toolbar_tooltip_hover(
-                                                                Some("tr-minimize"),
-                                                                cx,
-                                                            );
-                                                        } else {
-                                                            r.clear_toolbar_tooltip_hover(
-                                                                "tr-minimize",
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                            .on_mouse_down(MouseButton::Left, {
-                                                let root = root.clone();
-                                                move |_, _, cx| {
-                                                    let _ = root.update(cx, |r, cx| {
-                                                        r.dismiss_toolbar_tooltip(
-                                                            "tr-minimize",
-                                                            cx,
-                                                        );
-                                                        r.toggle_transcript(cx);
-                                                    });
-                                                    cx.stop_propagation();
-                                                }
-                                            })
+                                            .gap(rem(2.))
                                             .child(
-                                                svg()
-                                                    .data(ICON_MINIMIZE)
-                                                    .w(rem(14.))
-                                                    .h(rem(14.))
-                                                    .text_color(rgba(t.text_muted)),
+                                                div()
+                                                    .id("transcript-copy-btn")
+                                                    .relative()
+                                                    .w(rem(26.))
+                                                    .h(rem(26.))
+                                                    .rounded(rem(8.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgba(t.bg_hover)))
+                                                    .on_hover({
+                                                        let root = root.clone();
+                                                        move |hovered, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                if *hovered {
+                                                                    r.set_toolbar_tooltip_hover(
+                                                                        Some("tr-copy"),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    r.clear_toolbar_tooltip_hover(
+                                                                        "tr-copy",
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, {
+                                                        let root = root.clone();
+                                                        move |_, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                r.dismiss_toolbar_tooltip(
+                                                                    "tr-copy",
+                                                                    cx,
+                                                                );
+                                                                r.copy_transcript(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_COPY)
+                                                            .w(rem(14.))
+                                                            .h(rem(14.))
+                                                            .text_color(rgba(t.text_muted)),
+                                                    )
+                                                    .when(show_tt("tr-copy"), |tt_el| {
+                                                        tt_el.child(render_anchored_tooltip(
+                                                            "Copy Transcript",
+                                                            None,
+                                                            tooltip_progress,
+                                                            t,
+                                                        ))
+                                                    }),
                                             )
-                                            .when(show_tt("tr-minimize"), |tt_el| {
-                                                tt_el.child(render_anchored_tooltip(
-                                                    "Minimize Transcript",
-                                                    None,
-                                                    tooltip_progress,
-                                                    t,
-                                                ))
-                                            }),
+                                            .child(
+                                                div()
+                                                    .id("transcript-minimize-btn")
+                                                    .relative()
+                                                    .w(rem(26.))
+                                                    .h(rem(26.))
+                                                    .rounded(rem(8.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgba(t.bg_hover)))
+                                                    .on_hover({
+                                                        let root = root.clone();
+                                                        move |hovered, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                if *hovered {
+                                                                    r.set_toolbar_tooltip_hover(
+                                                                        Some("tr-minimize"),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    r.clear_toolbar_tooltip_hover(
+                                                                        "tr-minimize",
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, {
+                                                        let root = root.clone();
+                                                        move |_, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                r.dismiss_toolbar_tooltip(
+                                                                    "tr-minimize",
+                                                                    cx,
+                                                                );
+                                                                r.toggle_transcript(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_MINIMIZE)
+                                                            .w(rem(14.))
+                                                            .h(rem(14.))
+                                                            .text_color(rgba(t.text_muted)),
+                                                    )
+                                                    .when(show_tt("tr-minimize"), |tt_el| {
+                                                        tt_el.child(render_anchored_tooltip(
+                                                            "Minimize Transcript",
+                                                            None,
+                                                            tooltip_progress,
+                                                            t,
+                                                        ))
+                                                    }),
+                                            ),
                                     ),
                             )
                             // Scrollable chat bubbles with top gradient fade-out & draggable scrollbar

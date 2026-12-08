@@ -23,7 +23,7 @@ use super::modals::{
     CreateModalField, CreateModalKind, CreateModalState, render_create_modal,
 };
 use super::note_editor::{
-    BlockKind, NoteDoc, SlashCommand, SlashMenuState, col_for_x_in_block, render_block_editor,
+    BlockKind, NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
     render_enhanced_view, shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
@@ -31,8 +31,9 @@ use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
 use super::transcript_card::render_transcript_overlay;
+use crate::enhance::{EnhanceEvent, EnhanceSession};
 use crate::icons::{ICON_CALENDAR, ICON_FOLDER, ICON_LINES, ICON_SPARK, ICON_USERS, icon_by_name};
-use crate::models::{self, DownloadProgress, PARAKEET_V3_ID};
+use crate::models::{self, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID};
 use crate::persist::{
     FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, Store, TabRecord, TabTarget,
     TranscriptSegment,
@@ -137,7 +138,7 @@ pub struct RootView {
     note_doc: NoteDoc,
     note_selecting: bool,
     slash_menu: Option<SlashMenuState>,
-    block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32)>>>,
+    block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     title_cursor: usize,
     title_anchor: Option<usize>,
     title_selecting: bool,
@@ -186,6 +187,14 @@ pub struct RootView {
     selected_llm: String,
     model_download: Option<Arc<Mutex<DownloadProgress>>>,
     model_download_snapshot: Option<DownloadProgress>,
+
+    // On-demand local AI note enhancement session (dropped immediately on completion)
+    enhance_session: Option<EnhanceSession>,
+    enhance_status: Option<String>,
+    hovered_enhanced_bullet: Option<usize>,
+    enhanced_doc: NoteDoc,
+    enhanced_selecting: bool,
+    enhanced_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
 }
 
 impl RootView {
@@ -222,7 +231,8 @@ impl RootView {
             .unwrap_or_else(|| PARAKEET_V3_ID.to_string());
         let selected_llm = store
             .get("model.llm")
-            .unwrap_or_else(|| "qwen3-0.6b-q4".to_string());
+            .filter(|id| !models::files_for_model(id).is_empty())
+            .unwrap_or_else(|| QWEN3_0_6B_ID.to_string());
         let selected_input_device = store
             .get("audio.input_device")
             .filter(|s| !s.trim().is_empty());
@@ -327,6 +337,12 @@ impl RootView {
             selected_llm,
             model_download: None,
             model_download_snapshot: None,
+            enhance_session: None,
+            enhance_status: None,
+            hovered_enhanced_bullet: None,
+            enhanced_doc: NoteDoc::from_markdown(""),
+            enhanced_selecting: false,
+            enhanced_text_bounds: Rc::new(RefCell::new(HashMap::new())),
         };
         view.sync_active_meeting();
         view
@@ -364,11 +380,15 @@ impl RootView {
                 self.commit_placeholder_title_if_empty();
                 self.active_meeting_id = Some(mid);
                 self.block_text_bounds.borrow_mut().clear();
+                self.enhanced_text_bounds.borrow_mut().clear();
+                self.enhanced_selecting = false;
                 if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                     self.note_doc = NoteDoc::from_markdown(&m.raw_notes);
+                    self.enhanced_doc = NoteDoc::from_markdown(&m.enhanced_notes);
                     self.title_cursor = m.title.chars().count();
                 } else {
                     self.note_doc = NoteDoc::from_markdown("");
+                    self.enhanced_doc = NoteDoc::from_markdown("");
                     self.title_cursor = 0;
                 }
                 self.title_anchor = None;
@@ -1568,10 +1588,12 @@ impl RootView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_note_block_select(
         &mut self,
         idx: usize,
         click_x: f32,
+        click_y: f32,
         double_click: bool,
         shift: bool,
         window: &mut Window,
@@ -1589,17 +1611,19 @@ impl RootView {
             self.note_selecting = false;
         } else {
             let col = if let Some(b) = self.note_doc.blocks.get(idx) {
-                let origin_x = self
+                let (ox, oy, w, _) = self
                     .block_text_bounds
                     .borrow()
                     .get(&idx)
-                    .map(|(ox, _, _)| *ox)
-                    .unwrap_or(click_x);
-                col_for_x_in_block(
+                    .copied()
+                    .unwrap_or((click_x, click_y, 0.0, click_y));
+                col_for_pos_in_block(
                     window,
                     &b.text,
                     b.kind == BlockKind::Heading,
-                    (click_x - origin_x).max(0.0),
+                    (click_x - ox).max(0.0),
+                    (click_y - oy).max(0.0),
+                    w,
                 )
             } else {
                 0
@@ -1615,6 +1639,7 @@ impl RootView {
         &mut self,
         idx: usize,
         move_x: f32,
+        move_y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1622,17 +1647,19 @@ impl RootView {
             return;
         }
         let col = if let Some(b) = self.note_doc.blocks.get(idx) {
-            let origin_x = self
+            let (ox, oy, w, _) = self
                 .block_text_bounds
                 .borrow()
                 .get(&idx)
-                .map(|(ox, _, _)| *ox)
-                .unwrap_or(move_x);
-            col_for_x_in_block(
+                .copied()
+                .unwrap_or((move_x, move_y, 0.0, move_y));
+            col_for_pos_in_block(
                 window,
                 &b.text,
                 b.kind == BlockKind::Heading,
-                (move_x - origin_x).max(0.0),
+                (move_x - ox).max(0.0),
+                (move_y - oy).max(0.0),
+                w,
             )
         } else {
             0
@@ -1644,7 +1671,7 @@ impl RootView {
     }
 
     /// Global drag-select across margins: resolves whichever block is closest to `pos.y`
-    /// (clamping to first/last block when above/below) and computes the column from `pos.x`.
+    /// (clamping to first/last block when above/below) and computes the column from `(pos.x, pos.y)`.
     fn drag_extend_note_from_point(
         &mut self,
         pos: Point<gpui::Pixels>,
@@ -1659,7 +1686,7 @@ impl RootView {
         let best_idx = {
             let map = self.block_text_bounds.borrow();
             let mut best: Option<(usize, f32)> = None;
-            for (&idx, &(_, top, bottom)) in map.iter() {
+            for (&idx, &(_, top, _, bottom)) in map.iter() {
                 if idx >= self.note_doc.blocks.len() {
                     continue;
                 }
@@ -1677,7 +1704,7 @@ impl RootView {
             best.map(|(i, _)| i)
         };
         if let Some(idx) = best_idx {
-            self.drag_extend_note_select(idx, x, window, cx);
+            self.drag_extend_note_select(idx, x, y, window, cx);
         }
     }
 
@@ -1897,14 +1924,35 @@ impl RootView {
                         let done = snap.as_ref().is_some_and(|p| p.done);
                         if let Some(ref p) = snap {
                             if !p.done {
-                                root.recording_status = Some(format!(
-                                    "Downloading Parakeet v3 ({:.0}%)...",
+                                let label = if p.model_id == PARAKEET_V3_ID {
+                                    "Parakeet v3"
+                                } else {
+                                    "Qwen3"
+                                };
+                                let msg = format!(
+                                    "Downloading {label} ({:.0}%)...",
                                     p.fraction() * 100.0
-                                ));
+                                );
+                                if p.model_id == PARAKEET_V3_ID {
+                                    root.recording_status = Some(msg);
+                                } else {
+                                    root.enhance_status = Some(msg);
+                                }
                             } else if let Some(ref err) = p.error {
-                                root.recording_status = Some(err.clone());
+                                if p.model_id == PARAKEET_V3_ID {
+                                    root.recording_status = Some(err.clone());
+                                } else {
+                                    root.enhance_status = Some(err.clone());
+                                }
                             } else {
-                                root.recording_status = None;
+                                if p.model_id == PARAKEET_V3_ID {
+                                    root.recording_status = None;
+                                } else {
+                                    root.enhance_status = Some(
+                                        "Model ready — click Enhance notes to synthesize."
+                                            .to_string(),
+                                    );
+                                }
                             }
                         }
                         root.model_download_snapshot = snap;
@@ -2036,6 +2084,307 @@ impl RootView {
         self.selected_output_device = name;
         self.audio_settings_open = false;
         cx.notify();
+    }
+
+    pub fn set_hovered_enhanced_bullet(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
+        if self.hovered_enhanced_bullet != idx {
+            self.hovered_enhanced_bullet = idx;
+            cx.notify();
+        }
+    }
+
+    pub fn copy_transcript(&mut self, cx: &mut Context<Self>) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let mut out = String::new();
+        for seg in &self.segments {
+            let who = match seg.channel {
+                SpeakerChannel::Mic => "Me",
+                SpeakerChannel::Desktop => {
+                    if seg.speaker_label.trim().is_empty() {
+                        "Others"
+                    } else {
+                        seg.speaker_label.as_str()
+                    }
+                }
+            };
+            out.push_str(&format!(
+                "[{}] {}: {}\n",
+                crate::enhance::format_timestamp_ms(seg.start_ms),
+                who,
+                seg.text.trim()
+            ));
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(out.trim_end().to_string()));
+    }
+
+    pub fn copy_enhanced_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.enhanced_doc.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+            return;
+        }
+        if let Some(mid) = self.active_meeting_id {
+            if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                if !m.enhanced_notes.trim().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(m.enhanced_notes.clone()));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_enhanced_block_select(
+        &mut self,
+        idx: usize,
+        click_x: f32,
+        click_y: f32,
+        double_click: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_target == FocusTarget::Title {
+            self.commit_placeholder_title_if_empty();
+        }
+        self.focus_target = FocusTarget::Notes;
+        self.folder_picker_open = false;
+        self.close_menu(cx);
+        if double_click {
+            self.enhanced_doc.select_block(idx);
+            self.enhanced_selecting = false;
+        } else {
+            let col = if let Some(b) = self.enhanced_doc.blocks.get(idx) {
+                let (ox, oy, w, _) = self
+                    .enhanced_text_bounds
+                    .borrow()
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or((click_x, click_y, 0.0, click_y));
+                col_for_pos_in_block(
+                    window,
+                    &b.text,
+                    b.kind == BlockKind::Heading,
+                    (click_x - ox).max(0.0),
+                    (click_y - oy).max(0.0),
+                    w,
+                )
+            } else {
+                0
+            };
+            self.enhanced_doc.set_cursor(idx, col, shift);
+            self.enhanced_selecting = true;
+        }
+        cx.notify();
+    }
+
+    pub fn drag_extend_enhanced_select(
+        &mut self,
+        idx: usize,
+        move_x: f32,
+        move_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enhanced_selecting || self.view_mode != NoteViewMode::Enhanced {
+            return;
+        }
+        let col = if let Some(b) = self.enhanced_doc.blocks.get(idx) {
+            let (ox, oy, w, _) = self
+                .enhanced_text_bounds
+                .borrow()
+                .get(&idx)
+                .copied()
+                .unwrap_or((move_x, move_y, 0.0, move_y));
+            col_for_pos_in_block(
+                window,
+                &b.text,
+                b.kind == BlockKind::Heading,
+                (move_x - ox).max(0.0),
+                (move_y - oy).max(0.0),
+                w,
+            )
+        } else {
+            0
+        };
+        if self.enhanced_doc.cursor_block != idx || self.enhanced_doc.cursor_col != col {
+            self.enhanced_doc.set_cursor(idx, col, true);
+            cx.notify();
+        }
+    }
+
+    fn drag_extend_enhanced_from_point(
+        &mut self,
+        pos: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enhanced_selecting || self.view_mode != NoteViewMode::Enhanced {
+            return;
+        }
+        let y = pos.y.as_f32();
+        let x = pos.x.as_f32();
+        let best_idx = {
+            let map = self.enhanced_text_bounds.borrow();
+            let mut best: Option<(usize, f32)> = None;
+            for (&idx, &(_, top, _, bottom)) in map.iter() {
+                if idx >= self.enhanced_doc.blocks.len() {
+                    continue;
+                }
+                let dist = if y < top {
+                    top - y
+                } else if y > bottom {
+                    y - bottom
+                } else {
+                    0.0
+                };
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((idx, dist));
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+        if let Some(idx) = best_idx {
+            self.drag_extend_enhanced_select(idx, x, y, window, cx);
+        }
+    }
+
+    pub fn cancel_enhancement(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.enhance_session {
+            session.stop();
+            self.enhance_status = Some("Stopping & unloading model…".to_string());
+            cx.notify();
+        }
+    }
+
+    pub fn start_enhancement(&mut self, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        if self.enhance_session.is_some() {
+            return;
+        }
+
+        // Sequential memory lifecycle: stop & unload Parakeet before loading Qwen3
+        if let Some(rec) = self.recording_session.take() {
+            rec.stop();
+            self.recording_meeting_id = None;
+            self.audio_level = 0.0;
+        }
+
+        let llm_id = self.selected_llm.clone();
+        if !models::is_model_downloaded(&llm_id) {
+            if self.model_download.is_none() {
+                self.start_model_download(&llm_id, cx);
+            }
+            self.enhance_status =
+                Some("Downloading Qwen3 model… click Enhance notes once ready.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let Some(gguf_path) = models::llm_gguf_path(&llm_id) else {
+            self.enhance_status = Some("Selected enhancement model is unavailable.".to_string());
+            cx.notify();
+            return;
+        };
+
+        let Some(meeting) = self.meetings.iter().find(|m| m.id == mid).cloned() else {
+            return;
+        };
+        let raw_notes = self.note_doc.to_markdown();
+        let segments = self.segments.clone();
+
+        // Clear existing enhanced_notes so streamed tokens appear live from token 1
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+            m.enhanced_notes.clear();
+        }
+        self.enhanced_doc = NoteDoc::from_markdown("");
+        self.enhanced_text_bounds.borrow_mut().clear();
+        self.enhanced_selecting = false;
+        self.hovered_enhanced_bullet = None;
+        self.enhance_status = Some("Loading local model…".to_string());
+        self.enhance_session = Some(EnhanceSession::start(
+            mid,
+            gguf_path,
+            meeting.title,
+            raw_notes,
+            segments,
+        ));
+        cx.notify();
+
+        // Poll streamed tokens & lifecycle events without blocking GPUI
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(session) = root.enhance_session.as_ref() else {
+                            return false;
+                        };
+                        let target_mid = session.meeting_id;
+                        let events = session.drain_events();
+                        if events.is_empty() {
+                            return true;
+                        }
+                        let mut finished = false;
+                        for ev in events {
+                            match ev {
+                                EnhanceEvent::Status(msg) => {
+                                    root.enhance_status =
+                                        if msg.is_empty() { None } else { Some(msg) };
+                                }
+                                EnhanceEvent::Token(tok) => {
+                                    if let Some(m) =
+                                        root.meetings.iter_mut().find(|m| m.id == target_mid)
+                                    {
+                                        m.enhanced_notes.push_str(&tok);
+                                        if root.active_meeting_id == Some(target_mid) {
+                                            let preview = crate::enhance::normalize_enhanced_markdown(
+                                                &m.enhanced_notes,
+                                            );
+                                            root.enhanced_doc = NoteDoc::from_markdown(&preview);
+                                        }
+                                    }
+                                }
+                                EnhanceEvent::Finished(final_md) => {
+                                    if !final_md.is_empty() {
+                                        root.store
+                                            .update_meeting_enhanced_notes(target_mid, &final_md);
+                                        if let Some(m) =
+                                            root.meetings.iter_mut().find(|m| m.id == target_mid)
+                                        {
+                                            m.enhanced_notes = final_md.clone();
+                                        }
+                                        if root.active_meeting_id == Some(target_mid) {
+                                            root.enhanced_doc = NoteDoc::from_markdown(&final_md);
+                                            root.enhanced_text_bounds.borrow_mut().clear();
+                                        }
+                                    }
+                                    root.enhance_status = None;
+                                    finished = true;
+                                }
+                                EnhanceEvent::Error(err) => {
+                                    root.enhance_status = Some(err);
+                                    finished = true;
+                                }
+                            }
+                        }
+                        if finished {
+                            root.enhance_session = None;
+                        }
+                        cx.notify();
+                        !finished
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
@@ -2534,6 +2883,20 @@ impl RootView {
                     _ => {}
                 }
                 return;
+            }
+            if self.view_mode == NoteViewMode::Enhanced && self.focus_target != FocusTarget::Title {
+                match key {
+                    "a" => {
+                        self.enhanced_doc.select_all();
+                        cx.notify();
+                        return;
+                    }
+                    "c" => {
+                        self.copy_enhanced_notes(cx);
+                        return;
+                    }
+                    _ => return,
+                }
             }
             if self.focus_target == FocusTarget::Notes && self.view_mode == NoteViewMode::MyNotes {
                 match key {
@@ -3386,9 +3749,19 @@ impl RootView {
                                     self.block_text_bounds.clone(),
                                     self.slash_menu.as_ref(),
                                 ),
-                                NoteViewMode::Enhanced => {
-                                    render_enhanced_view(t, &meeting.enhanced_notes)
-                                }
+                                NoteViewMode::Enhanced => render_enhanced_view(
+                                    t,
+                                    root.clone(),
+                                    &meeting.enhanced_notes,
+                                    &self.enhanced_doc,
+                                    self.enhanced_text_bounds.clone(),
+                                    &self.segments,
+                                    self.enhance_session
+                                        .as_ref()
+                                        .is_some_and(|s| s.meeting_id == mid),
+                                    self.enhance_status.as_deref(),
+                                    self.hovered_enhanced_bullet,
+                                ),
                             })),
                     ),
             )
@@ -3749,6 +4122,13 @@ impl Render for RootView {
                         this.note_selecting = false;
                     }
                 }
+                if this.enhanced_selecting {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.drag_extend_enhanced_from_point(ev.position, window, cx);
+                    } else {
+                        this.enhanced_selecting = false;
+                    }
+                }
                 if this.title_selecting {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         if let Some(mid) = this.active_meeting_id {
@@ -3781,6 +4161,7 @@ impl Render for RootView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.note_selecting = false;
+                    this.enhanced_selecting = false;
                     this.title_selecting = false;
                     if this.transcript_resize_drag.take().is_some() {
                         cx.notify();

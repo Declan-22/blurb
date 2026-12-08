@@ -1,0 +1,7 @@
+# Shortest possible target directory on Windows + Ninja generator so llama-cpp-sys-2's
+# nested `vulkan-shaders-gen` CMake build avoids MSBuild's parallel race bug and MAX_PATH.
+[build]
+target-dir = "C:/b"
+
+[env]
+CMAKE_GENERATOR = "Ninja"

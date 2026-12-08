@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod enhance;
 mod filled_icons;
 mod icons;
 mod models;

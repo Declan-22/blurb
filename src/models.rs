@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
+pub const QWEN3_0_6B_ID: &str = "qwen3-0.6b-q4";
+pub const QWEN3_1_7B_ID: &str = "qwen3-1.7b-q4";
+pub const QWEN3_4B_ID: &str = "qwen3-4b-q4";
 
 pub struct ModelFileSpec {
     pub filename: &'static str,
@@ -38,11 +41,37 @@ const PARAKEET_V3_FILES: &[ModelFileSpec] = &[
     },
 ];
 
+const QWEN3_0_6B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "Qwen3-0.6B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+    approx_bytes: 397_000_000,
+}];
+
+const QWEN3_1_7B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "Qwen3-1.7B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+    approx_bytes: 1_280_000_000,
+}];
+
+const QWEN3_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "Qwen3-4B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+    approx_bytes: 2_500_000_000,
+}];
+
 pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
     match model_id {
         PARAKEET_V3_ID => PARAKEET_V3_FILES,
+        QWEN3_0_6B_ID => QWEN3_0_6B_FILES,
+        QWEN3_1_7B_ID => QWEN3_1_7B_FILES,
+        QWEN3_4B_ID => QWEN3_4B_FILES,
         _ => &[],
     }
+}
+
+pub fn llm_gguf_path(model_id: &str) -> Option<PathBuf> {
+    let spec = files_for_model(model_id).first()?;
+    Some(model_dir(model_id).join(spec.filename))
 }
 
 pub fn models_root_dir() -> PathBuf {

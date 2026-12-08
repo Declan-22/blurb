@@ -14,11 +14,15 @@ ureq = "3"
 # Pin ort to rc.12 so transcribe-rs 0.3.12 doesn't pull ort 2.0.0-rc.15's breaking Session::builder(&Environment) change
 ort = "=2.0.0-rc.12"
 
+# Use CPU ONNX Runtime for Parakeet INT8 (matches Handy: avoids DirectML's ~300 MB duplicate
+# weight/upload buffers and runs INT8 FastConformer-TDT faster on short utterances).
+transcribe-rs = { version = "0.3", features = ["onnx"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-transcribe-rs = { version = "0.3", features = ["onnx", "ort-directml"] }
+llama-cpp-2 = { version = "0.1", features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-transcribe-rs = { version = "0.3", features = ["onnx", "ort-coreml"] }
+llama-cpp-2 = { version = "0.1", features = ["metal"] }
 
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
-transcribe-rs = { version = "0.3", features = ["onnx"] }
+llama-cpp-2 = "0.1"

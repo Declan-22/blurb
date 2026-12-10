@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "blurb-llm"]
+default-members = ["."]
+
 [package]
 name = "blurb"
 version = "0.1.0"
@@ -11,18 +15,15 @@ gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "91bf
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 cpal = "0.18"
 ureq = "3"
-# Pin ort to rc.12 so transcribe-rs 0.3.12 doesn't pull ort 2.0.0-rc.15's breaking Session::builder(&Environment) change
-ort = "=2.0.0-rc.12"
 
-# Use CPU ONNX Runtime for Parakeet INT8 (matches Handy: avoids DirectML's ~300 MB duplicate
-# weight/upload buffers and runs INT8 FastConformer-TDT faster on short utterances).
-transcribe-rs = { version = "0.3", features = ["onnx"] }
-
+# Local transcription via transcribe.cpp (GGUF + Vulkan/Metal GPU offload, <250 MB CPU RAM).
+# LLM enhancement runs in the isolated `blurb-llm` workspace binary so `transcribe-cpp` and
+# `llama-cpp-2` never share a process or collide on `ggml` symbols.
 [target.'cfg(target_os = "windows")'.dependencies]
-llama-cpp-2 = { version = "0.1", features = ["vulkan"] }
+transcribe-cpp = { version = "0.5", features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-llama-cpp-2 = { version = "0.1", features = ["metal"] }
+transcribe-cpp = { version = "0.5", features = ["metal"] }
 
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
-llama-cpp-2 = "0.1"
+transcribe-cpp = "0.5"

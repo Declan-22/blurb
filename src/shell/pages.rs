@@ -120,8 +120,8 @@ pub fn render_collection_page(
                                 .child(
                                     svg()
                                         .data(icon_by_name(&fl.icon))
-                                        .w(rem(17.))
-                                        .h(rem(17.))
+                                        .w(rem(16.))
+                                        .h(rem(16.))
                                         .text_color(rgba(tag.fg)),
                                 ),
                         )
@@ -595,8 +595,8 @@ pub fn render_models_page(
         (
             PARAKEET_V3_ID,
             "Parakeet TDT 0.6B v3",
-            "~670 MB · INT8 ONNX · CPU",
-            "Multilingual FastConformer-TDT (25 languages) via transcribe-rs.",
+            "~710 MB · Q8_0 GGUF · Vulkan GPU / CPU",
+            "Multilingual FastConformer-TDT (25 languages) via transcribe.cpp.",
         ),
         (
             "moonshine-base",

@@ -693,6 +693,7 @@ pub fn render_block_editor(
     div()
         .id("note-block-editor")
         .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(rem(3.))
@@ -837,8 +838,8 @@ pub fn render_block_editor(
                         .unwrap_or(if checked { 1.0 } else { 0.0 });
 
                     let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, hover_k);
-                    let bg_col = lerp_rgb(unchecked_bg, t_copy.accent, check_k);
-                    let border_col = lerp_rgb(t_copy.border_strong, t_copy.accent, check_k);
+                    let bg_col = lerp_rgb(unchecked_bg, t_copy.text_primary, check_k);
+                    let border_col = lerp_rgb(t_copy.border_strong, t_copy.text_primary, check_k);
 
                     div()
                         .id(format!("block-{idx}"))
@@ -1270,7 +1271,7 @@ pub fn render_enhanced_view(
                     .h(rem(30.))
                     .px(rem(14.))
                     .rounded(rem(8.))
-                    .bg(rgba(t.accent))
+                    .bg(rgba(t.text_primary))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -1278,7 +1279,7 @@ pub fn render_enhanced_view(
                     .font_family(FONT_UI)
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(rem(12.5))
-                    .text_color(rgba(t.bg_elevated))
+                    .text_color(rgba(t.bg_canvas))
                     .on_mouse_down(MouseButton::Left, {
                         let root = root.clone();
                         move |_, _, cx| {
@@ -1291,68 +1292,39 @@ pub fn render_enhanced_view(
             .into_any_element();
     }
 
+    let active_status = status_text.filter(|s| !s.is_empty());
+
     div()
         .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(rem(3.))
-        // Subtle top bar: status + Copy / Regenerate / Stop
-        .child(
-            div()
-                .mb(rem(4.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(rem(8.))
-                .child(
-                    div()
-                        .font_family(FONT_UI)
-                        .text_size(rem(12.))
-                        .text_color(rgba(t.text_muted))
-                        .child(if let Some(st) = status_text.filter(|s| !s.is_empty()) {
-                            st.to_string()
-                        } else if is_enhancing {
-                            "Enhancing locally…".to_string()
-                        } else {
-                            "Hover a bullet to view its verbatim transcript quote".to_string()
-                        }),
-                )
-                .child(if is_enhancing {
-                    div()
-                        .id("enhance-stop-btn")
-                        .h(rem(24.))
-                        .px(rem(10.))
-                        .rounded(rem(7.))
-                        .bg(rgba(t.bg_sunken))
-                        .border_1()
-                        .border_color(rgba(t.border_color))
-                        .hover(|s| s.bg(rgba(t.bg_hover)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(rem(11.5))
-                        .text_color(rgba(t.error))
-                        .on_mouse_down(MouseButton::Left, {
-                            let root = root.clone();
-                            move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| r.cancel_enhancement(cx));
-                                cx.stop_propagation();
-                            }
-                        })
-                        .child("Stop")
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(rem(6.))
-                        .child(
+        // Only show a subtle status row while actively enhancing or displaying a status message
+        .when(is_enhancing || active_status.is_some(), |el| {
+            el.child(
+                div()
+                    .mb(rem(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(rem(12.))
+                            .text_color(rgba(t.text_muted))
+                            .child(if let Some(st) = active_status {
+                                st.to_string()
+                            } else {
+                                "Enhancing locally…".to_string()
+                            }),
+                    )
+                    .when(is_enhancing, |row| {
+                        row.child(
                             div()
-                                .id("enhance-copy-btn")
+                                .id("enhance-stop-btn")
                                 .h(rem(24.))
                                 .px(rem(10.))
                                 .rounded(rem(7.))
@@ -1370,41 +1342,15 @@ pub fn render_enhanced_view(
                                 .on_mouse_down(MouseButton::Left, {
                                     let root = root.clone();
                                     move |_, _, cx| {
-                                        let _ = root.update(cx, |r, cx| r.copy_enhanced_notes(cx));
+                                        let _ = root.update(cx, |r, cx| r.cancel_enhancement(cx));
                                         cx.stop_propagation();
                                     }
                                 })
-                                .child("Copy"),
+                                .child("Stop"),
                         )
-                        .child(
-                            div()
-                                .id("enhance-regen-btn")
-                                .h(rem(24.))
-                                .px(rem(10.))
-                                .rounded(rem(7.))
-                                .bg(rgba(t.bg_sunken))
-                                .border_1()
-                                .border_color(rgba(t.border_color))
-                                .hover(|s| s.bg(rgba(t.bg_hover)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .font_family(FONT_UI)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(rem(11.5))
-                                .text_color(rgba(t.text_secondary))
-                                .on_mouse_down(MouseButton::Left, {
-                                    let root = root.clone();
-                                    move |_, _, cx| {
-                                        let _ = root.update(cx, |r, cx| r.start_enhancement(cx));
-                                        cx.stop_propagation();
-                                    }
-                                })
-                                .child("Regenerate"),
-                        )
-                        .into_any_element()
-                }),
-        )
+                    }),
+            )
+        })
         .children(
             enhanced_doc
                 .blocks
@@ -1508,7 +1454,7 @@ pub fn render_enhanced_view(
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
-                                    el.hover(|s| s.bg(rgba(with_alpha(t_copy.accent, 0.14))))
+                                    el.hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                         .on_hover(move |hovered, _, cx| {
                                             let _ = root_h.update(cx, |r, cx| {
                                                 r.set_hovered_enhanced_bullet(
@@ -1533,13 +1479,13 @@ pub fn render_enhanced_view(
                                         .items_center()
                                         .justify_center()
                                         .bg(rgba(if checked {
-                                            t_copy.accent
+                                            t_copy.text_primary
                                         } else {
                                             0x00000000
                                         }))
                                         .border_1()
                                         .border_color(rgba(if checked {
-                                            t_copy.accent
+                                            t_copy.text_primary
                                         } else {
                                             t_copy.border_strong
                                         }))
@@ -1582,7 +1528,7 @@ pub fn render_enhanced_view(
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
-                                    el.hover(|s| s.bg(rgba(with_alpha(t_copy.accent, 0.14))))
+                                    el.hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                         .on_hover(move |hovered, _, cx| {
                                             let _ = root_h.update(cx, |r, cx| {
                                                 r.set_hovered_enhanced_bullet(
@@ -1609,7 +1555,7 @@ pub fn render_enhanced_view(
                                                 .data(BULLET_RING_SVG)
                                                 .w(rem(8.))
                                                 .h(rem(8.))
-                                                .text_color(rgba(t_copy.accent)),
+                                                .text_color(rgba(t_copy.text_muted)),
                                         ),
                                 )
                                 .child(text_el)
@@ -1676,3 +1622,5 @@ fn render_quote_popover(t: &Theme, q: &crate::enhance::GroundedQuote) -> AnyElem
     .with_priority(1080)
     .into_any_element()
 }
+
+

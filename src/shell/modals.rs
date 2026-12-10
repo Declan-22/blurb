@@ -25,6 +25,11 @@ const CHEVRON_DOWN_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="m6 9l6 6l6-6" />
 </svg>"#;
 
+const MODAL_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
+</svg>"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateModalKind {
     Space,
@@ -48,7 +53,9 @@ pub struct CreateModalState {
     pub focused_field: CreateModalField,
     pub picker_open: bool,
     pub space_dropdown_open: bool,
+    pub popover_progress: f32,
     pub progress: f32,
+    pub closing: bool,
 }
 
 impl CreateModalState {
@@ -63,7 +70,9 @@ impl CreateModalState {
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            popover_progress: 0.0,
             progress: 0.0,
+            closing: false,
         }
     }
 
@@ -78,7 +87,9 @@ impl CreateModalState {
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            popover_progress: 0.0,
             progress: 0.0,
+            closing: false,
         }
     }
 
@@ -93,7 +104,9 @@ impl CreateModalState {
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            popover_progress: 0.0,
             progress: 0.0,
+            closing: false,
         }
     }
 
@@ -110,7 +123,9 @@ impl CreateModalState {
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            popover_progress: 0.0,
             progress: 0.0,
+            closing: false,
         }
     }
 }
@@ -174,9 +189,9 @@ pub fn render_create_modal(
                 div()
                     .id("create-modal-card")
                     .relative()
-                    .w(rem(384.))
-                    .p(rem(12.))
-                    .rounded(rem(14.))
+                    .w(rem(356.))
+                    .p(rem(10.))
+                    .rounded(rem(13.))
                     .bg(rgba(t.bg_elevated))
                     .border_1()
                     .border_color(rgba(t.border_color))
@@ -184,7 +199,7 @@ pub fn render_create_modal(
                     .opacity(opacity)
                     .flex()
                     .flex_col()
-                    .gap(rem(10.))
+                    .gap(rem(8.))
                     .on_mouse_down(MouseButton::Left, {
                         let root = root.clone();
                         move |_, _, cx| {
@@ -258,7 +273,7 @@ pub fn render_create_modal(
                             .relative()
                             .flex()
                             .flex_col()
-                            .gap(rem(4.))
+                            .gap(rem(3.))
                             .child(
                                 div()
                                     .font_family(FONT_UI)
@@ -270,9 +285,9 @@ pub fn render_create_modal(
                             .child(
                                 div()
                                     .id("modal-name-input")
-                                    .h(rem(34.))
-                                    .px(rem(5.))
-                                    .rounded(rem(9.))
+                                    .h(rem(32.))
+                                    .px(rem(4.))
+                                    .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
                                     .border_1()
                                     .border_color(rgba(
@@ -323,8 +338,8 @@ pub fn render_create_modal(
                                             .child(
                                                 svg()
                                                     .data(icon_by_name(&modal.icon))
-                                                    .w(rem(13.))
-                                                    .h(rem(13.))
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
                                                     .text_color(rgba(tag.fg)),
                                             ),
                                     )
@@ -387,7 +402,12 @@ pub fn render_create_modal(
                             )
                             // Floating 10-color + 70-filled-icon picker (Icons only, no Emojis)
                             .when(modal.picker_open, |el| {
-                                el.child(render_icon_color_popover(&t_copy, root.clone(), modal))
+                                el.child(render_icon_color_popover(
+                                    &t_copy,
+                                    root.clone(),
+                                    modal,
+                                    fades,
+                                ))
                             }),
                     )
                     // Description
@@ -395,7 +415,7 @@ pub fn render_create_modal(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(rem(4.))
+                            .gap(rem(3.))
                             .child(
                                 div()
                                     .font_family(FONT_UI)
@@ -407,9 +427,9 @@ pub fn render_create_modal(
                             .child(
                                 div()
                                     .id("modal-desc-input")
-                                    .min_h(rem(52.))
-                                    .p(rem(8.))
-                                    .rounded(rem(9.))
+                                    .min_h(rem(46.))
+                                    .p(rem(7.))
+                                    .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
                                     .border_1()
                                     .border_color(rgba(
@@ -476,15 +496,20 @@ pub fn render_create_modal(
                                     ),
                             ),
                     )
-                    // Space selector (only when creating a Folder)
+                    // Space selector (only when creating/editing a Folder)
                     .when_some(selected_space, |el, sp| {
                         let sp_tag = t.tag_color(sp.color);
+                        let sel_fade = if modal.space_dropdown_open {
+                            1.0
+                        } else {
+                            fades.get("modal-space-select").copied().unwrap_or(0.0)
+                        };
                         el.child(
                             div()
                                 .relative()
                                 .flex()
                                 .flex_col()
-                                .gap(rem(4.))
+                                .gap(rem(3.))
                                 .child(
                                     div()
                                         .font_family(FONT_UI)
@@ -496,18 +521,33 @@ pub fn render_create_modal(
                                 .child(
                                     div()
                                         .id("modal-space-select")
-                                        .h(rem(34.))
+                                        .h(rem(32.))
                                         .px(rem(6.))
-                                        .rounded(rem(9.))
+                                        .rounded(rem(8.))
                                         .bg(rgba(t.bg_sunken))
                                         .border_1()
-                                        .border_color(rgba(t.border_color))
+                                        .border_color(rgba(lerp_rgb(
+                                            t.border_color,
+                                            t.border_strong,
+                                            sel_fade,
+                                        )))
                                         .cursor_pointer()
-                                        .hover(|s| s.border_color(rgba(t.border_strong)))
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
+                                        .on_hover({
+                                            let root = root.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        "modal-space-select",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
                                         .on_mouse_down(MouseButton::Left, {
                                             let root = root.clone();
                                             move |_, _, cx| {
@@ -564,6 +604,8 @@ pub fn render_create_modal(
                                         &t_copy,
                                         root.clone(),
                                         spaces,
+                                        modal.popover_progress,
+                                        fades,
                                     ))
                                 }),
                         )
@@ -585,7 +627,11 @@ pub fn render_create_modal(
                                     .rounded(rem(8.))
                                     .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
                                     .border_1()
-                                    .border_color(rgba(t.border_color))
+                                    .border_color(rgba(lerp_rgb(
+                                        t.border_color,
+                                        t.border_strong,
+                                        cancel_fade,
+                                    )))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -670,39 +716,44 @@ pub fn render_create_modal(
     .into_any_element()
 }
 
-/// 10-color + 70 solid filled icon picker popover (icons only, no emojis).
+/// 10 square-rounded color chips + 70 compact solid filled icons (no emojis).
 fn render_icon_color_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
     modal: &CreateModalState,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
+    let is_dark = t.is_dark();
     let selected_icon = modal.icon.clone();
     let selected_color_idx = modal.color_idx.min(9);
     let active_tag = t.tag_colors[selected_color_idx];
+    let check_color = if is_dark { t.bg_sunken } else { 0xffffffff };
 
     deferred(
         div()
             .id("modal-icon-popover")
             .occlude()
             .absolute()
-            .top(rem(58.))
+            .top(rem(52.))
             .left_0()
-            .w(rem(312.))
-            .p(rem(10.))
-            .rounded(rem(12.))
+            .w(rem(254.))
+            .p(rem(7.))
+            .rounded(rem(11.))
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])
+            .opacity(modal.popover_progress.clamp(0.0, 1.0))
             .flex()
             .flex_col()
-            .gap(rem(10.))
+            .gap(rem(7.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 10 color swatches
+            // 10 compact squircle color chips with light/dark border, hover darken fade, & checkmark
             .child(
                 div()
                     .w_full()
+                    .px(rem(2.))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -710,41 +761,56 @@ fn render_icon_color_popover(
                     .children((0..10).map(|idx| {
                         let tc = t_copy.tag_colors[idx];
                         let is_sel = idx == selected_color_idx;
-                        let root = root.clone();
+                        let key = format!("modal-chip-{idx}");
+                        let hov = fades.get(&key).copied().unwrap_or(0.0);
+                        let chip_bg = lerp_rgb(tc.fg, 0x000000ff, hov * 0.20);
+                        let chip_border = if is_dark {
+                            lerp_rgb(chip_bg, 0xffffffff, 0.28)
+                        } else {
+                            lerp_rgb(chip_bg, 0x000000ff, 0.24)
+                        };
+                        let root_h = root.clone();
+                        let root_c = root.clone();
                         div()
                             .id(format!("modal-swatch-{idx}"))
-                            .w(rem(22.))
-                            .h(rem(22.))
-                            .rounded(rem(99.))
+                            .w(rem(18.))
+                            .h(rem(18.))
+                            .rounded(rem(7.))
+                            .bg(rgba(chip_bg))
+                            .border_1()
+                            .border_color(rgba(chip_border))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .when(is_sel, |el| {
-                                el.border_2().border_color(rgba(t_copy.text_primary))
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_h.update(cx, |r, cx| {
+                                    r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
+                                });
                             })
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ =
-                                    root.update(cx, |r, cx| r.set_modal_color(idx, cx));
+                                let _ = root_c.update(cx, |r, cx| r.set_modal_color(idx, cx));
                                 cx.stop_propagation();
                             })
-                            .child(
-                                div()
-                                    .w(rem(16.))
-                                    .h(rem(16.))
-                                    .rounded(rem(99.))
-                                    .bg(rgba(tc.fg)),
-                            )
+                            .when(is_sel, |el| {
+                                el.child(
+                                    svg()
+                                        .data(MODAL_CHECK_ICON)
+                                        .w(rem(11.))
+                                        .h(rem(11.))
+                                        .text_color(rgba(check_color)),
+                                )
+                            })
                     })),
             )
             .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
-            // 70 solid filled icons in 7 rows x 10 columns
+            // 70 compact solid filled icons in 7 rows x 10 columns (all tinted by selected color)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(rem(2.))
+                    .gap(rem(1.))
                     .children(FILLED_ICONS.chunks(10).enumerate().map(|(row_i, row)| {
                         div()
                             .id(format!("icon-row-{row_i}"))
@@ -752,15 +818,16 @@ fn render_icon_color_popover(
                             .flex()
                             .flex_row()
                             .justify_between()
+                            .gap(rem(1.))
                             .children(row.iter().map(|(name, svg_bytes)| {
                                 let icon_name = (*name).to_string();
                                 let is_sel = selected_icon == *name;
                                 let root = root.clone();
                                 div()
                                     .id(format!("modal-ic-{name}"))
-                                    .w(rem(27.))
-                                    .h(rem(27.))
-                                    .rounded(rem(6.))
+                                    .w(rem(23.))
+                                    .h(rem(23.))
+                                    .rounded(rem(5.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -780,13 +847,9 @@ fn render_icon_color_popover(
                                     .child(
                                         svg()
                                             .data(*svg_bytes)
-                                            .w(rem(15.))
-                                            .h(rem(15.))
-                                            .text_color(rgba(if is_sel {
-                                                active_tag.fg
-                                            } else {
-                                                t_copy.text_secondary
-                                            })),
+                                            .w(rem(14.))
+                                            .h(rem(14.))
+                                            .text_color(rgba(active_tag.fg)),
                                     )
                             }))
                     })),
@@ -800,6 +863,8 @@ fn render_space_dropdown(
     t: &Theme,
     root: WeakEntity<RootView>,
     spaces: &[SpaceRecord],
+    progress: f32,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
     deferred(
@@ -807,7 +872,7 @@ fn render_space_dropdown(
             .id("modal-space-dropdown")
             .occlude()
             .absolute()
-            .top(rem(58.))
+            .top(rem(52.))
             .left_0()
             .w_full()
             .px(rem(PANEL_PADDING_X))
@@ -818,26 +883,35 @@ fn render_space_dropdown(
             .border_1()
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])
+            .opacity(progress.clamp(0.0, 1.0))
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(spaces.iter().map(|sp| {
                 let sid = sp.id;
                 let sp_tag = t_copy.tag_color(sp.color);
-                let root = root.clone();
+                let opt_key = format!("modal-sp-opt-{sid}");
+                let opt_fade = fades.get(&opt_key).copied().unwrap_or(0.0);
+                let root_h = root.clone();
+                let root_c = root.clone();
                 div()
                     .id(format!("modal-sp-opt-{sid}"))
                     .h(rem(ENTRY_HEIGHT + 4.0))
                     .px(rem(6.))
                     .rounded(rem(8.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .bg(rgba(with_alpha(t_copy.bg_hover, opt_fade)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(rem(8.))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_h.update(cx, |r, cx| {
+                            r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = root.update(cx, |r, cx| r.set_modal_space(sid, cx));
+                        let _ = root_c.update(cx, |r, cx| r.set_modal_space(sid, cx));
                         cx.stop_propagation();
                     })
                     .child(
@@ -854,8 +928,8 @@ fn render_space_dropdown(
                             .child(
                                 svg()
                                     .data(icon_by_name(&sp.icon))
-                                    .w(rem(11.))
-                                    .h(rem(11.))
+                                    .w(rem(12.))
+                                    .h(rem(12.))
                                     .text_color(rgba(sp_tag.fg)),
                             ),
                     )

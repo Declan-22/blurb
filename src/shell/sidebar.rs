@@ -289,8 +289,8 @@ pub fn render_sidebar(
                                         .child(
                                             svg()
                                                 .data(icon_by_name(&space.icon))
-                                                .w(rem(11.))
-                                                .h(rem(11.))
+                                                .w(rem(12.))
+                                                .h(rem(12.))
                                                 .text_color(rgba(space_tag.fg)),
                                         ),
                                 )

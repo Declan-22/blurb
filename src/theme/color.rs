@@ -93,25 +93,25 @@ pub const LIGHT: Palette = {
 
         tag_colors: [
             // 0: Neutral Gray
-            TagColor { bg: 0xe8e7e3ff, border: 0xd0cfcaff, fg: 0x5c5b57ff },
+            TagColor { bg: 0xe8e7e3ff, border: 0xdddcd7ff, fg: 0x5c5b57ff },
             // 1: Coral Red
-            TagColor { bg: 0xfbe6e4ff, border: 0xf0bfbaff, fg: 0xc4433cff },
+            TagColor { bg: 0xfbe6e4ff, border: 0xf3d4d1ff, fg: 0xc4433cff },
             // 2: Warm Orange
-            TagColor { bg: 0xfcece0ff, border: 0xf2cbaeff, fg: 0xc86419ff },
+            TagColor { bg: 0xfcece0ff, border: 0xf4dccaff, fg: 0xc86419ff },
             // 3: Amber Gold
-            TagColor { bg: 0xfaf2dbff, border: 0xebd79eff, fg: 0xa67a14ff },
+            TagColor { bg: 0xfaf2dbff, border: 0xf0e4c2ff, fg: 0xa67a14ff },
             // 4: Chartreuse Lime
-            TagColor { bg: 0xf0f4d8ff, border: 0xd5df95ff, fg: 0x718200ff },
+            TagColor { bg: 0xf0f4d8ff, border: 0xe2e8beff, fg: 0x718200ff },
             // 5: Sage Green
-            TagColor { bg: 0xe4f2e5ff, border: 0xb8dabaff, fg: 0x3b7a44ff },
+            TagColor { bg: 0xe4f2e5ff, border: 0xd0e6d2ff, fg: 0x3b7a44ff },
             // 6: Teal Cyan
-            TagColor { bg: 0xe0f2f2ff, border: 0xadd8d8ff, fg: 0x26797cff },
+            TagColor { bg: 0xe0f2f2ff, border: 0xcbe5e5ff, fg: 0x26797cff },
             // 7: Steel Blue
-            TagColor { bg: 0xe3eefaff, border: 0xb6d1f0ff, fg: 0x2f6cb8ff },
+            TagColor { bg: 0xe3eefaff, border: 0xcfe0f3ff, fg: 0x2f6cb8ff },
             // 8: Soft Violet
-            TagColor { bg: 0xeee8faff, border: 0xd0c1f0ff, fg: 0x6f48b8ff },
+            TagColor { bg: 0xeee8faff, border: 0xdfd5f3ff, fg: 0x6f48b8ff },
             // 9: Rose Pink
-            TagColor { bg: 0xfae6f0ff, border: 0xecbadaff, fg: 0xb83d7aff },
+            TagColor { bg: 0xfae6f0ff, border: 0xf2d3e2ff, fg: 0xb83d7aff },
         ],
     }
 };
@@ -162,25 +162,25 @@ pub const DARK: Palette = {
 
         tag_colors: [
             // 0: Neutral Gray
-            TagColor { bg: 0x2e2d2aff, border: 0x45443fff, fg: 0xb4b3aeff },
+            TagColor { bg: 0x2e2d2aff, border: 0x3a3935ff, fg: 0xb4b3aeff },
             // 1: Coral Red
-            TagColor { bg: 0x38201eff, border: 0x5e312eff, fg: 0xeb7870ff },
+            TagColor { bg: 0x38201eff, border: 0x482a27ff, fg: 0xeb7870ff },
             // 2: Warm Orange
-            TagColor { bg: 0x382618ff, border: 0x613f24ff, fg: 0xee964bff },
+            TagColor { bg: 0x382618ff, border: 0x483220ff, fg: 0xee964bff },
             // 3: Amber Gold
-            TagColor { bg: 0x362d18ff, border: 0x5c4c24ff, fg: 0xe2ba58ff },
+            TagColor { bg: 0x362d18ff, border: 0x463b20ff, fg: 0xe2ba58ff },
             // 4: Chartreuse Lime
-            TagColor { bg: 0x2c3018ff, border: 0x4c5424ff, fg: 0xc2d63dff },
+            TagColor { bg: 0x2c3018ff, border: 0x3b4021ff, fg: 0xc2d63dff },
             // 5: Sage Green
-            TagColor { bg: 0x1e3021ff, border: 0x305236ff, fg: 0x6ec27aff },
+            TagColor { bg: 0x1e3021ff, border: 0x29402dff, fg: 0x6ec27aff },
             // 6: Teal Cyan
-            TagColor { bg: 0x1a2f30ff, border: 0x2b5052ff, fg: 0x5cc2c6ff },
+            TagColor { bg: 0x1a2f30ff, border: 0x243f40ff, fg: 0x5cc2c6ff },
             // 7: Steel Blue
-            TagColor { bg: 0x1d2a3bff, border: 0x2e4866ff, fg: 0x6da8f0ff },
+            TagColor { bg: 0x1d2a3bff, border: 0x27384eff, fg: 0x6da8f0ff },
             // 8: Soft Violet
-            TagColor { bg: 0x2a223bff, border: 0x483866ff, fg: 0xae8cf0ff },
+            TagColor { bg: 0x2a223bff, border: 0x382e4eff, fg: 0xae8cf0ff },
             // 9: Rose Pink
-            TagColor { bg: 0x38202eff, border: 0x5e314bff, fg: 0xe87ab0ff },
+            TagColor { bg: 0x38202eff, border: 0x482a3bff, fg: 0xe87ab0ff },
         ],
     }
 };

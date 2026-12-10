@@ -1,21 +1,22 @@
-//! On-demand local transcription worker backed by `transcribe-rs`
-//! (NVIDIA Parakeet TDT 0.6B v3 INT8 ONNX with DirectML / CoreML).
+//! On-demand local transcription worker backed by `transcribe-cpp`
+//! (NVIDIA Parakeet TDT 0.6B v3 Q8_0 GGUF on `ggml-vulkan` / `metal`).
 //!
 //! Memory lifecycle:
 //! - Model is NOT loaded at app startup (idle RAM stays <100 MB).
-//! - Calling `RecordingSession::start(...)` loads Parakeet + starts dual-channel audio capture.
+//! - Calling `RecordingSession::start(...)` loads Parakeet GGUF (offloading weights to GPU VRAM
+//!   via Vulkan/Metal so CPU RAM stays <250 MB) and starts dual-channel audio capture.
 //! - Calling `stop()` (or dropping `RecordingSession`) stops audio capture, drains the final
-//!   utterance, and explicitly drops `ParakeetModel` so RSS returns immediately to <100 MB.
+//!   utterance, and explicitly drops `Session` + `Model` so VRAM & RSS return immediately to idle.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use transcribe_rs::onnx::Quantization;
-use transcribe_rs::onnx::parakeet::ParakeetModel;
-use transcribe_rs::{SpeechModel, TranscribeOptions};
+use transcribe_cpp::{Model, RunOptions, Session};
+
+static ASR_BACKENDS_INIT: OnceLock<()> = OnceLock::new();
 
 use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::persist::SpeakerChannel;
@@ -24,6 +25,10 @@ use crate::persist::SpeakerChannel;
 pub enum TranscriptEvent {
     Status(String),
     Ready,
+    Partial {
+        channel: SpeakerChannel,
+        text: String,
+    },
     Segment {
         channel: SpeakerChannel,
         start_ms: i64,
@@ -38,22 +43,25 @@ pub struct RecordingSession {
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<TranscriptEvent>>>,
     levels: Arc<AudioLevels>,
+    transcribing_ch: Arc<AtomicU8>,
 }
 
 impl RecordingSession {
     pub fn start(
         meeting_id: i64,
-        model_dir: PathBuf,
+        model_path: PathBuf,
         input_device: Option<String>,
         output_device: Option<String>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let levels = Arc::new(AudioLevels::default());
+        let transcribing_ch = Arc::new(AtomicU8::new(0));
 
         let stop_bg = stop_flag.clone();
         let events_bg = events.clone();
         let levels_bg = levels.clone();
+        let transcribing_bg = transcribing_ch.clone();
 
         std::thread::spawn(move || {
             let push = |ev: TranscriptEvent| {
@@ -63,23 +71,39 @@ impl RecordingSession {
             };
 
             push(TranscriptEvent::Status(
-                "Loading Parakeet TDT 0.6B v3...".to_string(),
+                "Loading Parakeet TDT 0.6B v3 (GGUF)...".to_string(),
             ));
 
-            let mut model = match ParakeetModel::load(&model_dir, &Quantization::Int8) {
+            ASR_BACKENDS_INIT.get_or_init(|| {
+                let _ = transcribe_cpp::init_backends_default();
+            });
+
+            let model = match Model::load(&model_path) {
                 Ok(m) => m,
                 Err(e) => {
                     push(TranscriptEvent::Error(format!(
-                        "Failed to load Parakeet model: {e}"
+                        "Failed to load Parakeet GGUF: {e}"
                     )));
                     push(TranscriptEvent::Stopped);
                     return;
                 }
             };
-            // Reclaim ONNX Runtime's temporary model-unpacking scratch pages immediately.
-            trim_working_set();
+            let mut session = match model.session() {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(model);
+                    trim_working_set();
+                    push(TranscriptEvent::Error(format!(
+                        "Failed to create transcription session: {e}"
+                    )));
+                    push(TranscriptEvent::Stopped);
+                    return;
+                }
+            };
+            eprintln!("[blurb::asr] ready");
 
             if stop_bg.load(Ordering::Relaxed) {
+                drop(session);
                 drop(model);
                 trim_working_set();
                 push(TranscriptEvent::Stopped);
@@ -95,6 +119,7 @@ impl RecordingSession {
             ) {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(session);
                     drop(model);
                     trim_working_set();
                     push(TranscriptEvent::Error(e));
@@ -105,16 +130,19 @@ impl RecordingSession {
 
             push(TranscriptEvent::Ready);
 
-            let opts = TranscribeOptions::default();
+            let opts = RunOptions::default();
 
             loop {
                 if stop_bg.load(Ordering::Relaxed) {
-                    // Stop capture & flush any final speech chunk, then drain remaining queue
+                    // Stop capture & flush any final speech chunk, then drain remaining final chunks
                     drop(capture);
                     while let Ok(utt) = rx.try_recv() {
-                        transcribe_utterance(&mut model, utt, &opts, &push);
+                        if utt.is_final {
+                            transcribe_utterance(&mut session, utt, &opts, &transcribing_bg, &push);
+                        }
                     }
-                    // Explicitly drop the model and trim freed heap pages immediately
+                    // Explicitly drop session & model so VRAM and CPU RAM free immediately
+                    drop(session);
                     drop(model);
                     trim_working_set();
                     push(TranscriptEvent::Stopped);
@@ -122,12 +150,33 @@ impl RecordingSession {
                 }
 
                 match rx.recv_timeout(Duration::from_millis(80)) {
-                    Ok(utt) => {
-                        transcribe_utterance(&mut model, utt, &opts, &push);
+                    Ok(mut utt) => {
+                        // If newer chunks are already queued, coalesce stale partials so live UI never lags
+                        let mut pending: Vec<AudioUtterance> = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            if !utt.is_final && next.channel == utt.channel {
+                                utt = next;
+                            } else {
+                                pending.push(next);
+                            }
+                        }
+                        transcribe_utterance(&mut session, utt, &opts, &transcribing_bg, &push);
+                        for p in pending {
+                            if p.is_final || !stop_bg.load(Ordering::Relaxed) {
+                                transcribe_utterance(
+                                    &mut session,
+                                    p,
+                                    &opts,
+                                    &transcribing_bg,
+                                    &push,
+                                );
+                            }
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         drop(capture);
+                        drop(session);
                         drop(model);
                         trim_working_set();
                         push(TranscriptEvent::Stopped);
@@ -142,6 +191,7 @@ impl RecordingSession {
             stop_flag,
             events,
             levels,
+            transcribing_ch,
         }
     }
 
@@ -159,6 +209,15 @@ impl RecordingSession {
     pub fn levels(&self) -> (f32, f32) {
         self.levels.get()
     }
+
+    /// Returns whichever channel currently has detected voice or an active transcription job.
+    pub fn active_channel(&self) -> Option<SpeakerChannel> {
+        match self.transcribing_ch.load(Ordering::Relaxed) {
+            1 => Some(SpeakerChannel::Mic),
+            2 => Some(SpeakerChannel::Desktop),
+            _ => self.levels.speaking(),
+        }
+    }
 }
 
 impl Drop for RecordingSession {
@@ -168,20 +227,35 @@ impl Drop for RecordingSession {
 }
 
 fn transcribe_utterance(
-    model: &mut ParakeetModel,
+    session: &mut Session,
     utt: AudioUtterance,
-    opts: &TranscribeOptions,
+    opts: &RunOptions,
+    transcribing_ch: &AtomicU8,
     push: &impl Fn(TranscriptEvent),
 ) {
-    match model.transcribe(&utt.samples, opts) {
+    let ch_code = match utt.channel {
+        SpeakerChannel::Mic => 1,
+        SpeakerChannel::Desktop => 2,
+    };
+    transcribing_ch.store(ch_code, Ordering::Relaxed);
+    let res = session.run(&utt.samples, opts);
+    transcribing_ch.store(0, Ordering::Relaxed);
+    match res {
         Ok(res) => {
             let text = res.text.trim().to_string();
             if !text.is_empty() {
-                push(TranscriptEvent::Segment {
-                    channel: utt.channel,
-                    start_ms: utt.start_ms,
-                    text,
-                });
+                if utt.is_final {
+                    push(TranscriptEvent::Segment {
+                        channel: utt.channel,
+                        start_ms: utt.start_ms,
+                        text,
+                    });
+                } else {
+                    push(TranscriptEvent::Partial {
+                        channel: utt.channel,
+                        text,
+                    });
+                }
             }
         }
         Err(e) => {

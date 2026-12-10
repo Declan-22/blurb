@@ -870,7 +870,7 @@ impl gpui::RenderOnce for TabBar {
                                 let is_active = self.active == Some(i);
                                 let is_hovered =
                                     tab_reorder.is_none() && self.hovered == Some(tab_id);
-                                let is_recording = self.recording_id == Some(tab_id);
+                                let _is_recording = self.recording_id == Some(tab_id);
                                 let is_dragging = tab_reorder
                                     .is_some_and(|d| d.active && d.tab_id == tab_id);
                                 let is_pressed =
@@ -987,32 +987,6 @@ impl gpui::RenderOnce for TabBar {
                                             },
                                         ))
                                         .with_priority(base_z + 1),
-                                    )
-                                    .child(
-                                        deferred(
-                                            div()
-                                                .absolute()
-                                                .right(rem(4.))
-                                                .top_0()
-                                                .bottom(px(0.))
-                                                .w(rem(16.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    div()
-                                                        .w(rem(6.))
-                                                        .h(rem(6.))
-                                                        .rounded(rem(3.))
-                                                        .bg(rgba(t.error))
-                                                        .opacity(if is_recording && !is_hovered {
-                                                            1.0
-                                                        } else {
-                                                            0.0
-                                                        }),
-                                                ),
-                                        )
-                                        .with_priority(base_z + 3),
                                     )
                                     .child(
                                         deferred(

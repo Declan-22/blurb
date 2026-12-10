@@ -1,9 +1,6 @@
-//! Floating bottom transcript card (Desktop audio on left, Mic on right)
-//! that smoothly morphs into a compact bottom pill:
-//!   [ Waveform button (tooltip: "Show Transcript") ] [ Play / Stop button ]
+//! Right-side collapsible & resizable Transcript Rail (Desktop audio on left, Mic on right).
 //!
 //! Includes:
-//! - Draggable top edge to resize card height vertically
 //! - Animated two-stage inline search box (border fade -> slide right, X to clear) + match highlighting
 //! - Interactive hoverable/draggable scrollbar & top scroll gradient fade-out
 //! - Fade-in Audio Device & Transcription Model pickers
@@ -20,17 +17,14 @@ use gpui::{
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
-use crate::icons::{
-    ICON_CHECK, ICON_COPY, ICON_MINIMIZE, ICON_PLAY, ICON_SEARCH, ICON_SLIDERS, ICON_STOP,
-    ICON_WAVEFORM,
-};
+use crate::icons::{ICON_CHECK, ICON_COPY, ICON_MINIMIZE, ICON_SEARCH, ICON_SLIDERS};
 use crate::models::{PARAKEET_V3_ID, is_model_downloaded};
 use crate::persist::{SpeakerChannel, TranscriptSegment};
 use crate::theme::{FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
-const PILL_W: f32 = 96.0;
-const PILL_H: f32 = 42.0;
-const CARD_W: f32 = 500.0;
+pub const DEFAULT_TRANSCRIPT_RAIL_WIDTH: f32 = 360.0;
+pub const MIN_TRANSCRIPT_RAIL_WIDTH: f32 = 260.0;
+pub const MAX_TRANSCRIPT_RAIL_WIDTH: f32 = 580.0;
 
 const CHEVRON_UP_DOWN_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -43,14 +37,15 @@ const ICON_CLOSE_SM: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 </svg>"#;
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_transcript_overlay(
+pub fn render_transcript_rail(
     t: &Theme,
     root: WeakEntity<RootView>,
     segments: &[TranscriptSegment],
-    progress: f32,
-    card_height: f32,
+    rail_width: f32,
     is_recording: bool,
-    audio_level: f32,
+    active_channel: Option<SpeakerChannel>,
+    partial_live: Option<(SpeakerChannel, &str)>,
+    anim_secs: f32,
     status_text: Option<&str>,
     scroll_handle: &ScrollHandle,
     scrollbar_dragging: bool,
@@ -70,16 +65,6 @@ pub fn render_transcript_overlay(
     search_progress: f32,
     search_caret_visible: bool,
 ) -> AnyElement {
-    let p = progress.clamp(0.0, 1.0);
-    let eased = p * p * (3.0 - 2.0 * p);
-
-    let width = PILL_W + (CARD_W - PILL_W) * eased;
-    let height = PILL_H + (card_height - PILL_H) * eased;
-    let bottom = 20.0 - 2.0 * eased;
-
-    let pill_opacity = (1.0 - p / 0.32).clamp(0.0, 1.0);
-    let card_opacity = ((p - 0.22) / 0.78).clamp(0.0, 1.0);
-
     let show_tt = |id: &str| tooltip_display == Some(id) && tooltip_progress > 0.005;
 
     let t_copy = *t;
@@ -97,307 +82,123 @@ pub fn render_transcript_overlay(
         with_alpha(t.accent, 0.30)
     };
 
+    // Two-stage search box animation:
+    // Stage 1 (0.0 -> 0.25): border fades in
+    // Stage 2 (0.18 -> 1.0): box slides smoothly right with bg_elevated
+    let sp = search_progress.clamp(0.0, 1.0);
+    let border_alpha = (sp / 0.25).clamp(0.0, 1.0);
+    let slide_raw = ((sp - 0.18) / 0.82).clamp(0.0, 1.0);
+    let slide = slide_raw * slide_raw * (3.0 - 2.0 * slide_raw);
+    let max_search_extra = (rail_width - 108.0).clamp(100.0, 200.0);
+    let search_box_w = 26.0 + max_search_extra * slide;
+    let show_close_icon = search_open || sp > 0.18;
+    let bubble_max_w = (rail_width - 60.0).max(160.0);
+
     div()
-        .id("transcript-morph-anchor")
-        .absolute()
-        .bottom(rem(bottom))
-        .left_0()
-        .right_0()
+        .id("transcript-rail")
+        .relative()
+        .w(rem(rail_width))
+        .h_full()
+        .rounded(rem(16.))
+        .bg(rgba(t.bg_elevated))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .shadow(vec![t.shadow_md()])
+        .overflow_hidden()
         .flex()
-        .justify_center()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, {
+            let root = root.clone();
+            move |_, _, cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.close_transcript_popovers(cx);
+                });
+                cx.stop_propagation();
+            }
+        })
+        // Rail header: animated expanding Search box + Copy & Minimize buttons (no bottom divider)
         .child(
             div()
-                .id("transcript-morph-shell")
-                .relative()
-                .w(rem(width))
-                .h(rem(height))
-                .rounded(rem(14.))
-                .bg(rgba(t.bg_elevated))
-                .border_1()
-                .border_color(rgba(t.border_color))
-                .shadow(vec![if p > 0.35 {
-                    t.shadow_lg()
-                } else {
-                    t.shadow_md()
-                }])
-                .when(p > 0.02, |el| el.overflow_hidden())
-                .on_mouse_down(MouseButton::Left, {
-                    let root = root.clone();
-                    move |_, _, cx| {
-                        let _ = root.update(cx, |r, cx| {
-                            r.close_transcript_popovers(cx);
-                        });
-                        cx.stop_propagation();
-                    }
-                })
-                // Minimized pill contents
-                .when(pill_opacity > 0.01, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .opacity(pill_opacity)
-                            .p(rem(4.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .gap(rem(4.))
-                            .child(
-                                div()
-                                    .id("pill-waveform-btn")
-                                    .relative()
-                                    .h(rem(32.))
-                                    .px(rem(12.))
-                                    .rounded(rem(10.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(t.bg_hover)))
-                                    .on_hover({
-                                        let root = root.clone();
-                                        move |hovered, _, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                if *hovered {
-                                                    r.set_toolbar_tooltip_hover(
-                                                        Some("pill-waveform"),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    r.clear_toolbar_tooltip_hover(
-                                                        "pill-waveform",
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }
-                                    })
-                                    .on_mouse_down(MouseButton::Left, {
-                                        let root = root.clone();
-                                        move |_, _, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                r.dismiss_toolbar_tooltip("pill-waveform", cx);
-                                                r.toggle_transcript(cx);
-                                            });
-                                            cx.stop_propagation();
-                                        }
-                                    })
-                                    .child(if is_recording {
-                                        render_live_waveform(audio_level, t.success)
-                                    } else {
-                                        svg()
-                                            .data(ICON_WAVEFORM)
-                                            .w(rem(18.))
-                                            .h(rem(18.))
-                                            .text_color(rgba(t.text_primary))
-                                            .into_any_element()
-                                    })
-                                    .when(p < 0.05 && show_tt("pill-waveform"), |el| {
-                                        el.child(render_anchored_tooltip(
-                                            "Show Transcript",
-                                            None,
-                                            tooltip_progress,
-                                            t,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(1.))
-                                    .h(rem(16.))
-                                    .bg(rgba(t.border_color)),
-                            )
-                            .child(
-                                div()
-                                    .id("pill-play-stop-btn")
-                                    .relative()
-                                    .w(rem(32.))
-                                    .h(rem(32.))
-                                    .rounded(rem(10.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .bg(rgba(if is_recording {
-                                        with_alpha(t.error, 0.16)
-                                    } else {
-                                        0x00000000
-                                    }))
-                                    .hover(|s| {
-                                        s.bg(rgba(if is_recording {
-                                            with_alpha(t.error, 0.26)
+                .px(rem(8.))
+                .py(rem(6.))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                // Animated Search container (icon pinned on left, box slides right)
+                .child(
+                    div()
+                        .id("transcript-search-box")
+                        .w(rem(search_box_w))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .bg(rgba(t.bg_elevated))
+                        .border_1()
+                        .border_color(rgba(with_alpha(t.border_color, border_alpha)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .when(slide > 0.01, |box_el| {
+                            box_el.cursor_text().on_mouse_down(MouseButton::Left, {
+                                let root = root.clone();
+                                move |_, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.focus_transcript_search(cx)
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
+                        })
+                        // Pinned left icon button (Search -> X when open)
+                        .child(
+                            div()
+                                .id("transcript-search-btn")
+                                .relative()
+                                .w(rem(24.))
+                                .h(rem(24.))
+                                .rounded(rem(7.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                .on_hover({
+                                    let root = root.clone();
+                                    move |hovered, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            if *hovered {
+                                                r.set_toolbar_tooltip_hover(
+                                                    Some("tr-search"),
+                                                    cx,
+                                                );
+                                            } else {
+                                                r.clear_toolbar_tooltip_hover("tr-search", cx);
+                                            }
+                                        });
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = root.clone();
+                                    move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.dismiss_toolbar_tooltip("tr-search", cx);
+                                            r.toggle_transcript_search(cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(
+                                    svg()
+                                        .data(if show_close_icon {
+                                            ICON_CLOSE_SM
                                         } else {
-                                            t.bg_hover
-                                        }))
-                                    })
-                                    .on_hover({
-                                        let root = root.clone();
-                                        move |hovered, _, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                if *hovered {
-                                                    r.set_toolbar_tooltip_hover(
-                                                        Some("pill-play-stop"),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    r.clear_toolbar_tooltip_hover(
-                                                        "pill-play-stop",
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }
-                                    })
-                                    .on_mouse_down(MouseButton::Left, {
-                                        let root = root.clone();
-                                        move |_, _, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                r.dismiss_toolbar_tooltip("pill-play-stop", cx);
-                                                r.toggle_recording(cx);
-                                            });
-                                            cx.stop_propagation();
-                                        }
-                                    })
-                                    .child(
-                                        svg()
-                                            .data(if is_recording { ICON_STOP } else { ICON_PLAY })
-                                            .w(rem(14.))
-                                            .h(rem(14.))
-                                            .text_color(rgba(if is_recording {
-                                                t.error
-                                            } else {
-                                                t.text_primary
-                                            })),
-                                    )
-                                    .when(p < 0.05 && show_tt("pill-play-stop"), |el| {
-                                        el.child(render_anchored_tooltip(
-                                            if is_recording {
-                                                "Stop Transcription"
-                                            } else {
-                                                "Start Transcription"
-                                            },
-                                            None,
-                                            tooltip_progress,
-                                            t,
-                                        ))
-                                    }),
-                            ),
-                    )
-                })
-                // Expanded transcript card contents
-                .when(card_opacity > 0.01, |el| {
-                    // Two-stage search box animation:
-                    // Stage 1 (0.0 -> 0.25): border fades in
-                    // Stage 2 (0.18 -> 1.0): box slides smoothly right with bg_elevated
-                    let sp = search_progress.clamp(0.0, 1.0);
-                    let border_alpha = (sp / 0.25).clamp(0.0, 1.0);
-                    let slide_raw = ((sp - 0.18) / 0.82).clamp(0.0, 1.0);
-                    let slide = slide_raw * slide_raw * (3.0 - 2.0 * slide_raw);
-                    let search_box_w = 26.0 + 190.0 * slide;
-                    let show_close_icon = search_open || sp > 0.18;
-
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .opacity(card_opacity)
-                            .flex()
-                            .flex_col()
-                            // Card header: animated expanding Search box + Minimize button
-                            .child(
-                                div()
-                                    .p(rem(6.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    // Animated Search container (icon pinned on left, box slides right)
-                                    .child(
-                                        div()
-                                            .id("transcript-search-box")
-                                            .w(rem(search_box_w))
-                                            .h(rem(26.))
-                                            .rounded(rem(8.))
-                                            .bg(rgba(t.bg_elevated))
-                                            .border_1()
-                                            .border_color(rgba(with_alpha(
-                                                t.border_color,
-                                                border_alpha,
-                                            )))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .when(slide > 0.01, |box_el| {
-                                                box_el.cursor_text().on_mouse_down(
-                                                    MouseButton::Left,
-                                                    {
-                                                        let root = root.clone();
-                                                        move |_, _, cx| {
-                                                            let _ = root.update(cx, |r, cx| {
-                                                                r.focus_transcript_search(cx)
-                                                            });
-                                                            cx.stop_propagation();
-                                                        }
-                                                    },
-                                                )
-                                            })
-                                            // Pinned left icon button (Search -> X when open)
-                                            .child(
-                                                div()
-                                                    .id("transcript-search-btn")
-                                                    .relative()
-                                                    .w(rem(24.))
-                                                    .h(rem(24.))
-                                                    .rounded(rem(7.))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                    .on_hover({
-                                                        let root = root.clone();
-                                                        move |hovered, _, cx| {
-                                                            let _ = root.update(cx, |r, cx| {
-                                                                if *hovered {
-                                                                    r.set_toolbar_tooltip_hover(
-                                                                        Some("tr-search"),
-                                                                        cx,
-                                                                    );
-                                                                } else {
-                                                                    r.clear_toolbar_tooltip_hover(
-                                                                        "tr-search",
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            });
-                                                        }
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, {
-                                                        let root = root.clone();
-                                                        move |_, _, cx| {
-                                                            let _ = root.update(cx, |r, cx| {
-                                                                r.dismiss_toolbar_tooltip(
-                                                                    "tr-search",
-                                                                    cx,
-                                                                );
-                                                                r.toggle_transcript_search(cx);
-                                                            });
-                                                            cx.stop_propagation();
-                                                        }
-                                                    })
-                                                    .child(
-                                                        svg()
-                                                            .data(if show_close_icon {
-                                                                ICON_CLOSE_SM
-                                                            } else {
-                                                                ICON_SEARCH
-                                                            })
-                                                            .w(rem(14.))
-                                                            .h(rem(14.))
-                                                            .text_color(rgba(t.text_muted)),
+                                            ICON_SEARCH
+                                        })
+                                        .w(rem(14.))
+                                        .h(rem(14.))
+                                        .text_color(rgba(t.text_muted)),
                                                     )
                                                     .when(show_tt("tr-search"), |tt_el| {
                                                         tt_el.child(render_anchored_tooltip(
@@ -606,6 +407,8 @@ pub fn render_transcript_overlay(
                                 let max_y = scroll_handle.max_offset().y.as_f32().max(0.0);
                                 let vp_h = scroll_handle.bounds().size.height.as_f32().max(1.0);
                                 let top_fade_opacity = (scroll_y / 18.0).clamp(0.0, 1.0);
+                                let bottom_fade_opacity =
+                                    ((max_y - scroll_y) / 18.0).clamp(0.0, 1.0);
                                 let show_scrollbar = max_y > 1.0 && vp_h > 24.0;
                                 let track_h = (vp_h - 8.0).max(16.0);
                                 let min_thumb = 22.0_f32.min(track_h);
@@ -638,23 +441,29 @@ pub fn render_transcript_overlay(
                                             .flex()
                                             .flex_col()
                                             .gap(rem(7.))
-                                            .when(filtered.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .py(rem(40.))
-                                                        .text_center()
-                                                        .font_family(FONT_UI)
-                                                        .text_size(rem(12.5))
-                                                        .text_color(rgba(t.text_muted))
-                                                        .child(if let Some(st) = status_text {
-                                                            st.to_string()
-                                                        } else if segments.is_empty() {
-                                                            "Press Play to start local Parakeet transcription.".to_string()
-                                                        } else {
-                                                            "No transcript lines match your search.".to_string()
-                                                        }),
-                                                )
-                                            })
+                                            .when(
+                                                filtered.is_empty()
+                                                    && !(is_recording
+                                                        && (active_channel.is_some()
+                                                            || partial_live.is_some())),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .py(rem(40.))
+                                                            .text_center()
+                                                            .font_family(FONT_UI)
+                                                            .text_size(rem(12.5))
+                                                            .text_color(rgba(t.text_muted))
+                                                            .child(if let Some(st) = status_text {
+                                                                st.to_string()
+                                                            } else if segments.is_empty() {
+                                                                "Press Play to start local Parakeet transcription.".to_string()
+                                                            } else {
+                                                                "No transcript lines match your search.".to_string()
+                                                            }),
+                                                    )
+                                                },
+                                            )
                                             .children(filtered.into_iter().map(|seg| {
                                                 let is_mic = seg.channel == SpeakerChannel::Mic;
                                                 let bubble_content: AnyElement =
@@ -699,7 +508,7 @@ pub fn render_transcript_overlay(
                                                     .when(!is_mic, |el| el.justify_start())
                                                     .child(
                                                         div()
-                                                            .max_w(rem(385.))
+                                                            .max_w(rem(bubble_max_w))
                                                             .px(rem(11.))
                                                             .py(rem(7.))
                                                             .rounded(rem(9.))
@@ -714,7 +523,104 @@ pub fn render_transcript_overlay(
                                                             .text_color(rgba(t_copy.text_primary))
                                                             .child(bubble_content),
                                                     )
-                                            })),
+                                            }))
+                                            // Live in-progress speech bubble: muted streaming text + trailing blinking ellipsis
+                                            // (or pure 3-dot loader before first words arrive)
+                                            .when(is_recording && search_query.is_empty(), |el| {
+                                                let live_state = partial_live
+                                                    .map(|(ch, txt)| (ch, Some(txt)))
+                                                    .or_else(|| active_channel.map(|ch| (ch, None)));
+                                                el.when_some(live_state, |el, (ch, partial_opt)| {
+                                                    let is_mic = ch == SpeakerChannel::Mic;
+                                                    let dots = [0.0_f32, 0.33, 0.66];
+                                                    let animated_dots = div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(rem(3.5))
+                                                        .children(dots.into_iter().map(
+                                                            |offset| {
+                                                                let phase = (anim_secs * 1.25
+                                                                    - offset)
+                                                                    * std::f32::consts::TAU;
+                                                                let wave = (0.5
+                                                                    + 0.5 * phase.sin())
+                                                                .powf(2.0);
+                                                                let pulse = 0.14 + 0.86 * wave;
+                                                                div()
+                                                                    .w(rem(4.5))
+                                                                    .h(rem(4.5))
+                                                                    .rounded(rem(99.))
+                                                                    .bg(rgba(with_alpha(
+                                                                        t_copy.text_primary,
+                                                                        pulse,
+                                                                    )))
+                                                            },
+                                                        ));
+
+                                                    let bubble_body: AnyElement =
+                                                        if let Some(txt) = partial_opt
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap_x(rem(3.5))
+                                                                .children(
+                                                                    txt.split_whitespace().map(
+                                                                        |w| div().child(w.to_string()),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .pl(rem(2.))
+                                                                        .h(rem(17.5))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .child(animated_dots),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .py(rem(3.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(animated_dots)
+                                                                .into_any_element()
+                                                        };
+
+                                                    el.child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .when(is_mic, |r| r.justify_end())
+                                                            .when(!is_mic, |r| r.justify_start())
+                                                            .child(
+                                                                div()
+                                                                    .max_w(rem(bubble_max_w))
+                                                                    .px(rem(11.))
+                                                                    .py(rem(7.))
+                                                                    .rounded(rem(9.))
+                                                                    .bg(rgba(if is_mic {
+                                                                        mic_bubble_bg
+                                                                    } else {
+                                                                        t_copy.bg_sunken
+                                                                    }))
+                                                                    .font_family(FONT_UI)
+                                                                    .text_size(rem(12.5))
+                                                                    .line_height(rem(17.5))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_muted,
+                                                                    ))
+                                                                    .child(bubble_body),
+                                                            ),
+                                                    )
+                                                })
+                                            }),
                                     )
                                     // Top horizontal gradient fade-out when scrolled down
                                     .when(top_fade_opacity > 0.01, |el| {
@@ -728,6 +634,29 @@ pub fn render_transcript_overlay(
                                                 .opacity(top_fade_opacity)
                                                 .bg(gpui::linear_gradient(
                                                     180.0,
+                                                    gpui::linear_color_stop(
+                                                        rgba(t.bg_elevated),
+                                                        0.0,
+                                                    ),
+                                                    gpui::linear_color_stop(
+                                                        rgba(t.bg_elevated & 0xffffff00),
+                                                        1.0,
+                                                    ),
+                                                )),
+                                        )
+                                    })
+                                    // Bottom horizontal gradient fade-out above the select buttons
+                                    .when(bottom_fade_opacity > 0.01, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .bottom_0()
+                                                .left_0()
+                                                .right_0()
+                                                .h(rem(28.))
+                                                .opacity(bottom_fade_opacity)
+                                                .bg(gpui::linear_gradient(
+                                                    0.0,
                                                     gpui::linear_color_stop(
                                                         rgba(t.bg_elevated),
                                                         0.0,
@@ -804,113 +733,16 @@ pub fn render_transcript_overlay(
                                         )
                                     })
                             })
-                            // Card footer
+                            // Rail footer: audio device & model pickers only (no text, no top divider)
+                            // Concentric rounded(10) buttons with equal 6px bottom & right spacing
                             .child(
                                 div()
-                                    .h(rem(42.))
-                                    .px(rem(12.))
+                                    .p(rem(6.))
                                     .flex_shrink_0()
-                                    .border_t_1()
-                                    .border_color(rgba(t.border_color))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .id("transcript-record-toggle")
-                                            .relative()
-                                            .px(rem(8.))
-                                            .py(rem(5.))
-                                            .rounded(rem(8.))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(rem(7.))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgba(t.bg_hover)))
-                                            .on_hover({
-                                                let root = root.clone();
-                                                move |hovered, _, cx| {
-                                                    let _ = root.update(cx, |r, cx| {
-                                                        if *hovered {
-                                                            r.set_toolbar_tooltip_hover(
-                                                                Some("tr-record"),
-                                                                cx,
-                                                            );
-                                                        } else {
-                                                            r.clear_toolbar_tooltip_hover(
-                                                                "tr-record",
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                            .on_mouse_down(MouseButton::Left, {
-                                                let root = root.clone();
-                                                move |_, _, cx| {
-                                                    let _ = root.update(cx, |r, cx| {
-                                                        r.dismiss_toolbar_tooltip("tr-record", cx);
-                                                        r.toggle_recording(cx);
-                                                    });
-                                                    cx.stop_propagation();
-                                                }
-                                            })
-                                            .child(if is_recording {
-                                                render_live_waveform(audio_level, t.success)
-                                            } else {
-                                                svg()
-                                                    .data(ICON_WAVEFORM)
-                                                    .w(rem(16.))
-                                                    .h(rem(16.))
-                                                    .text_color(rgba(t.text_secondary))
-                                                    .into_any_element()
-                                            })
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_UI)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_size(rem(12.5))
-                                                    .text_color(rgba(if is_recording {
-                                                        t.error
-                                                    } else {
-                                                        t.success
-                                                    }))
-                                                    .child(if is_recording {
-                                                        "Stop"
-                                                    } else {
-                                                        "Resume"
-                                                    }),
-                                            )
-                                            .when(show_tt("tr-record"), |tt_el| {
-                                                tt_el.child(render_anchored_tooltip(
-                                                    if is_recording {
-                                                        "Stop Transcription"
-                                                    } else {
-                                                        "Start Transcription"
-                                                    },
-                                                    None,
-                                                    tooltip_progress,
-                                                    t,
-                                                ))
-                                            }),
-                                    )
-                                    .when_some(status_text, |el, st| {
-                                        el.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .px(rem(8.))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .font_family(FONT_UI)
-                                                .text_size(rem(11.5))
-                                                .text_color(rgba(t.text_muted))
-                                                .child(st.to_string()),
-                                        )
-                                    })
+                                    .justify_end()
                                     .child({
                                         let sliders_fade = if audio_settings_open {
                                             1.0
@@ -939,9 +771,9 @@ pub fn render_transcript_overlay(
                                                         div()
                                                             .id("transcript-audio-settings-btn")
                                                             .relative()
-                                                            .w(rem(24.))
-                                                            .h(rem(24.))
-                                                            .rounded(rem(7.))
+                                                            .w(rem(26.))
+                                                            .h(rem(26.))
+                                                            .rounded(rem(10.))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
@@ -1043,9 +875,9 @@ pub fn render_transcript_overlay(
                                                         div()
                                                             .id("transcript-model-picker-btn")
                                                             .relative()
-                                                            .h(rem(24.))
-                                                            .px(rem(7.))
-                                                            .rounded(rem(7.))
+                                                            .h(rem(26.))
+                                                            .px(rem(8.))
+                                                            .rounded(rem(10.))
                                                             .flex()
                                                             .flex_row()
                                                             .items_center()
@@ -1151,30 +983,25 @@ pub fn render_transcript_overlay(
                                                     }),
                                             )
                                     }),
-                            ),
-                    )
+                            )
+        // Invisible left-edge resize handle (hover left edge of card to drag width)
+        .child({
+            let root_rs = root.clone();
+            div()
+                .id("transcript-left-resize-handle")
+                .absolute()
+                .top(rem(12.))
+                .bottom(rem(12.))
+                .left_0()
+                .w(px(7.))
+                .cursor_ew_resize()
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    let _ = root_rs.update(cx, |r, cx| {
+                        r.begin_transcript_resize_drag(ev.position.x.as_f32(), cx);
+                    });
+                    cx.stop_propagation();
                 })
-                // Vertical top-edge resize handle when expanded
-                .when(p > 0.95, |el| {
-                    let root_rs = root.clone();
-                    el.child(
-                        div()
-                            .id("transcript-top-resize-handle")
-                            .absolute()
-                            .top_0()
-                            .left(rem(10.))
-                            .right(rem(10.))
-                            .h(rem(6.))
-                            .cursor_ns_resize()
-                            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                                let _ = root_rs.update(cx, |r, cx| {
-                                    r.begin_transcript_resize_drag(ev.position.y.as_f32(), cx);
-                                });
-                                cx.stop_propagation();
-                            }),
-                    )
-                }),
-        )
+        })
         .into_any_element()
 }
 
@@ -1217,22 +1044,37 @@ fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// 4-bar live audio level indicator used while recording is active.
-fn render_live_waveform(level: f32, color: u32) -> AnyElement {
+/// 3-bar thick high-amplitude live audio level indicator used while recording is active.
+/// When audio is minimal/flat, smoothly shifts to `flat_color` (pastel red `t.error`).
+pub fn render_live_waveform(
+    level: f32,
+    active_color: u32,
+    flat_color: u32,
+    anim_secs: f32,
+) -> AnyElement {
     let lvl = level.clamp(0.0, 1.0);
-    let weights = [0.55_f32, 1.0, 0.82, 0.45];
+    let voice_t = ((lvl - 0.03) / 0.09).clamp(0.0, 1.0);
+    let color = lerp_rgb(flat_color, active_color, voice_t);
+    // 3 thick bars with distinct per-bar modulation so voice amplitude is unmistakably visible
+    let bars: [(f32, f32); 3] = [(0.74, 0.0), (1.0, 1.9), (0.80, 3.7)];
     div()
         .w(rem(18.))
-        .h(rem(16.))
+        .h(rem(19.))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(rem(2.))
-        .children(weights.into_iter().map(|w| {
-            let h = 4.0 + (11.0 * (lvl * w).clamp(0.08, 1.0));
+        .gap(rem(2.5))
+        .children(bars.into_iter().map(|(weight, phase_off)| {
+            let h = if lvl < 0.03 {
+                3.5
+            } else {
+                let wave = 0.78 + 0.22 * (anim_secs * 14.0 + phase_off).sin();
+                let amp = (lvl * weight * wave).clamp(0.0, 1.0);
+                3.5 + 15.0 * amp
+            };
             div()
-                .w(rem(2.2))
+                .w(rem(3.2))
                 .h(rem(h))
                 .rounded(rem(99.))
                 .bg(rgba(color))

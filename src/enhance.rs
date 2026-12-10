@@ -1,34 +1,37 @@
-//! On-demand local AI note enhancement backed by `llama-cpp-2` (Vulkan GPU on Windows,
-//! Metal on macOS, automatic CPU fallback) + pure-Rust verbatim citation grounding.
+//! On-demand local AI note enhancement backed by the isolated `blurb-llm` worker binary
+//! (`llama-cpp-2` + Vulkan GPU on Windows / Metal on macOS) + pure-Rust verbatim citation grounding.
 //!
 //! Memory lifecycle:
 //! - LLM is NEVER loaded at startup (idle RAM stays <100 MB).
-//! - Calling `EnhanceSession::start(...)` loads the GGUF model, streams header-anchored
-//!   Markdown notes live into the UI, then explicitly drops `LlamaContext` + `LlamaModel`
-//!   and calls `trim_working_set()` so RSS snaps back to <100 MB immediately.
+//! - Calling `EnhanceSession::start(...)` spawns `blurb-llm`, pipes the structured prompt,
+//!   and streams Markdown tokens live into the UI.
+//! - The instant generation finishes or is cancelled, `blurb-llm` exits so the OS reclaims
+//!   100% of GPU VRAM and CPU RAM immediately, with zero `ggml` symbol conflict with `transcribe-cpp`.
 
 use std::collections::{HashSet, VecDeque};
-use std::num::NonZeroU32;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::sampling::LlamaSampler;
+use std::sync::{Arc, Mutex};
 
 use crate::persist::{SpeakerChannel, TranscriptSegment};
 
-static LLAMA_BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
-
-fn get_llama_backend() -> Result<&'static LlamaBackend, String> {
-    LLAMA_BACKEND
-        .get_or_init(|| LlamaBackend::init().map_err(|e| format!("llama backend init failed: {e}")))
-        .as_ref()
-        .map_err(|e| e.clone())
+fn resolve_llm_worker_path() -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") {
+        "blurb-llm.exe"
+    } else {
+        "blurb-llm"
+    };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(exe_name)
 }
 
 #[derive(Clone, Debug)]
@@ -68,152 +71,100 @@ impl EnhanceSession {
 
             push(EnhanceEvent::Status("Loading local model…".to_string()));
 
-            let backend = match get_llama_backend() {
-                Ok(b) => b,
-                Err(e) => {
-                    push(EnhanceEvent::Error(e));
-                    return;
-                }
-            };
-
-            // Offload all layers to Vulkan GPU on Windows (or Metal on macOS);
-            // llama.cpp automatically falls back to CPU if no GPU device is present.
-            let model_params = LlamaModelParams::default().with_n_gpu_layers(99);
-            let model = match LlamaModel::load_from_file(backend, &model_path, &model_params) {
-                Ok(m) => m,
-                Err(e) => {
-                    push(EnhanceEvent::Error(format!("Failed to load LLM: {e}")));
-                    return;
-                }
-            };
-
-            if stop_bg.load(Ordering::Relaxed) {
-                drop(model);
-                crate::transcribe::trim_working_set();
-                push(EnhanceEvent::Finished(String::new()));
+            let worker_path = resolve_llm_worker_path();
+            if !worker_path.exists() {
+                push(EnhanceEvent::Error(
+                    "blurb-llm worker not built yet — run `cargo build --workspace` once."
+                        .to_string(),
+                ));
                 return;
             }
 
-            let n_ctx: u32 = 8192;
-            let n_batch: u32 = 512;
-            let ctx_params = LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(n_ctx))
-                .with_n_batch(n_batch);
-            let mut ctx = match model.new_context(backend, ctx_params) {
+            let mut cmd = Command::new(&worker_path);
+            cmd.arg(&model_path)
+                .env_remove("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     push(EnhanceEvent::Error(format!(
-                        "Failed to create LLM context: {e}"
+                        "Failed to start blurb-llm worker: {e}"
                     )));
                     return;
                 }
             };
 
-            let vocab = model.vocab();
-            let max_prompt_tokens = (n_ctx as usize).saturating_sub(1400).max(1024);
-            let tokens = build_bounded_prompt_tokens(
-                &vocab,
-                &meeting_title,
-                &raw_notes,
-                &segments,
-                max_prompt_tokens,
-            );
-
-            push(EnhanceEvent::Status("Reading notes & transcript…".to_string()));
-
-            // Decode prompt in `n_batch`-sized chunks so long transcripts never overflow
-            let mut batch = LlamaBatch::new(n_batch as usize, 1);
-            let total_prompt = tokens.len();
-            let mut offset = 0usize;
-            while offset < total_prompt {
-                if stop_bg.load(Ordering::Relaxed) {
-                    drop(ctx);
-                    drop(model);
-                    crate::transcribe::trim_working_set();
-                    push(EnhanceEvent::Finished(String::new()));
-                    return;
-                }
-                let end = (offset + n_batch as usize).min(total_prompt);
-                batch.clear();
-                for (i, &tok) in tokens[offset..end].iter().enumerate() {
-                    let pos = (offset + i) as i32;
-                    let is_last = (offset + i + 1) == total_prompt;
-                    if let Err(e) = batch.add(tok, pos, &[0], is_last) {
-                        drop(ctx);
-                        drop(model);
-                        crate::transcribe::trim_working_set();
-                        push(EnhanceEvent::Error(format!("Batch add failed: {e}")));
-                        return;
-                    }
-                }
-                if let Err(e) = ctx.decode(&mut batch) {
-                    drop(ctx);
-                    drop(model);
-                    crate::transcribe::trim_working_set();
-                    push(EnhanceEvent::Error(format!("Prompt decode failed: {e}")));
-                    return;
-                }
-                offset = end;
+            let (prefix, body, suffix) =
+                build_prompt_parts(&meeting_title, &raw_notes, &segments);
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prefix.as_bytes());
+                let _ = stdin.write_all(&[0]);
+                let _ = stdin.write_all(body.as_bytes());
+                let _ = stdin.write_all(&[0]);
+                let _ = stdin.write_all(suffix.as_bytes());
+                // Drop stdin to send EOF so blurb-llm starts immediately
             }
 
-            let mut sampler = LlamaSampler::chain_simple([
-                LlamaSampler::penalties(vocab.n_tokens(), 128, 1.15, 0.1, 0.1),
-                LlamaSampler::temp(0.3),
-                LlamaSampler::top_p(0.9, 1),
-                LlamaSampler::dist(42),
-            ]);
-
-            let mut n_cur = total_prompt as i32;
-            let max_gen = 1280i32;
-            let mut generated = 0i32;
-            let mut utf8_carry: Vec<u8> = Vec::new();
-            // We pre-seed `# ` at the end of the assistant prompt so the model is guaranteed
-            // to start with a Markdown heading instead of echoing the transcript.
-            let mut full_text = String::from("# ");
-            let mut first_token = true;
-            push(EnhanceEvent::Token("# ".to_string()));
-
-            while generated < max_gen && (n_cur as u32) < n_ctx {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-                sampler.accept(token);
-
-                if vocab.is_eog(token) {
-                    break;
-                }
-
-                let piece = vocab.token_to_piece(token, false, None);
-                if !piece.is_empty() {
-                    utf8_carry.extend_from_slice(&piece);
-                    if let Ok(s) = std::str::from_utf8(&utf8_carry) {
-                        if !s.is_empty() {
-                            if first_token {
-                                first_token = false;
-                                push(EnhanceEvent::Status(String::new()));
+            // Stream @@STATUS: / @@ERROR: lines from stderr on a tiny helper thread
+            let err_events = events_bg.clone();
+            let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let last_err_bg = last_error.clone();
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(st) = line.strip_prefix("@@STATUS:") {
+                            if let Ok(mut q) = err_events.lock() {
+                                q.push_back(EnhanceEvent::Status(st.to_string()));
                             }
-                            full_text.push_str(s);
-                            push(EnhanceEvent::Token(s.to_string()));
-                            utf8_carry.clear();
+                        } else if let Some(er) = line.strip_prefix("@@ERROR:") {
+                            if let Ok(mut slot) = last_err_bg.lock() {
+                                *slot = Some(er.to_string());
+                            }
                         }
-                    } else if utf8_carry.len() > 8 {
-                        let lossy = String::from_utf8_lossy(&utf8_carry).into_owned();
-                        full_text.push_str(&lossy);
-                        push(EnhanceEvent::Token(lossy));
-                        utf8_carry.clear();
                     }
-                }
+                })
+            });
 
-                batch.clear();
-                if batch.add(token, n_cur, &[0], true).is_err() {
-                    break;
-                }
-                n_cur += 1;
-                generated += 1;
-
-                if ctx.decode(&mut batch).is_err() {
-                    break;
+            // Stream raw UTF-8 tokens from stdout live into the UI
+            let mut full_text = String::new();
+            let mut utf8_carry: Vec<u8> = Vec::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut buf = [0u8; 256];
+                loop {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        break;
+                    }
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            utf8_carry.extend_from_slice(&buf[..n]);
+                            let valid_up_to = match std::str::from_utf8(&utf8_carry) {
+                                Ok(_) => utf8_carry.len(),
+                                Err(e) => e.valid_up_to(),
+                            };
+                            if valid_up_to > 0 {
+                                let chunk = String::from_utf8_lossy(&utf8_carry[..valid_up_to])
+                                    .into_owned();
+                                utf8_carry.drain(..valid_up_to);
+                                if !chunk.is_empty() {
+                                    full_text.push_str(&chunk);
+                                    push(EnhanceEvent::Token(chunk));
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
 
@@ -223,10 +174,27 @@ impl EnhanceSession {
                 push(EnhanceEvent::Token(tail));
             }
 
-            // Explicitly unload LLM context & weights and reclaim working set immediately
-            drop(ctx);
-            drop(model);
-            crate::transcribe::trim_working_set();
+            let status = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+
+            if stop_bg.load(Ordering::Relaxed) {
+                push(EnhanceEvent::Finished(String::new()));
+                return;
+            }
+
+            if let Ok(Some(err_msg)) = last_error.lock().map(|g| g.clone()) {
+                push(EnhanceEvent::Error(err_msg));
+                return;
+            }
+
+            if !status.map(|s| s.success()).unwrap_or(false) && full_text.trim().is_empty() {
+                push(EnhanceEvent::Error(
+                    "LLM worker exited unexpectedly".to_string(),
+                ));
+                return;
+            }
 
             let cleaned = clean_model_output(&full_text);
             push(EnhanceEvent::Finished(cleaned));
@@ -299,23 +267,35 @@ pub fn normalize_enhanced_markdown(raw: &str) -> String {
     for raw_line in lines {
         let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = raw_line[leading_spaces..].trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.starts_with("Others:")
+            || trimmed.starts_with("Me:")
+            || trimmed.starts_with("Topic:")
+        {
             continue;
         }
-        // Collapse `## Heading`, `### Heading`, etc. into single `# Heading`
+        // Collapse `## Heading`, `### Heading`, etc. into single `# Heading` and strip
+        // leading numbering like `1. `, `2) `, `3: `.
         let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
         if hash_count >= 1
             && hash_count <= 6
             && trimmed.as_bytes().get(hash_count) == Some(&b' ')
         {
-            let rest = trimmed[hash_count + 1..].trim();
+            let rest = strip_heading_number(trimmed[hash_count + 1..].trim());
+            if rest.is_empty() {
+                continue;
+            }
             let key = rest.to_ascii_lowercase();
             if !seen_headings.insert(key) {
                 skipping_dup_section = true;
                 continue;
             }
             skipping_dup_section = false;
-            if !normalized.is_empty() {
+            // If the previous emitted entry was also an empty `# Heading` with no body lines
+            // underneath it, replace that empty parent heading instead of stacking double headers.
+            if normalized.last().is_some_and(|l| l.starts_with("# ")) {
+                normalized.pop();
+            } else if !normalized.is_empty() {
                 normalized.push(String::new());
             }
             normalized.push(format!("# {rest}"));
@@ -336,7 +316,25 @@ pub fn normalize_enhanced_markdown(raw: &str) -> String {
         let indent_prefix = "  ".repeat(indent_levels);
         normalized.push(format!("{indent_prefix}{trimmed}"));
     }
+    // Drop any trailing empty heading at the very end of the document
+    while normalized.last().is_some_and(|l| l.starts_with("# ") || l.is_empty()) {
+        normalized.pop();
+    }
     normalized.join("\n")
+}
+
+/// Strip leading numbering prefixes from headings (`1. Foo`, `2) Foo`, `3: Foo` -> `Foo`).
+fn strip_heading_number(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')' | b':') {
+        s[i + 1..].trim_start()
+    } else {
+        s
+    }
 }
 
 fn clean_model_output(raw: &str) -> String {
@@ -349,16 +347,13 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// Build tokenized Qwen3 ChatML prompt with `/no_think` that NEVER truncates the
-/// closing `<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n` suffix (truncating
-/// only the transcript body if it exceeds `max_prompt_tokens`) and has zero example leakage.
-fn build_bounded_prompt_tokens(
-    vocab: &llama_cpp_2::vocab::LlamaVocab<'_>,
+/// Build the `(prefix, transcript_body, suffix)` Qwen3 ChatML parts sent to `blurb-llm`
+/// so `blurb-llm` can tokenize and truncate only the transcript body if needed.
+fn build_prompt_parts(
     title: &str,
     raw_notes: &str,
     segments: &[TranscriptSegment],
-    max_prompt_tokens: usize,
-) -> Vec<llama_cpp_2::token::LlamaToken> {
+) -> (String, String, String) {
     let user_headings: Vec<&str> = raw_notes
         .lines()
         .map(str::trim)
@@ -366,24 +361,20 @@ fn build_bounded_prompt_tokens(
         .collect();
 
     let headings_rule = if user_headings.is_empty() {
-        "Create as many `# Heading` sections as needed to thoroughly cover every distinct topic and point in the transcript from beginning to end.".to_string()
+        "Organize the summary into clear `# Heading` sections covering every key topic.".to_string()
     } else {
         format!(
-            "Replicate these exact `# Heading` sections from the user's rough notes and expand them using the transcript: {}. Also add as many additional `# Heading` sections as needed for every other topic covered in the transcript.",
+            "Include these `# Heading` sections from the rough notes: {}, plus additional `# Heading` sections for other topics discussed.",
             user_headings.join(", ")
         )
     };
 
     let system = format!(
-        "You turn audio transcripts (videos, lectures, meetings, podcasts, or voice memos) and rough notes into crisp, specific, high-signal plain Markdown notes. /no_think\n\
-        Rules:\n\
-        1. {headings_rule}\n\
-        2. Follow the transcript chronologically from start to finish. Capture concrete details: specific names, places, numbers, tools, examples, and takeaways — NEVER write vague filler like \"The system will...\".\n\
-        3. ALWAYS use a single `# ` for every heading (NEVER `## ` or `### `).\n\
-        4. Mix short plain paragraphs, `- ` bullets, and indented `  - ` sub-bullets naturally — not everything needs to be a bullet point, and NEVER start lines with robotic `Topic:` or `Goal:` labels.\n\
-        5. Only use `[ ] ` checklists when concrete action items or tasks were actually mentioned.\n\
-        6. NEVER repeat a heading or restate the same point twice. NEVER use `**bold**`, `*italic*`, speaker labels (`Me:`, `Others:`), or timestamps.\n\
-        7. Only use facts from the transcript and rough notes. Start immediately with the first `# Heading`."
+        "You summarize spoken transcripts and rough notes into concise, well-written Markdown notes. /no_think\n\
+        - {headings_rule}\n\
+        - Synthesize and paraphrase into clean notes — NEVER copy or echo raw transcript lines.\n\
+        - Use clean, unnumbered `# Heading` lines (NEVER number headings like `1. ...` and NEVER output a heading without text underneath it). Mix short plain paragraphs with `- ` bullets (and `  - ` sub-bullets where helpful), and use `[ ] ` only for real action items.\n\
+        - Keep concrete names, dates, numbers, and decisions. No `**bold**`, no repeated points, no filler."
     );
 
     let title_str = if title.trim().is_empty() {
@@ -397,46 +388,27 @@ fn build_bounded_prompt_tokens(
         raw_notes.trim()
     };
 
-    let has_mic = segments.iter().any(|s| s.channel == SpeakerChannel::Mic);
-    let has_desktop = segments.iter().any(|s| s.channel == SpeakerChannel::Desktop);
-    let multi_channel = has_mic && has_desktop;
-
     let prefix = format!(
         "<|im_start|>system\n{system}<|im_end|>\n\
          <|im_start|>user\n\
-         Topic: {title_str}\n\n\
+         Summarize the following recording into structured Markdown notes.\n\n\
+         Title: {title_str}\n\
          Rough Notes:\n{notes_str}\n\n\
-         Transcript:\n"
+         Spoken Content:\n"
     );
-    // Recency-anchored closing instruction + pre-seeded `# ` heading forces synthesis mode
-    // and prevents small models from ever echoing the transcript.
-    let suffix = "\n\nNow write the structured Markdown notes covering all key points from the transcript above (starting with `# `):\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n# ";
+    let suffix = "\n\nWrite the summarized Markdown notes now (do NOT copy raw sentences verbatim; start directly with `# `):\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n# ".to_string();
 
-    let mut prefix_toks = vocab.tokenize(prefix.as_bytes(), false, true);
-    let suffix_toks = vocab.tokenize(suffix.as_bytes(), false, true);
-
-    // Merge consecutive segments from the same speaker into coherent paragraphs.
-    // Omit speaker prefixes completely for single-channel audio (e.g. YouTube videos / lectures)
-    // so the model reads clean prose and never parrots `Others:`.
+    // Merge consecutive segments into clean prose paragraphs without `Me:`/`Others:` prefixes
+    // so small models never parrot transcript speaker lines.
     let mut transcript_block = String::new();
-    let mut last_speaker: Option<&str> = None;
+    let mut last_channel: Option<SpeakerChannel> = None;
     let mut para_len = 0usize;
     for seg in segments {
         let text = seg.text.trim();
         if text.is_empty() {
             continue;
         }
-        let who = match seg.channel {
-            SpeakerChannel::Mic => "Me",
-            SpeakerChannel::Desktop => {
-                if seg.speaker_label.trim().is_empty() {
-                    "Speaker"
-                } else {
-                    seg.speaker_label.as_str()
-                }
-            }
-        };
-        if last_speaker == Some(who) && para_len < 420 {
+        if last_channel == Some(seg.channel) && para_len < 420 {
             transcript_block.push(' ');
             transcript_block.push_str(text);
             para_len += text.len() + 1;
@@ -444,12 +416,8 @@ fn build_bounded_prompt_tokens(
             if !transcript_block.is_empty() {
                 transcript_block.push('\n');
             }
-            if multi_channel {
-                transcript_block.push_str(who);
-                transcript_block.push_str(": ");
-            }
             transcript_block.push_str(text);
-            last_speaker = Some(who);
+            last_channel = Some(seg.channel);
             para_len = text.len();
         }
     }
@@ -457,15 +425,7 @@ fn build_bounded_prompt_tokens(
         transcript_block.push_str("(no transcript recorded)\n");
     }
 
-    let mut body_toks = vocab.tokenize(transcript_block.as_bytes(), false, true);
-    let budget_for_body = max_prompt_tokens.saturating_sub(prefix_toks.len() + suffix_toks.len());
-    if body_toks.len() > budget_for_body {
-        body_toks.truncate(budget_for_body);
-    }
-
-    prefix_toks.extend(body_toks);
-    prefix_toks.extend(suffix_toks);
-    prefix_toks
+    (prefix, transcript_block, suffix)
 }
 
 // ---------- Pure-Rust Verbatim Quote Grounding ----------

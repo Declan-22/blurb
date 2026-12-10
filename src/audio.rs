@@ -8,7 +8,7 @@
 //! stops both streams and flushes any in-progress utterance.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -20,18 +20,23 @@ use crate::persist::SpeakerChannel;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
-/// One finalized speech utterance ready for ASR (16 kHz mono `f32` PCM).
+/// One speech utterance chunk ready for ASR (16 kHz mono `f32` PCM).
+/// `is_final = false` is a live in-progress snapshot of the currently spoken bubble;
+/// `is_final = true` commits the completed bubble.
 pub struct AudioUtterance {
     pub channel: SpeakerChannel,
     pub start_ms: i64,
     pub samples: Vec<f32>,
+    pub is_final: bool,
 }
 
-/// Lock-free real-time RMS audio levels (0.0..=1.0) for driving the live waveform UI.
+/// Lock-free real-time RMS audio levels (0.0..=1.0) & VAD activity for the live UI.
 #[derive(Default)]
 pub struct AudioLevels {
     mic_bits: AtomicU32,
     desktop_bits: AtomicU32,
+    mic_speaking: AtomicBool,
+    desktop_speaking: AtomicBool,
 }
 
 impl AudioLevels {
@@ -42,13 +47,30 @@ impl AudioLevels {
             SpeakerChannel::Desktop => &self.desktop_bits,
         };
         let prev = f32::from_bits(slot.load(Ordering::Relaxed));
-        // Fast attack, smooth decay for pleasing waveform animation
+        // Snappy attack & responsive decay so the 3-bar waveform shows clear amplitude
         let smoothed = if clamped > prev {
-            prev * 0.35 + clamped * 0.65
+            prev * 0.22 + clamped * 0.78
         } else {
-            prev * 0.78 + clamped * 0.22
+            prev * 0.62 + clamped * 0.38
         };
         slot.store(smoothed.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_speaking(&self, channel: SpeakerChannel, speaking: bool) {
+        match channel {
+            SpeakerChannel::Mic => self.mic_speaking.store(speaking, Ordering::Relaxed),
+            SpeakerChannel::Desktop => self.desktop_speaking.store(speaking, Ordering::Relaxed),
+        }
+    }
+
+    pub fn speaking(&self) -> Option<SpeakerChannel> {
+        if self.mic_speaking.load(Ordering::Relaxed) {
+            Some(SpeakerChannel::Mic)
+        } else if self.desktop_speaking.load(Ordering::Relaxed) {
+            Some(SpeakerChannel::Desktop)
+        } else {
+            None
+        }
     }
 
     pub fn get(&self) -> (f32, f32) {
@@ -61,6 +83,8 @@ impl AudioLevels {
     pub fn reset(&self) {
         self.mic_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.desktop_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.mic_speaking.store(false, Ordering::Relaxed);
+        self.desktop_speaking.store(false, Ordering::Relaxed);
     }
 }
 
@@ -79,6 +103,7 @@ struct ChannelProcessor {
     active_buf: Vec<f32>,
     in_speech: bool,
     silence_samples: usize,
+    samples_since_partial: usize,
     utterance_start_ms: i64,
     session_start: Instant,
 
@@ -88,9 +113,10 @@ struct ChannelProcessor {
 }
 
 const PRE_ROLL_SAMPLES: usize = 4_000; // 250 ms
-const HANGOVER_SAMPLES: usize = 8_800; // 550 ms silence ends utterance
+const HANGOVER_SAMPLES: usize = 32_000; // 2.0 s silence ends utterance & starts a new bubble
 const MIN_UTTERANCE_SAMPLES: usize = 6_400; // 400 ms minimum speech
-const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 14; // 14 s max chunk latency
+const PARTIAL_INTERVAL_SAMPLES: usize = 35_200; // emit live partial snapshot every ~2.2 s (low CPU)
+const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 16; // 16 s max single bubble length
 
 impl ChannelProcessor {
     fn new(
@@ -116,6 +142,7 @@ impl ChannelProcessor {
             active_buf: Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 4),
             in_speech: false,
             silence_samples: 0,
+            samples_since_partial: 0,
             utterance_start_ms: 0,
             session_start,
             rms_threshold,
@@ -191,8 +218,13 @@ impl ChannelProcessor {
             sq_sum += s * s;
         }
         let rms = (sq_sum / out_16k.len() as f32).sqrt();
-        // Scale RMS visually into 0.0..=1.0 for lively waveform bars
-        self.levels.set(self.channel, (rms * 7.5).min(1.0));
+        // Perceptual boost so normal speech drives high, clearly visible waveform amplitude
+        let visual = if rms < 0.004 {
+            0.0
+        } else {
+            (rms * 18.0).min(1.0).powf(0.55)
+        };
+        self.levels.set(self.channel, visual);
 
         // 4. Energy + hangover VAD segmentation
         let is_voiced = rms >= self.rms_threshold;
@@ -200,7 +232,9 @@ impl ChannelProcessor {
         if !self.in_speech {
             if is_voiced {
                 self.in_speech = true;
+                self.levels.set_speaking(self.channel, true);
                 self.silence_samples = 0;
+                self.samples_since_partial = 0;
                 let elapsed_ms = self.session_start.elapsed().as_millis() as i64;
                 self.utterance_start_ms = (elapsed_ms - 250).max(0);
                 self.active_buf.clear();
@@ -216,6 +250,7 @@ impl ChannelProcessor {
             }
         } else {
             self.active_buf.extend_from_slice(&out_16k);
+            self.samples_since_partial += out_16k.len();
             if is_voiced {
                 self.silence_samples = 0;
             } else {
@@ -226,6 +261,16 @@ impl ChannelProcessor {
                 || self.active_buf.len() >= MAX_UTTERANCE_SAMPLES
             {
                 self.emit_active();
+            } else if self.samples_since_partial >= PARTIAL_INTERVAL_SAMPLES
+                && self.active_buf.len() >= MIN_UTTERANCE_SAMPLES
+            {
+                self.samples_since_partial = 0;
+                let _ = self.tx.send(AudioUtterance {
+                    channel: self.channel,
+                    start_ms: self.utterance_start_ms,
+                    samples: self.active_buf.clone(),
+                    is_final: false,
+                });
             }
         }
     }
@@ -237,12 +282,15 @@ impl ChannelProcessor {
                 channel: self.channel,
                 start_ms: self.utterance_start_ms,
                 samples,
+                is_final: true,
             });
         } else {
             self.active_buf.clear();
         }
         self.in_speech = false;
         self.silence_samples = 0;
+        self.samples_since_partial = 0;
+        self.levels.set_speaking(self.channel, false);
     }
 
     fn flush(&mut self) {

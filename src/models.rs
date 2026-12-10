@@ -18,28 +18,11 @@ pub struct ModelFileSpec {
     pub approx_bytes: u64,
 }
 
-const PARAKEET_V3_FILES: &[ModelFileSpec] = &[
-    ModelFileSpec {
-        filename: "encoder-model.int8.onnx",
-        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
-        approx_bytes: 652_000_000,
-    },
-    ModelFileSpec {
-        filename: "decoder_joint-model.int8.onnx",
-        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx",
-        approx_bytes: 18_200_000,
-    },
-    ModelFileSpec {
-        filename: "nemo128.onnx",
-        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx",
-        approx_bytes: 145_000,
-    },
-    ModelFileSpec {
-        filename: "vocab.txt",
-        url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt",
-        approx_bytes: 96_000,
-    },
-];
+const PARAKEET_V3_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+    approx_bytes: 711_000_000,
+}];
 
 const QWEN3_0_6B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "Qwen3-0.6B-Q4_K_M.gguf",
@@ -67,6 +50,11 @@ pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
         QWEN3_4B_ID => QWEN3_4B_FILES,
         _ => &[],
     }
+}
+
+pub fn asr_gguf_path(model_id: &str) -> Option<PathBuf> {
+    let spec = files_for_model(model_id).first()?;
+    Some(model_dir(model_id).join(spec.filename))
 }
 
 pub fn llm_gguf_path(model_id: &str) -> Option<PathBuf> {

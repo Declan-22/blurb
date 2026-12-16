@@ -12,7 +12,8 @@ use super::root::RootView;
 use crate::icons::{FILLED_ICONS, icon_by_name};
 use crate::persist::{FolderRecord, SpaceRecord};
 use crate::theme::{
-    FONT_UI, Theme, WEIGHT_MEDIUM, color_index_from_stored, lerp_rgb, rem, with_alpha,
+    FONT_UI, TAG_COLOR_COUNT, Theme, WEIGHT_MEDIUM, color_index_from_stored, lerp_rgb, rem,
+    with_alpha,
 };
 
 const MODAL_CLOSE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -154,7 +155,7 @@ pub fn render_create_modal(
     } else {
         "Describe the purpose of this space"
     };
-    let tag = t.tag_colors[modal.color_idx.min(9)];
+    let tag = t.tag_colors[modal.color_idx.min(TAG_COLOR_COUNT - 1)];
     let can_submit = !modal.name.trim().is_empty();
     let close_fade = fades.get("modal-close-btn").copied().unwrap_or(0.0);
     let cancel_fade = fades.get("modal-cancel-btn").copied().unwrap_or(0.0);
@@ -726,9 +727,15 @@ fn render_icon_color_popover(
     let t_copy = *t;
     let is_dark = t.is_dark();
     let selected_icon = modal.icon.clone();
-    let selected_color_idx = modal.color_idx.min(9);
+    let selected_color_idx = modal.color_idx.min(TAG_COLOR_COUNT - 1);
     let active_tag = t.tag_colors[selected_color_idx];
-    let check_color = if is_dark { t.bg_sunken } else { 0xffffffff };
+    let chip_check_color = |rgb: u32| -> u32 {
+        let r = ((rgb >> 24) & 0xff) as f32;
+        let g = ((rgb >> 16) & 0xff) as f32;
+        let b = ((rgb >> 8) & 0xff) as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        if luma > 165.0 { 0x201f1cff } else { 0xffffffff }
+    };
 
     deferred(
         div()
@@ -749,59 +756,76 @@ fn render_icon_color_popover(
             .flex_col()
             .gap(rem(7.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 10 compact squircle color chips with light/dark border, hover darken fade, & checkmark
+            // 20 compact squircle color chips (2 rows x 10) with light/dark border, hover darken fade, & checkmark
             .child(
                 div()
                     .w_full()
                     .px(rem(2.))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .children((0..10).map(|idx| {
-                        let tc = t_copy.tag_colors[idx];
-                        let is_sel = idx == selected_color_idx;
-                        let key = format!("modal-chip-{idx}");
-                        let hov = fades.get(&key).copied().unwrap_or(0.0);
-                        let chip_bg = lerp_rgb(tc.fg, 0x000000ff, hov * 0.20);
-                        let chip_border = if is_dark {
-                            lerp_rgb(chip_bg, 0xffffffff, 0.28)
-                        } else {
-                            lerp_rgb(chip_bg, 0x000000ff, 0.24)
-                        };
-                        let root_h = root.clone();
-                        let root_c = root.clone();
-                        div()
-                            .id(format!("modal-swatch-{idx}"))
-                            .w(rem(18.))
-                            .h(rem(18.))
-                            .rounded(rem(7.))
-                            .bg(rgba(chip_bg))
-                            .border_1()
-                            .border_color(rgba(chip_border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_hover(move |hovered, _, cx| {
-                                let _ = root_h.update(cx, |r, cx| {
-                                    r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
-                                });
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = root_c.update(cx, |r, cx| r.set_modal_color(idx, cx));
-                                cx.stop_propagation();
-                            })
-                            .when(is_sel, |el| {
-                                el.child(
-                                    svg()
-                                        .data(MODAL_CHECK_ICON)
-                                        .w(rem(11.))
-                                        .h(rem(11.))
-                                        .text_color(rgba(check_color)),
-                                )
-                            })
-                    })),
+                    .flex_col()
+                    .gap(rem(5.))
+                    .children([0..10, 10..TAG_COLOR_COUNT].into_iter().enumerate().map(
+                        |(row_i, range)| {
+                            div()
+                                .id(format!("modal-swatch-row-{row_i}"))
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .children(range.map(|idx| {
+                                    let tc = t_copy.tag_colors[idx];
+                                    let is_sel = idx == selected_color_idx;
+                                    let key = format!("modal-chip-{idx}");
+                                    let hov = fades.get(&key).copied().unwrap_or(0.0);
+                                    let chip_bg = lerp_rgb(tc.fg, 0x000000ff, hov * 0.20);
+                                    let chip_border = if is_dark {
+                                        lerp_rgb(chip_bg, 0xffffffff, 0.28)
+                                    } else {
+                                        lerp_rgb(chip_bg, 0x000000ff, 0.24)
+                                    };
+                                    let check_col = chip_check_color(chip_bg);
+                                    let root_h = root.clone();
+                                    let root_c = root.clone();
+                                    div()
+                                        .id(format!("modal-swatch-{idx}"))
+                                        .w(rem(18.))
+                                        .h(rem(18.))
+                                        .rounded(rem(7.))
+                                        .bg(rgba(chip_bg))
+                                        .border_1()
+                                        .border_color(rgba(chip_border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_c.update(cx, |r, cx| {
+                                                r.set_modal_color(idx, cx)
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.child(
+                                                svg()
+                                                    .data(MODAL_CHECK_ICON)
+                                                    .w(rem(11.))
+                                                    .h(rem(11.))
+                                                    .text_color(rgba(check_col)),
+                                            )
+                                        })
+                                }))
+                        },
+                    )),
             )
             .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
             // 70 compact solid filled icons in 7 rows x 10 columns (all tinted by selected color)

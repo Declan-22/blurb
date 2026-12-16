@@ -96,6 +96,7 @@ pub fn render_transcript_rail(
 
     div()
         .id("transcript-rail")
+        .occlude()
         .relative()
         .w(rem(rail_width))
         .h_full()
@@ -107,6 +108,25 @@ pub fn render_transcript_rail(
         .overflow_hidden()
         .flex()
         .flex_col()
+        .on_scroll_wheel(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_move({
+            let root = root.clone();
+            move |ev, window, cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.handle_transcript_mouse_move(ev, window, cx);
+                });
+            }
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let root = root.clone();
+            move |_, _, cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.handle_transcript_mouse_up(cx);
+                });
+            }
+        })
         .on_mouse_down(MouseButton::Left, {
             let root = root.clone();
             move |_, _, cx| {

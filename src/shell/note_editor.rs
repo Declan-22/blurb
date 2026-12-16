@@ -18,14 +18,20 @@ use super::root::RootView;
 use crate::icons::{ICON_SLASH_BULLET, ICON_SLASH_CHECKLIST, ICON_SLASH_HEADING};
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
+const BULLET_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<circle cx="12" cy="12" r="8.5" fill="currentColor" />
+</svg>"#;
+
 const BULLET_RING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<circle cx="12" cy="12" r="9.25" fill="none" stroke="currentColor" stroke-width="3.5" />
+	<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="3.2" />
 </svg>"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Heading,
+    Heading2,
     BulletList,
     Checkbox,
 }
@@ -33,7 +39,8 @@ pub enum SlashCommand {
 impl SlashCommand {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Heading => "Heading",
+            Self::Heading => "Heading 1",
+            Self::Heading2 => "Heading 2",
             Self::BulletList => "Bullet List",
             Self::Checkbox => "Checkbox",
         }
@@ -41,7 +48,7 @@ impl SlashCommand {
 
     pub fn icon(&self) -> &'static [u8] {
         match self {
-            Self::Heading => ICON_SLASH_HEADING,
+            Self::Heading | Self::Heading2 => ICON_SLASH_HEADING,
             Self::BulletList => ICON_SLASH_BULLET,
             Self::Checkbox => ICON_SLASH_CHECKLIST,
         }
@@ -49,12 +56,16 @@ impl SlashCommand {
 
     pub fn filtered(query: &str) -> Vec<SlashCommand> {
         let q = query.trim().to_ascii_lowercase();
-        let all = [Self::Heading, Self::BulletList, Self::Checkbox];
+        let all = [Self::Heading, Self::Heading2, Self::BulletList, Self::Checkbox];
         if q.is_empty() {
             return all.to_vec();
         }
         all.into_iter()
-            .filter(|cmd| cmd.label().to_ascii_lowercase().contains(&q))
+            .filter(|cmd| {
+                cmd.label().to_ascii_lowercase().contains(&q)
+                    || (*cmd == Self::Heading && q == "h1")
+                    || (*cmd == Self::Heading2 && q == "h2")
+            })
             .collect()
     }
 }
@@ -101,7 +112,7 @@ pub fn shape_text_line(
 pub fn col_for_pos_in_block(
     window: &mut Window,
     text: &str,
-    is_heading: bool,
+    heading_level: u8,
     local_x: f32,
     local_y: f32,
     wrap_width: f32,
@@ -110,13 +121,13 @@ pub fn col_for_pos_in_block(
         return 0;
     }
     let scale = window.rem_size().as_f32() / 16.0;
-    let size = (if is_heading { 16.0 } else { 14.5 }) * scale;
-    let line_h = (if is_heading { 24.0 } else { 22.0 }) * scale;
-    let weight = if is_heading {
-        FontWeight::SEMIBOLD
-    } else {
-        FontWeight::NORMAL
+    let (base_size, base_line_h, weight) = match heading_level {
+        1 => (17.5, 26.0, FontWeight::BOLD),
+        2 => (15.0, 23.0, FontWeight::SEMIBOLD),
+        _ => (14.5, 22.0, FontWeight::NORMAL),
     };
+    let size = base_size * scale;
+    let line_h = base_line_h * scale;
     let font = Font {
         family: FONT_UI.into(),
         features: FontFeatures::default(),
@@ -165,8 +176,19 @@ const TODO_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 pub enum BlockKind {
     Paragraph,
     Heading,
+    Heading2,
     Bullet,
     Checklist { checked: bool },
+}
+
+impl BlockKind {
+    pub fn heading_level(&self) -> u8 {
+        match self {
+            Self::Heading => 1,
+            Self::Heading2 => 2,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +196,39 @@ pub struct NoteBlock {
     pub kind: BlockKind,
     pub indent: u8,
     pub text: String,
+    /// Byte ranges within `text` rendered in bold (populated for enhanced notes).
+    pub bold_ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// Strip matched `**bold**` markers from `raw`, returning `(plain_text, bold_byte_ranges)`.
+fn parse_inline_bold(raw: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut out = String::with_capacity(raw.len());
+    let mut ranges = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("**") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("**") {
+            let bold_start = out.len();
+            out.push_str(&after_open[..end]);
+            let bold_end = out.len();
+            if bold_end > bold_start {
+                ranges.push(bold_start..bold_end);
+            }
+            rest = &after_open[end + 2..];
+        } else {
+            // Unclosed `**` (e.g., mid-streaming) — render remaining text cleanly without `**`
+            let bold_start = out.len();
+            out.push_str(after_open);
+            let bold_end = out.len();
+            if bold_end > bold_start {
+                ranges.push(bold_start..bold_end);
+            }
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    (out, ranges)
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +242,7 @@ pub struct NoteDoc {
 
 impl NoteDoc {
     pub fn from_markdown(src: &str) -> Self {
+        let has_h1 = src.lines().any(|l| l.trim_start().starts_with("# "));
         let mut blocks = Vec::new();
         for line in src.lines() {
             let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
@@ -197,25 +253,45 @@ impl NoteDoc {
                 && hash_count <= 6
                 && trimmed.as_bytes().get(hash_count) == Some(&b' ')
             {
+                let is_primary_heading = if has_h1 {
+                    hash_count == 1
+                } else {
+                    hash_count <= 2
+                };
                 blocks.push(NoteBlock {
-                    kind: BlockKind::Heading,
+                    kind: if is_primary_heading {
+                        BlockKind::Heading
+                    } else {
+                        BlockKind::Heading2
+                    },
                     indent: 0,
-                    text: trimmed[hash_count + 1..].to_string(),
+                    text: trimmed[hash_count + 1..]
+                        .trim_start_matches('#')
+                        .trim_start()
+                        .to_string(),
+                    bold_ranges: Vec::new(),
                 });
             } else if let Some(rest) = trimmed
-                .strip_prefix("[x] ")
+                .strip_prefix("- [x] ")
+                .or_else(|| trimmed.strip_prefix("- [X] "))
+                .or_else(|| trimmed.strip_prefix("[x] "))
                 .or_else(|| trimmed.strip_prefix("[X] "))
             {
                 blocks.push(NoteBlock {
                     kind: BlockKind::Checklist { checked: true },
                     indent,
                     text: rest.to_string(),
+                    bold_ranges: Vec::new(),
                 });
-            } else if let Some(rest) = trimmed.strip_prefix("[ ] ") {
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("[ ] "))
+            {
                 blocks.push(NoteBlock {
                     kind: BlockKind::Checklist { checked: false },
                     indent,
                     text: rest.to_string(),
+                    bold_ranges: Vec::new(),
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- ")
@@ -225,12 +301,14 @@ impl NoteDoc {
                     kind: BlockKind::Bullet,
                     indent,
                     text: rest.to_string(),
+                    bold_ranges: Vec::new(),
                 });
             } else {
                 blocks.push(NoteBlock {
                     kind: BlockKind::Paragraph,
                     indent: 0,
                     text: line.to_string(),
+                    bold_ranges: Vec::new(),
                 });
             }
         }
@@ -239,6 +317,7 @@ impl NoteDoc {
                 kind: BlockKind::Paragraph,
                 indent: 0,
                 text: String::new(),
+                bold_ranges: Vec::new(),
             });
         }
         let last = blocks.len() - 1;
@@ -251,6 +330,23 @@ impl NoteDoc {
         }
     }
 
+    /// Parse read-only enhanced Markdown, converting `**bold**` markers into styled spans
+    /// so text selection, `Ctrl+C`, and hover grounding align with rendered glyphs.
+    pub fn from_enhanced_markdown(src: &str) -> Self {
+        let mut doc = Self::from_markdown(src);
+        for b in &mut doc.blocks {
+            if b.text.contains("**") {
+                let (plain, ranges) = parse_inline_bold(&b.text);
+                b.text = plain;
+                b.bold_ranges = ranges;
+            }
+        }
+        if let Some(last) = doc.blocks.last() {
+            doc.cursor_col = last.text.chars().count();
+        }
+        doc
+    }
+
     pub fn to_markdown(&self) -> String {
         self.blocks
             .iter()
@@ -259,6 +355,7 @@ impl NoteDoc {
                 match b.kind {
                     BlockKind::Paragraph => b.text.clone(),
                     BlockKind::Heading => format!("# {}", b.text),
+                    BlockKind::Heading2 => format!("## {}", b.text),
                     BlockKind::Bullet => format!("{pad}- {}", b.text),
                     BlockKind::Checklist { checked: true } => format!("{pad}[x] {}", b.text),
                     BlockKind::Checklist { checked: false } => format!("{pad}[ ] {}", b.text),
@@ -272,7 +369,7 @@ impl NoteDoc {
     pub fn anchor_headers(&self) -> Vec<String> {
         self.blocks
             .iter()
-            .filter(|b| b.kind == BlockKind::Heading && !b.text.trim().is_empty())
+            .filter(|b| b.kind.heading_level() > 0 && !b.text.trim().is_empty())
             .map(|b| b.text.trim().to_string())
             .collect()
     }
@@ -412,6 +509,7 @@ impl NoteDoc {
         b.text.drain(s_byte..e_byte);
         b.kind = match cmd {
             SlashCommand::Heading => BlockKind::Heading,
+            SlashCommand::Heading2 => BlockKind::Heading2,
             SlashCommand::BulletList => BlockKind::Bullet,
             SlashCommand::Checkbox => BlockKind::Checklist { checked: false },
         };
@@ -452,6 +550,7 @@ impl NoteDoc {
                 kind: BlockKind::Paragraph,
                 indent: 0,
                 text: String::new(),
+                bold_ranges: Vec::new(),
             });
             self.cursor_block = 0;
             self.cursor_col = 0;
@@ -487,6 +586,11 @@ impl NoteDoc {
             if prefix == "#" {
                 b.text.drain(..byte_idx);
                 b.kind = BlockKind::Heading;
+                self.cursor_col = 0;
+                return true;
+            } else if prefix == "##" {
+                b.text.drain(..byte_idx);
+                b.kind = BlockKind::Heading2;
                 self.cursor_col = 0;
                 return true;
             } else if prefix == "-" || prefix == "*" {
@@ -547,12 +651,12 @@ impl NoteDoc {
         let tail = cur.text.split_off(byte_idx);
         let next_indent = match cur.kind {
             BlockKind::Bullet | BlockKind::Checklist { .. } => cur.indent,
-            BlockKind::Heading | BlockKind::Paragraph => 0,
+            BlockKind::Heading | BlockKind::Heading2 | BlockKind::Paragraph => 0,
         };
         let next_kind = match cur.kind {
             BlockKind::Bullet => BlockKind::Bullet,
             BlockKind::Checklist { .. } => BlockKind::Checklist { checked: false },
-            BlockKind::Heading | BlockKind::Paragraph => BlockKind::Paragraph,
+            BlockKind::Heading | BlockKind::Heading2 | BlockKind::Paragraph => BlockKind::Paragraph,
         };
         self.cursor_block += 1;
         self.cursor_col = 0;
@@ -562,6 +666,7 @@ impl NoteDoc {
                 kind: next_kind,
                 indent: next_indent,
                 text: tail,
+                bold_ranges: Vec::new(),
             },
         );
         true
@@ -703,11 +808,13 @@ pub fn render_block_editor(
             let bounds_for_paint = block_text_bounds.clone();
             let text_inner = render_block_text(
                 &block.text,
+                &block.bold_ranges,
                 is_active.then_some(doc.cursor_col),
                 sel_cols,
                 caret_visible,
-                block.kind == BlockKind::Heading,
+                block.kind.heading_level(),
                 matches!(block.kind, BlockKind::Checklist { checked: true }),
+                false,
                 &t_copy,
             );
             // Record `(origin_x, top_y, bottom_y)` for pixel-accurate hit-testing even when
@@ -790,23 +897,13 @@ pub fn render_block_editor(
 
             let indent_levels = block.indent as usize;
             let indent_px = indent_levels as f32 * 20.0;
-            let prev_indent = idx
-                .checked_sub(1)
-                .and_then(|p| doc.blocks.get(p))
-                .map(|b| b.indent as usize)
-                .unwrap_or(0);
-            let next_indent = doc
-                .blocks
-                .get(idx + 1)
-                .map(|b| b.indent as usize)
-                .unwrap_or(0);
 
             let block_el: AnyElement = match block.kind {
                 BlockKind::Heading => div()
                     .id(format!("block-{idx}"))
                     .relative()
                     .w_full()
-                    .mt(rem(10.))
+                    .mt(rem(12.))
                     .mb(rem(2.))
                     .flex()
                     .flex_row()
@@ -818,12 +915,38 @@ pub fn render_block_editor(
                         div()
                             .absolute()
                             .left(rem(-22.))
-                            .top(rem(2.))
+                            .top(rem(3.))
                             .font_family(FONT_MONO)
                             .font_weight(FontWeight::MEDIUM)
                             .text_size(rem(14.))
                             .text_color(rgba(t_copy.text_faint))
                             .child("#"),
+                    )
+                    .child(text_with_caret)
+                    .into_any_element(),
+
+                BlockKind::Heading2 => div()
+                    .id(format!("block-{idx}"))
+                    .relative()
+                    .w_full()
+                    .mt(rem(8.))
+                    .mb(rem(1.))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, on_block_down)
+                    .on_mouse_move(on_block_move)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(rem(-26.))
+                            .top(rem(2.5))
+                            .font_family(FONT_MONO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(rem(12.5))
+                            .text_color(rgba(t_copy.text_faint))
+                            .child("##"),
                     )
                     .child(text_with_caret)
                     .into_any_element(),
@@ -853,17 +976,6 @@ pub fn render_block_editor(
                         .cursor_text()
                         .on_mouse_down(MouseButton::Left, on_block_down)
                         .on_mouse_move(on_block_move)
-                        .children((0..indent_levels).map(|lvl| {
-                            let top_ext = if prev_indent > lvl { -3.5 } else { 0.0 };
-                            let bot_ext = if next_indent > lvl { -3.5 } else { 0.0 };
-                            div()
-                                .absolute()
-                                .left(rem(9.0 + lvl as f32 * 20.0))
-                                .top(rem(top_ext))
-                                .bottom(rem(bot_ext))
-                                .w(px(1.5))
-                                .bg(rgba(t_copy.border_color))
-                        }))
                         .child(
                             div()
                                 .id(format!("chk-{idx}"))
@@ -928,20 +1040,9 @@ pub fn render_block_editor(
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, on_block_down)
                     .on_mouse_move(on_block_move)
-                    .children((0..indent_levels).map(|lvl| {
-                        let top_ext = if prev_indent > lvl { -3.5 } else { 0.0 };
-                        let bot_ext = if next_indent > lvl { -3.5 } else { 0.0 };
-                        div()
-                            .absolute()
-                            .left(rem(9.0 + lvl as f32 * 20.0))
-                            .top(rem(top_ext))
-                            .bottom(rem(bot_ext))
-                            .w(px(1.5))
-                            .bg(rgba(t_copy.border_color))
-                    }))
                     .child(
                         div()
-                            .mt(rem(9.))
+                            .mt(rem(8.))
                             .w(rem(12.))
                             .flex()
                             .items_center()
@@ -949,9 +1050,13 @@ pub fn render_block_editor(
                             .flex_shrink_0()
                             .child(
                                 svg()
-                                    .data(BULLET_RING_SVG)
-                                    .w(rem(8.))
-                                    .h(rem(8.))
+                                    .data(if block.indent == 0 {
+                                        BULLET_FILLED_SVG
+                                    } else {
+                                        BULLET_RING_SVG
+                                    })
+                                    .w(rem(7.5))
+                                    .h(rem(7.5))
                                     .text_color(rgba(t_copy.text_muted)),
                             ),
                     )
@@ -1059,24 +1164,25 @@ fn render_slash_menu(
 
 fn render_block_text(
     text: &str,
+    bold_ranges: &[std::ops::Range<usize>],
     caret_col: Option<usize>,
     selection_cols: Option<(usize, usize)>,
     caret_visible: bool,
-    is_heading: bool,
+    heading_level: u8,
     is_checked: bool,
+    is_muted: bool,
     t: &Theme,
 ) -> AnyElement {
-    let font_size_px = if is_heading { 16.0 } else { 14.5 };
-    let line_h_px = if is_heading { 24.0 } else { 22.0 };
-    let caret_h_px = if is_heading { 18.0 } else { 16.0 };
+    let (font_size_px, line_h_px, caret_h_px, weight) = match heading_level {
+        1 => (17.5, 26.0, 19.0, FontWeight::BOLD),
+        2 => (15.0, 23.0, 17.0, FontWeight::SEMIBOLD),
+        _ => (14.5, 22.0, 16.0, FontWeight::NORMAL),
+    };
     let font_size = rem(font_size_px);
     let line_h = rem(line_h_px);
-    let weight = if is_heading {
-        FontWeight::SEMIBOLD
-    } else {
-        FontWeight::NORMAL
-    };
-    let color = if is_checked {
+    let color = if is_muted {
+        t.text_secondary
+    } else if is_checked {
         t.text_secondary
     } else {
         t.text_primary
@@ -1102,23 +1208,65 @@ fn render_block_text(
         .min_h(line_h)
         // Normal block flow (not flex) so GPUI wraps long text cleanly across lines!
         .child({
-            let display_text = if text.is_empty() && is_heading && caret_col.is_none() {
-                "Heading".to_string()
+            let display_text = if text.is_empty() && heading_level > 0 && caret_col.is_none() {
+                if heading_level == 1 {
+                    "Heading 1".to_string()
+                } else {
+                    "Heading 2".to_string()
+                }
             } else {
                 text_owned.clone()
             };
-            let text_content: AnyElement = if let Some((s_byte, e_byte)) = sel_bytes {
-                if s_byte < e_byte && e_byte <= display_text.len() {
-                    let hl_style = HighlightStyle {
-                        background_color: Some(rgba(sel_color).into()),
-                        ..Default::default()
-                    };
-                    StyledText::new(display_text)
-                        .with_highlights(vec![(s_byte..e_byte, hl_style)])
-                        .into_any_element()
-                } else {
-                    div().child(display_text).into_any_element()
+
+            let valid_sel = sel_bytes.filter(|&(s, e)| s < e && e <= display_text.len());
+            let has_bold = !bold_ranges.is_empty() && heading_level == 0;
+
+            let text_content: AnyElement = if valid_sel.is_some() || has_bold {
+                // Build sorted, non-overlapping highlight intervals combining bold + selection
+                let mut bounds = Vec::with_capacity(bold_ranges.len() * 2 + 2);
+                if has_bold {
+                    for r in bold_ranges {
+                        if r.start < r.end && r.end <= display_text.len() {
+                            bounds.push(r.start);
+                            bounds.push(r.end);
+                        }
+                    }
                 }
+                if let Some((s, e)) = valid_sel {
+                    bounds.push(s);
+                    bounds.push(e);
+                }
+                bounds.sort_unstable();
+                bounds.dedup();
+
+                let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+                for pair in bounds.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    if a >= b {
+                        continue;
+                    }
+                    let in_bold = has_bold && bold_ranges.iter().any(|r| r.start <= a && b <= r.end);
+                    let in_sel = valid_sel.is_some_and(|(s, e)| s <= a && b <= e);
+                    if in_bold || in_sel {
+                        let style = HighlightStyle {
+                            font_weight: if in_bold {
+                                Some(FontWeight::SEMIBOLD)
+                            } else {
+                                None
+                            },
+                            background_color: if in_sel {
+                                Some(rgba(sel_color).into())
+                            } else {
+                                None
+                            },
+                            ..Default::default()
+                        };
+                        highlights.push((a..b, style));
+                    }
+                }
+                StyledText::new(display_text)
+                    .with_highlights(highlights)
+                    .into_any_element()
             } else {
                 div().child(display_text).into_any_element()
             };
@@ -1211,8 +1359,51 @@ fn render_block_text(
         .into_any_element()
 }
 
-/// Renders the Enhanced Notes view with live streaming, checklists, Copy/Regenerate buttons,
+/// Returns true when an enhanced block's text was reused from the user's own `My notes`
+/// (exact normalized match, substring match on headings/short lines, or >=65% word overlap).
+pub fn is_from_user_notes(text: &str, user_doc: &NoteDoc) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let cand = norm(text);
+    if cand.len() < 2 {
+        return false;
+    }
+    let cand_words: Vec<&str> = cand.split_whitespace().collect();
+    for ub in &user_doc.blocks {
+        let u = norm(&ub.text);
+        if u.len() < 2 {
+            continue;
+        }
+        if cand == u || (u.len() >= 4 && (cand.contains(&u) || u.contains(&cand))) {
+            return true;
+        }
+        let u_words: Vec<&str> = u.split_whitespace().collect();
+        if u_words.len() >= 2 && cand_words.len() >= 2 {
+            let shared = u_words.iter().filter(|w| cand_words.contains(w)).count();
+            let min_len = u_words.len().min(cand_words.len());
+            if shared * 100 >= min_len * 65 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Renders the Enhanced Notes view with live streaming, checklists,
 /// identical click-drag `ShapedLine` text selection (`Ctrl+A` / `Ctrl+C`),
+/// AI-generated text in `text_muted` while reused user notes stay `text_primary`,
 /// and 100% verbatim transcript quote hover cards powered by `crate::enhance::ground_bullet`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_enhanced_view(
@@ -1220,8 +1411,9 @@ pub fn render_enhanced_view(
     root: WeakEntity<RootView>,
     enhanced_markdown: &str,
     enhanced_doc: &NoteDoc,
+    enhanced_from_user: &[bool],
+    enhanced_grounded: &[Option<crate::enhance::GroundedQuote>],
     enhanced_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
-    segments: &[crate::persist::TranscriptSegment],
     is_enhancing: bool,
     status_text: Option<&str>,
     hovered_bullet: Option<usize>,
@@ -1360,7 +1552,7 @@ pub fn render_enhanced_view(
                 .enumerate()
                 .map(|(vis_idx, (idx, b))| {
                     let sel_cols = enhanced_doc.block_selection_cols(idx);
-                    let is_heading = b.kind == BlockKind::Heading;
+                    let heading_level = b.kind.heading_level();
                     let is_checked = matches!(b.kind, BlockKind::Checklist { checked: true });
                     let bounds_ref = enhanced_bounds.clone();
 
@@ -1388,11 +1580,13 @@ pub fn render_enhanced_view(
                         )
                         .child(render_block_text(
                             &b.text,
+                            &b.bold_ranges,
                             None,
                             sel_cols,
                             false,
-                            is_heading,
+                            heading_level,
                             is_checked,
+                            !enhanced_from_user.get(idx).copied().unwrap_or(false),
                             &t_copy,
                         ));
 
@@ -1426,8 +1620,19 @@ pub fn render_enhanced_view(
                     match b.kind {
                         BlockKind::Heading => div()
                             .id(format!("enh-hdg-{idx}"))
-                            .when(vis_idx > 0, |el| el.mt(rem(12.)))
+                            .when(vis_idx > 0, |el| el.mt(rem(14.)))
                             .mb(rem(2.))
+                            .cursor_text()
+                            .flex()
+                            .flex_row()
+                            .on_mouse_down(MouseButton::Left, on_down)
+                            .on_mouse_move(on_move)
+                            .child(text_el)
+                            .into_any_element(),
+                        BlockKind::Heading2 => div()
+                            .id(format!("enh-hdg2-{idx}"))
+                            .when(vis_idx > 0, |el| el.mt(rem(9.)))
+                            .mb(rem(1.))
                             .cursor_text()
                             .flex()
                             .flex_row()
@@ -1439,7 +1644,7 @@ pub fn render_enhanced_view(
                             let grounded = if is_enhancing {
                                 None
                             } else {
-                                crate::enhance::ground_bullet(&b.text, segments)
+                                enhanced_grounded.get(idx).and_then(|g| g.as_ref())
                             };
                             let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
                             let root_h = root.clone();
@@ -1502,7 +1707,7 @@ pub fn render_enhanced_view(
                                 .child(text_el)
                                 .when(is_hovered, |el| {
                                     if let Some(q) = grounded {
-                                        el.child(render_quote_popover(&t_copy, &q))
+                                        el.child(render_quote_popover(&t_copy, q))
                                     } else {
                                         el
                                     }
@@ -1513,7 +1718,7 @@ pub fn render_enhanced_view(
                             let grounded = if is_enhancing {
                                 None
                             } else {
-                                crate::enhance::ground_bullet(&b.text, segments)
+                                enhanced_grounded.get(idx).and_then(|g| g.as_ref())
                             };
                             let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
                             let root_h = root.clone();
@@ -1544,7 +1749,7 @@ pub fn render_enhanced_view(
                                 .gap(rem(9.))
                                 .child(
                                     div()
-                                        .mt(rem(9.))
+                                        .mt(rem(8.))
                                         .w(rem(12.))
                                         .flex()
                                         .items_center()
@@ -1552,31 +1757,66 @@ pub fn render_enhanced_view(
                                         .flex_shrink_0()
                                         .child(
                                             svg()
-                                                .data(BULLET_RING_SVG)
-                                                .w(rem(8.))
-                                                .h(rem(8.))
+                                                .data(if b.indent == 0 {
+                                                    BULLET_FILLED_SVG
+                                                } else {
+                                                    BULLET_RING_SVG
+                                                })
+                                                .w(rem(7.5))
+                                                .h(rem(7.5))
                                                 .text_color(rgba(t_copy.text_muted)),
                                         ),
                                 )
                                 .child(text_el)
                                 .when(is_hovered, |el| {
                                     if let Some(q) = grounded {
-                                        el.child(render_quote_popover(&t_copy, &q))
+                                        el.child(render_quote_popover(&t_copy, q))
                                     } else {
                                         el
                                     }
                                 })
                                 .into_any_element()
                         }
-                        BlockKind::Paragraph => div()
-                            .id(format!("enh-par-{idx}"))
-                            .cursor_text()
-                            .flex()
-                            .flex_row()
-                            .on_mouse_down(MouseButton::Left, on_down)
-                            .on_mouse_move(on_move)
-                            .child(text_el)
-                            .into_any_element(),
+                        BlockKind::Paragraph => {
+                            let grounded = if is_enhancing {
+                                None
+                            } else {
+                                enhanced_grounded.get(idx).and_then(|g| g.as_ref())
+                            };
+                            let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
+                            let root_h = root.clone();
+                            div()
+                                .id(format!("enh-par-{idx}"))
+                                .relative()
+                                .px(rem(4.))
+                                .py(rem(1.5))
+                                .rounded(rem(6.))
+                                .cursor_text()
+                                .flex()
+                                .flex_row()
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .on_mouse_move(on_move)
+                                .when(grounded.is_some(), |el| {
+                                    el.hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.set_hovered_enhanced_bullet(
+                                                    if *hovered { Some(idx) } else { None },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .child(text_el)
+                                .when(is_hovered, |el| {
+                                    if let Some(q) = grounded {
+                                        el.child(render_quote_popover(&t_copy, q))
+                                    } else {
+                                        el
+                                    }
+                                })
+                                .into_any_element()
+                        }
                     }
                 }),
         )

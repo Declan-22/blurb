@@ -283,6 +283,7 @@ impl gpui::RenderOnce for TopBar {
                         .h_full()
                         .min_w(px((self.sidebar_width - sp).max(0.)))
                         .pl(rem(6.))
+                        .pt(px(2.))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()

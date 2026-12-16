@@ -4,7 +4,7 @@
 //! and floating collapsible transcript card.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use super::modals::{
     CreateModalField, CreateModalKind, CreateModalState, render_create_modal,
 };
 use super::note_editor::{
-    BlockKind, NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
+    NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
     render_enhanced_view, shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
@@ -123,6 +123,7 @@ pub struct RootView {
     sidebar_progress: f32,
     sidebar_target: f32,
     sidebar_animating: bool,
+    collapsed_spaces: HashSet<i64>,
     folder_picker_open: bool,
     enhanced_menu_open: bool,
     icon_picker_open: bool,
@@ -206,6 +207,8 @@ pub struct RootView {
     enhance_status: Option<String>,
     hovered_enhanced_bullet: Option<usize>,
     enhanced_doc: NoteDoc,
+    enhanced_from_user: Vec<bool>,
+    enhanced_grounded: Vec<Option<crate::enhance::GroundedQuote>>,
     enhanced_selecting: bool,
     enhanced_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
 }
@@ -288,6 +291,7 @@ impl RootView {
             sidebar_progress: if sidebar_open { 1.0 } else { 0.0 },
             sidebar_target: if sidebar_open { 1.0 } else { 0.0 },
             sidebar_animating: false,
+            collapsed_spaces: HashSet::new(),
             folder_picker_open: false,
             enhanced_menu_open: false,
             icon_picker_open: false,
@@ -360,6 +364,8 @@ impl RootView {
             enhance_status: None,
             hovered_enhanced_bullet: None,
             enhanced_doc: NoteDoc::from_markdown(""),
+            enhanced_from_user: Vec::new(),
+            enhanced_grounded: Vec::new(),
             enhanced_selecting: false,
             enhanced_text_bounds: Rc::new(RefCell::new(HashMap::new())),
         };
@@ -403,11 +409,11 @@ impl RootView {
                 self.enhanced_selecting = false;
                 if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                     self.note_doc = NoteDoc::from_markdown(&m.raw_notes);
-                    self.enhanced_doc = NoteDoc::from_markdown(&m.enhanced_notes);
+                    self.enhanced_doc = NoteDoc::from_enhanced_markdown(&m.enhanced_notes);
                     self.title_cursor = m.title.chars().count();
                 } else {
                     self.note_doc = NoteDoc::from_markdown("");
-                    self.enhanced_doc = NoteDoc::from_markdown("");
+                    self.enhanced_doc = NoteDoc::from_enhanced_markdown("");
                     self.title_cursor = 0;
                 }
                 self.title_anchor = None;
@@ -417,6 +423,7 @@ impl RootView {
                 self.redo_stack.clear();
                 self.clear_fades_with_prefix("chk-");
                 self.segments = self.store.segments_for_meeting(mid);
+                self.refresh_enhanced_caches();
                 self.view_mode = NoteViewMode::MyNotes;
                 self.view_mode_progress = 0.0;
                 self.view_mode_target = 0.0;
@@ -430,6 +437,27 @@ impl RootView {
             self.active_meeting_id = None;
             self.folder_picker_open = false;
         }
+    }
+
+    fn refresh_enhanced_caches(&mut self) {
+        self.enhanced_from_user = self
+            .enhanced_doc
+            .blocks
+            .iter()
+            .map(|b| super::note_editor::is_from_user_notes(&b.text, &self.note_doc))
+            .collect();
+        self.enhanced_grounded = self
+            .enhanced_doc
+            .blocks
+            .iter()
+            .map(|b| {
+                if b.kind.heading_level() == 0 && !b.text.trim().is_empty() {
+                    crate::enhance::ground_bullet(&b.text, &self.segments)
+                } else {
+                    None
+                }
+            })
+            .collect();
     }
 
     fn persist_tabs(&self) {
@@ -1303,6 +1331,19 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn toggle_space_collapsed(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        let now_collapsed = if self.collapsed_spaces.contains(&space_id) {
+            self.collapsed_spaces.remove(&space_id);
+            false
+        } else {
+            self.collapsed_spaces.insert(space_id);
+            true
+        };
+        let key = format!("sb-space-closed-{space_id}");
+        self.animate_fade(&key, if now_collapsed { 1.0 } else { 0.0 }, cx);
+        cx.notify();
+    }
+
     pub fn open_create_space_modal(&mut self, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
@@ -1340,6 +1381,23 @@ impl RootView {
     }
 
     pub fn open_rename_folder_modal(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        self.open_rename_folder_modal_with_field(folder_id, CreateModalField::Name, cx);
+    }
+
+    pub fn open_rename_folder_modal_on_description(
+        &mut self,
+        folder_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_rename_folder_modal_with_field(folder_id, CreateModalField::Description, cx);
+    }
+
+    fn open_rename_folder_modal_with_field(
+        &mut self,
+        folder_id: i64,
+        field: CreateModalField,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = self.folders.iter().find(|f| f.id == folder_id).cloned() else {
             return;
         };
@@ -1347,7 +1405,9 @@ impl RootView {
         self.close_sidebar_item_menu(cx);
         self.folder_picker_open = false;
         self.icon_picker_open = false;
-        self.create_modal = Some(CreateModalState::edit_folder(&folder));
+        let mut state = CreateModalState::edit_folder(&folder);
+        state.focused_field = field;
+        self.create_modal = Some(state);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -1587,7 +1647,7 @@ impl RootView {
 
     pub fn set_modal_color(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(modal) = self.create_modal.as_mut() {
-            modal.color_idx = idx.min(9);
+            modal.color_idx = idx.min(crate::theme::TAG_COLOR_COUNT - 1);
             cx.notify();
         }
     }
@@ -1620,7 +1680,7 @@ impl RootView {
             return;
         }
         let desc = modal.description.trim();
-        let color = modal.color_idx.min(9) as u32;
+        let color = modal.color_idx.min(crate::theme::TAG_COLOR_COUNT - 1) as u32;
         match (modal.editing_id, modal.kind) {
             (Some(sid), CreateModalKind::Space) => {
                 self.store.update_space(sid, name, &modal.icon, color, desc);
@@ -1706,7 +1766,7 @@ impl RootView {
                 col_for_pos_in_block(
                     window,
                     &b.text,
-                    b.kind == BlockKind::Heading,
+                    b.kind.heading_level(),
                     (click_x - ox).max(0.0),
                     (click_y - oy).max(0.0),
                     w,
@@ -1742,7 +1802,7 @@ impl RootView {
             col_for_pos_in_block(
                 window,
                 &b.text,
-                b.kind == BlockKind::Heading,
+                b.kind.heading_level(),
                 (move_x - ox).max(0.0),
                 (move_y - oy).max(0.0),
                 w,
@@ -2166,6 +2226,43 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn handle_transcript_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_resize_drag.is_some() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.update_transcript_resize_drag(ev.position.x.as_f32(), window, cx);
+            } else {
+                self.transcript_resize_drag = None;
+                cx.notify();
+            }
+        }
+        if self.transcript_scrollbar_drag.is_some() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.update_transcript_scrollbar_drag(ev.position.y.as_f32(), cx);
+            } else {
+                self.transcript_scrollbar_drag = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn handle_transcript_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.transcript_resize_drag.take().is_some() {
+            changed = true;
+        }
+        if self.transcript_scrollbar_drag.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn set_input_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
         self.store
             .set("audio.input_device", name.as_deref().unwrap_or(""));
@@ -2260,7 +2357,7 @@ impl RootView {
                 col_for_pos_in_block(
                     window,
                     &b.text,
-                    b.kind == BlockKind::Heading,
+                    b.kind.heading_level(),
                     (click_x - ox).max(0.0),
                     (click_y - oy).max(0.0),
                     w,
@@ -2295,7 +2392,7 @@ impl RootView {
             col_for_pos_in_block(
                 window,
                 &b.text,
-                b.kind == BlockKind::Heading,
+                b.kind.heading_level(),
                 (move_x - ox).max(0.0),
                 (move_y - oy).max(0.0),
                 w,
@@ -2396,6 +2493,8 @@ impl RootView {
             m.enhanced_notes.clear();
         }
         self.enhanced_doc = NoteDoc::from_markdown("");
+        self.enhanced_from_user.clear();
+        self.enhanced_grounded.clear();
         self.enhanced_text_bounds.borrow_mut().clear();
         self.enhanced_selecting = false;
         self.hovered_enhanced_bullet = None;
@@ -2404,6 +2503,7 @@ impl RootView {
             mid,
             gguf_path,
             meeting.title,
+            meeting.created_at,
             raw_notes,
             segments,
         ));
@@ -2438,10 +2538,13 @@ impl RootView {
                                     {
                                         m.enhanced_notes.push_str(&tok);
                                         if root.active_meeting_id == Some(target_mid) {
-                                            let preview = crate::enhance::normalize_enhanced_markdown(
-                                                &m.enhanced_notes,
-                                            );
-                                            root.enhanced_doc = NoteDoc::from_markdown(&preview);
+                                            let preview =
+                                                crate::enhance::normalize_enhanced_markdown(
+                                                    &m.enhanced_notes,
+                                                    &m.title,
+                                                );
+                                            root.enhanced_doc =
+                                                NoteDoc::from_enhanced_markdown(&preview);
                                         }
                                     }
                                 }
@@ -2455,7 +2558,9 @@ impl RootView {
                                             m.enhanced_notes = final_md.clone();
                                         }
                                         if root.active_meeting_id == Some(target_mid) {
-                                            root.enhanced_doc = NoteDoc::from_markdown(&final_md);
+                                            root.enhanced_doc =
+                                                NoteDoc::from_enhanced_markdown(&final_md);
+                                            root.refresh_enhanced_caches();
                                             root.enhanced_text_bounds.borrow_mut().clear();
                                         }
                                     }
@@ -3428,16 +3533,16 @@ impl RootView {
         let tr_p = self.transcript_progress.clamp(0.0, 1.0);
         let tr_eased = tr_p * tr_p * (3.0 - 2.0 * tr_p);
 
-        // Keep notes dead-center whenever there's room; only glide left into available left margin
-        // if the right-side transcript card would otherwise overlap the note text.
+        // Keep notes dead-center whenever there's room; smoothly glide left (and back right!)
+        // proportionally with `tr_eased` if the right-side transcript card would overlap the notes.
         let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
         let vp_rem = window.viewport_size().width.as_f32() / scale;
         let canvas_rem = (vp_rem - SIDEBAR_WIDTH * self.sidebar_progress).max(0.0);
         let center_margin = ((canvas_rem - self.note_col_width) * 0.5).max(0.0);
-        let card_reserve = (self.transcript_rail_width + 32.0) * tr_eased;
-        let overlap = (card_reserve - center_margin).max(0.0);
+        let full_card_reserve = self.transcript_rail_width + 32.0;
+        let full_overlap = (full_card_reserve - center_margin).max(0.0);
         let avail_left = (center_margin - 24.0).max(0.0);
-        let note_shift_left = overlap.min(avail_left);
+        let note_shift_left = full_overlap.min(avail_left) * tr_eased;
 
         let show_tt = |id: &str| {
             self.toolbar_tooltip_display.as_deref() == Some(id)
@@ -3449,6 +3554,22 @@ impl RootView {
             self.fade("tb-transcript")
         };
         let play_btn_fade = self.fade("tb-play-stop");
+        let my_notes_hov = if self.view_mode == NoteViewMode::Enhanced {
+            self.fade("tb-my-notes-hov")
+        } else {
+            0.0
+        };
+        let enhanced_hov = if self.view_mode == NoteViewMode::MyNotes {
+            self.fade("tb-enhanced-hov")
+        } else {
+            0.0
+        };
+        let folder_btn_fade = if self.folder_picker_open {
+            1.0
+        } else {
+            self.fade("tb-folder-btn")
+        };
+        let folder_btn_bg = crate::theme::lerp_rgb(t.bg_canvas, t.bg_hover, folder_btn_fade);
 
         // Top Note Toolbar directly below the TopBar tabs (exact 4px padding on all sides)
         let note_toolbar = div()
@@ -3471,7 +3592,7 @@ impl RootView {
                     .flex_row()
                     .items_center()
                     .gap(rem(6.))
-                    // Segmented toggle with 0 padding, sliding indicator, and Enhanced dropdown
+                    // Segmented toggle with bg_canvas, border_subtle, hover fade on inactive side, and Enhanced dropdown
                     .child(
                         div()
                             .relative()
@@ -3481,9 +3602,9 @@ impl RootView {
                                     .relative()
                                     .h(rem(28.))
                                     .rounded(rem(9.))
-                                    .bg(rgba(t.bg_sunken))
+                                    .bg(rgba(t.bg_canvas))
                                     .border_1()
-                                    .border_color(rgba(t.border_color))
+                                    .border_color(rgba(t.border_subtle))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3507,12 +3628,20 @@ impl RootView {
                                             .relative()
                                             .w(rem(left_w))
                                             .h_full()
+                                            .bg(rgba(with_alpha(t.bg_sunken, my_notes_hov)))
                                             .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_center()
                                             .gap(rem(6.0 * (1.0 - vm_eased)))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.animate_fade(
+                                                    "tb-my-notes-hov",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3550,12 +3679,20 @@ impl RootView {
                                             .relative()
                                             .w(rem(right_w))
                                             .h_full()
+                                            .bg(rgba(with_alpha(t.bg_sunken, enhanced_hov)))
                                             .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_center()
                                             .gap(rem(4.0 * vm_eased))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.animate_fade(
+                                                    "tb-enhanced-hov",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -3623,7 +3760,7 @@ impl RootView {
                                 el.child(self.render_enhanced_menu(&t_copy, cx))
                             }),
                     )
-                    // Folder dropdown directly to the right of the notes toggle
+                    // Folder dropdown directly to the right of the notes toggle (bg_canvas + border_subtle + hover fade)
                     .child(
                         div()
                             .relative()
@@ -3633,15 +3770,21 @@ impl RootView {
                                     .h(rem(28.))
                                     .px(rem(9.))
                                     .rounded(rem(9.))
-                                    .bg(rgba(t.bg_sunken))
+                                    .bg(rgba(folder_btn_bg))
                                     .border_1()
-                                    .border_color(rgba(t.border_color))
-                                    .hover(|s| s.bg(rgba(t.bg_hover)))
+                                    .border_color(rgba(t.border_subtle))
                                     .cursor_pointer()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(rem(6.))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.animate_fade(
+                                            "tb-folder-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -4066,8 +4209,9 @@ impl RootView {
                                         root.clone(),
                                         &meeting.enhanced_notes,
                                         &self.enhanced_doc,
+                                        &self.enhanced_from_user,
+                                        &self.enhanced_grounded,
                                         self.enhanced_text_bounds.clone(),
-                                        &self.segments,
                                         self.enhance_session
                                             .as_ref()
                                             .is_some_and(|s| s.meeting_id == mid),
@@ -4392,13 +4536,26 @@ impl Render for RootView {
             self.sticky_pill_meeting_id = None;
         }
 
+        // Smooth fade-in / fade-out for the Space/Folder floating icon picker popover
+        let icon_picker_target = if self.icon_picker_open { 1.0 } else { 0.0 };
+        let cur_icon_picker_target = self
+            .fade_targets
+            .get("col-icon-picker")
+            .copied()
+            .unwrap_or_else(|| self.fade("col-icon-picker"));
+        if (cur_icon_picker_target - icon_picker_target).abs() > 0.001 {
+            self.animate_fade("col-icon-picker", icon_picker_target, cx);
+        }
+        let icon_picker_progress = self.fade("col-icon-picker");
+
         let main_content: AnyElement = match active_target {
             Some(TabTarget::Home) | None => render_collection_page(
                 &t,
                 root.clone(),
                 CollectionKind::Home,
                 &self.meetings,
-                false,
+                0.0,
+                &self.fades,
             ),
             Some(TabTarget::Models) => render_models_page(
                 &t,
@@ -4406,6 +4563,7 @@ impl Render for RootView {
                 &self.selected_asr,
                 &self.selected_llm,
                 self.model_download_snapshot.as_ref(),
+                &self.fades,
             ),
             Some(TabTarget::Space(sid)) => {
                 if let Some(sp) = self.spaces.iter().find(|s| s.id == sid) {
@@ -4421,7 +4579,8 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Space(sp, folder_count),
                         &items,
-                        self.icon_picker_open,
+                        icon_picker_progress,
+                        &self.fades,
                     )
                 } else {
                     render_collection_page(
@@ -4429,7 +4588,8 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
-                        false,
+                        0.0,
+                        &self.fades,
                     )
                 }
             }
@@ -4452,7 +4612,8 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Folder(fl, space_name),
                         &items,
-                        self.icon_picker_open,
+                        icon_picker_progress,
+                        &self.fades,
                     )
                 } else {
                     render_collection_page(
@@ -4460,7 +4621,8 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
-                        false,
+                        0.0,
+                        &self.fades,
                     )
                 }
             }
@@ -4473,7 +4635,8 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
-                        false,
+                        0.0,
+                        &self.fades,
                     )
                 }
             }

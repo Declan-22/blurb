@@ -53,6 +53,7 @@ impl EnhanceSession {
         meeting_id: i64,
         model_path: PathBuf,
         meeting_title: String,
+        created_at: i64,
         raw_notes: String,
         segments: Vec<TranscriptSegment>,
     ) -> Self {
@@ -82,7 +83,6 @@ impl EnhanceSession {
 
             let mut cmd = Command::new(&worker_path);
             cmd.arg(&model_path)
-                .env_remove("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -104,7 +104,7 @@ impl EnhanceSession {
             };
 
             let (prefix, body, suffix) =
-                build_prompt_parts(&meeting_title, &raw_notes, &segments);
+                build_prompt_parts(&meeting_title, created_at, &raw_notes, &segments);
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(prefix.as_bytes());
                 let _ = stdin.write_all(&[0]);
@@ -196,7 +196,7 @@ impl EnhanceSession {
                 return;
             }
 
-            let cleaned = clean_model_output(&full_text);
+            let cleaned = clean_model_output(&full_text, &meeting_title);
             push(EnhanceEvent::Finished(cleaned));
         });
 
@@ -225,20 +225,17 @@ impl Drop for EnhanceSession {
     }
 }
 
-/// Strip any accidental `<think>...</think>` wrapper, normalize `##`/`###` headings to `# `,
-/// remove `**bold**` markdown markers, preserve nested `  - ` indentation, deduplicate any
-/// repeated headings/bullets, and drop stray blank lines between items.
-pub fn normalize_enhanced_markdown(raw: &str) -> String {
+/// Strip any accidental `<think>...</think>` wrapper, drop redundant note-title wrapper
+/// headings (promoting child `###` subheadings to `##`), normalize headings to `## ` (section)
+/// and `### ` (subheading), preserve `**bold**`, `- [ ] ` checklists, and 1-level nested `  - `
+/// indentation, deduplicate repeated headings/bullets, and drop stray blank lines.
+pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
     let s = if let Some(end) = raw.find("</think>") {
         &raw[end + "</think>".len()..]
     } else {
         raw
     };
-    let mut lines: Vec<String> = s
-        .trim()
-        .lines()
-        .map(|l| l.replace("**", ""))
-        .collect();
+    let mut lines: Vec<String> = s.trim().lines().map(|l| l.to_string()).collect();
     while let Some(first) = lines.first() {
         let f = first.trim();
         if f.is_empty()
@@ -259,6 +256,58 @@ pub fn normalize_enhanced_markdown(raw: &str) -> String {
         }
     }
 
+    // If the very first line is a heading that duplicates the note title (e.g. `## 12 Tech Gifts...`)
+    // and there is another heading right after it (no body text), drop the redundant title wrapper
+    // so the real topic headings below promote cleanly to `## `.
+    let norm_title = normalize_heading_key(meeting_title);
+    if !norm_title.is_empty() && lines.len() >= 2 {
+        let first_trimmed = lines[0].trim();
+        let hc = first_trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hc >= 1 && hc <= 6 && first_trimmed.as_bytes().get(hc) == Some(&b' ') {
+            let first_text = first_trimmed[hc + 1..]
+                .trim()
+                .trim_start_matches('#')
+                .trim();
+            let next_non_empty = lines[1..].iter().find(|l| !l.trim().is_empty());
+            let next_is_heading = next_non_empty.is_some_and(|l| {
+                let t = l.trim();
+                let nh = t.bytes().take_while(|&b| b == b'#').count();
+                nh >= 1 && nh <= 6 && t.as_bytes().get(nh) == Some(&b' ')
+            });
+            if next_is_heading && normalize_heading_key(first_text) == norm_title {
+                lines.remove(0);
+            }
+        }
+    }
+
+    // Detect the heading level layout actually emitted by the model and map to `## ` / `### `:
+    // - `min_hash` maps to `## ` (major section), deeper levels map to `### ` (subheading).
+    // - If the model emitted 1 H1 + 2+ H2s and 0 H3s, treat all H2s as `## ` sections too.
+    let mut h1_count = 0usize;
+    let mut h2_count = 0usize;
+    let mut h3_plus_count = 0usize;
+    let mut min_hash = usize::MAX;
+    for raw_line in &lines {
+        let trimmed = raw_line.trim();
+        let hc = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hc >= 1
+            && hc <= 6
+            && trimmed.as_bytes().get(hc) == Some(&b' ')
+            && !strip_heading_number(trimmed[hc + 1..].trim()).is_empty()
+        {
+            min_hash = min_hash.min(hc);
+            match hc {
+                1 => h1_count += 1,
+                2 => h2_count += 1,
+                _ => h3_plus_count += 1,
+            }
+        }
+    }
+    if min_hash == usize::MAX {
+        min_hash = 2;
+    }
+    let promote_all_h2 = min_hash == 1 && h1_count == 1 && h2_count >= 2 && h3_plus_count == 0;
+
     let mut normalized: Vec<String> = Vec::with_capacity(lines.len());
     let mut seen_headings: HashSet<String> = HashSet::new();
     let mut seen_lines: HashSet<String> = HashSet::new();
@@ -274,31 +323,47 @@ pub fn normalize_enhanced_markdown(raw: &str) -> String {
         {
             continue;
         }
-        // Collapse `## Heading`, `### Heading`, etc. into single `# Heading` and strip
-        // leading numbering like `1. `, `2) `, `3: `.
+        // Normalize headings to `## ` (major section) and `### ` (subheading),
+        // strip leading numbering (`1. `, `2) `, `3: `), and fix all-lowercase headings.
         let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
         if hash_count >= 1
             && hash_count <= 6
             && trimmed.as_bytes().get(hash_count) == Some(&b' ')
         {
-            let rest = strip_heading_number(trimmed[hash_count + 1..].trim());
-            if rest.is_empty() {
+            let after_hashes = trimmed[hash_count + 1..]
+                .trim()
+                .trim_start_matches('#')
+                .trim_start();
+            let rest_raw = strip_heading_number(after_hashes);
+            if rest_raw.is_empty() {
                 continue;
             }
+            let rest = ensure_sentence_case(rest_raw);
             let key = rest.to_ascii_lowercase();
             if !seen_headings.insert(key) {
                 skipping_dup_section = true;
                 continue;
             }
             skipping_dup_section = false;
-            // If the previous emitted entry was also an empty `# Heading` with no body lines
-            // underneath it, replace that empty parent heading instead of stacking double headers.
-            if normalized.last().is_some_and(|l| l.starts_with("# ")) {
+            let is_section = hash_count <= min_hash || (promote_all_h2 && hash_count == 2);
+            let prefix = if is_section { "## " } else { "### " };
+            // Allow `## Section` followed directly by `### Subheading`, but replace any empty
+            // heading at the same or deeper level so we never stack empty double headers.
+            let should_pop_prev = normalized.last().is_some_and(|l| {
+                if is_section {
+                    l.starts_with("## ") || l.starts_with("### ")
+                } else {
+                    l.starts_with("### ")
+                }
+            });
+            if should_pop_prev {
                 normalized.pop();
-            } else if !normalized.is_empty() {
+            } else if !normalized.is_empty()
+                && !normalized.last().is_some_and(|l| l.starts_with("## "))
+            {
                 normalized.push(String::new());
             }
-            normalized.push(format!("# {rest}"));
+            normalized.push(format!("{prefix}{rest}"));
             continue;
         }
 
@@ -311,16 +376,66 @@ pub fn normalize_enhanced_markdown(raw: &str) -> String {
             continue;
         }
 
-        // Preserve nested indentation for bullets/checklists (2 spaces per level, max 2 levels)
-        let indent_levels = (leading_spaces / 2).min(2);
+        // Preserve nested indentation for bullets/checklists (2 spaces per level, max 1 nested level)
+        let indent_levels = (leading_spaces / 2).min(1);
         let indent_prefix = "  ".repeat(indent_levels);
         normalized.push(format!("{indent_prefix}{trimmed}"));
     }
-    // Drop any trailing empty heading at the very end of the document
-    while normalized.last().is_some_and(|l| l.starts_with("# ") || l.is_empty()) {
+    // Drop any trailing empty heading(s) at the very end of the document
+    while normalized
+        .last()
+        .is_some_and(|l| l.starts_with("## ") || l.starts_with("### ") || l.is_empty())
+    {
         normalized.pop();
     }
-    normalized.join("\n")
+
+    // If the entire doc is wrapped under a single top-level `## ` at line 0 (with no body
+    // before the first `### `) and every real section is a `### `, drop the wrapper and
+    // promote all `### ` -> `## ` so sections render as real top-level headings.
+    let top_h2_count = normalized.iter().filter(|l| l.starts_with("## ")).count();
+    let top_h3_count = normalized.iter().filter(|l| l.starts_with("### ")).count();
+    if top_h2_count == 1
+        && top_h3_count >= 2
+        && normalized.first().is_some_and(|l| l.starts_with("## "))
+        && normalized.get(1).is_some_and(|l| l.starts_with("### "))
+    {
+        normalized.remove(0);
+        for line in &mut normalized {
+            if let Some(rest) = line.strip_prefix("### ") {
+                *line = format!("## {rest}");
+            }
+        }
+    }
+
+    // Collapse lonely single-subheading wrappers: if a `## Section` has no body before `### Sub`
+    // and only ONE `### Sub` in its entire section, drop the redundant `## ` and promote `### ` -> `## `.
+    let mut cleaned: Vec<String> = Vec::with_capacity(normalized.len());
+    let mut i = 0;
+    while i < normalized.len() {
+        if normalized[i].starts_with("## ")
+            && i + 1 < normalized.len()
+            && normalized[i + 1].starts_with("### ")
+        {
+            let mut j = i + 1;
+            let mut h3_count = 0usize;
+            while j < normalized.len() && !normalized[j].starts_with("## ") {
+                if normalized[j].starts_with("### ") {
+                    h3_count += 1;
+                }
+                j += 1;
+            }
+            if h3_count == 1 {
+                let promoted = format!("## {}", normalized[i + 1].trim_start_matches("### "));
+                cleaned.push(promoted);
+                i += 2;
+                continue;
+            }
+        }
+        cleaned.push(normalized[i].clone());
+        i += 1;
+    }
+
+    cleaned.join("\n")
 }
 
 /// Strip leading numbering prefixes from headings (`1. Foo`, `2) Foo`, `3: Foo` -> `Foo`).
@@ -337,8 +452,38 @@ fn strip_heading_number(s: &str) -> &str {
     }
 }
 
-fn clean_model_output(raw: &str) -> String {
-    normalize_enhanced_markdown(raw)
+/// If a heading is 100% lowercase, capitalize its first alphabetic character (sentence case).
+fn ensure_sentence_case(s: &str) -> String {
+    if s.chars().any(|c| c.is_uppercase()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut capitalized = false;
+    for ch in s.chars() {
+        if !capitalized && ch.is_alphabetic() {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            capitalized = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_heading_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn clean_model_output(raw: &str, meeting_title: &str) -> String {
+    normalize_enhanced_markdown(raw, meeting_title)
 }
 
 /// Format a millisecond offset as `MM:SS`.
@@ -347,36 +492,42 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// Canonical Blurb v1 system prompt — kept 1:1 identical with `training/blurb_dataset.jsonl`
+/// and `blurb-qwen-lora-gguf.ipynb` so there is zero training/inference prompt skew.
+pub const BLURB_SYSTEM_PROMPT: &str = "\
+You turn spoken transcripts and optional rough notes into clean, well-structured Markdown notes.\n\
+- Headings: Use `## Heading` for major topics and `### Subheading` when a section has multiple distinct subtopics. Never use `# ` or predetermined boilerplate headers—derive every heading purely from the content (plus any headings from the rough notes).\n\
+- Bullets: Write complete, readable 1-2 sentence `- ` bullets that preserve concrete examples, analogies, names, numbers, dates, and decisions. Use `  - ` (max 1 level of nesting) only for supporting details or expanding a user's rough note.\n\
+- Checklists: Use `- [ ] Task` strictly inside `## Action Items` or `## Next Steps` when real tasks or commitments exist (prefix with `**Owner:**` when known, e.g. `**Me:**` or `**Jake:**`). Omit action sections entirely if no tasks were mentioned.\n\
+- Emphasis: Use `**bold**` selectively for short lead-ins (`**Grading Criteria:**`), task owners, and key terms—never bold whole sentences.\n\
+- Style: Write strictly in 3rd-person or impersonal note style (never use `I`, `me`, `my`, `we`, `us`, `our`, `you`, `your` in note prose). Never include verbatim speech quotes or Markdown tables.\n\
+- Dates & Noise: Resolve explicit relative dates using the provided recording Date (e.g. \"Thursday, Dec 17\") without inventing unstated dates. Strip filler words, false starts, and banter, and keep only final decisions when speakers self-correct.";
+
+fn format_recording_date(created_at: i64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let dt = Local
+        .timestamp_opt(created_at, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    format!(
+        "{}, {} {}, {}",
+        dt.format("%A"),
+        dt.format("%b"),
+        dt.day(),
+        dt.year()
+    )
+}
+
 /// Build the `(prefix, transcript_body, suffix)` Qwen3 ChatML parts sent to `blurb-llm`
 /// so `blurb-llm` can tokenize and truncate only the transcript body if needed.
+/// Matches `tokenizer.apply_chat_template(..., enable_thinking=False)` in `blurb-qwen-lora-gguf.ipynb` 1:1.
 fn build_prompt_parts(
     title: &str,
+    created_at: i64,
     raw_notes: &str,
     segments: &[TranscriptSegment],
 ) -> (String, String, String) {
-    let user_headings: Vec<&str> = raw_notes
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("# ") && l.len() > 2)
-        .collect();
-
-    let headings_rule = if user_headings.is_empty() {
-        "Organize the summary into clear `# Heading` sections covering every key topic.".to_string()
-    } else {
-        format!(
-            "Include these `# Heading` sections from the rough notes: {}, plus additional `# Heading` sections for other topics discussed.",
-            user_headings.join(", ")
-        )
-    };
-
-    let system = format!(
-        "You summarize spoken transcripts and rough notes into concise, well-written Markdown notes. /no_think\n\
-        - {headings_rule}\n\
-        - Synthesize and paraphrase into clean notes — NEVER copy or echo raw transcript lines.\n\
-        - Use clean, unnumbered `# Heading` lines (NEVER number headings like `1. ...` and NEVER output a heading without text underneath it). Mix short plain paragraphs with `- ` bullets (and `  - ` sub-bullets where helpful), and use `[ ] ` only for real action items.\n\
-        - Keep concrete names, dates, numbers, and decisions. No `**bold**`, no repeated points, no filler."
-    );
-
+    let date_str = format_recording_date(created_at);
     let title_str = if title.trim().is_empty() {
         "Untitled note"
     } else {
@@ -388,27 +539,71 @@ fn build_prompt_parts(
         raw_notes.trim()
     };
 
-    let prefix = format!(
-        "<|im_start|>system\n{system}<|im_end|>\n\
-         <|im_start|>user\n\
-         Summarize the following recording into structured Markdown notes.\n\n\
-         Title: {title_str}\n\
-         Rough Notes:\n{notes_str}\n\n\
-         Spoken Content:\n"
-    );
-    let suffix = "\n\nWrite the summarized Markdown notes now (do NOT copy raw sentences verbatim; start directly with `# `):\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n# ".to_string();
+    // Surface explicit rough-note headings & questions right before the transcript so small models
+    // reliably create those exact `## ` sections and directly answer every jotted question.
+    let mut rough_headings: Vec<String> = Vec::new();
+    let mut rough_questions: Vec<String> = Vec::new();
+    for line in raw_notes.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let hc = line.bytes().take_while(|&b| b == b'#').count();
+        if hc >= 1 && hc <= 6 && line.as_bytes().get(hc) == Some(&b' ') {
+            let clean = line[hc + 1..].trim().trim_end_matches(':').trim();
+            if !clean.is_empty() {
+                rough_headings.push(format!("`## {clean}`"));
+            }
+        } else if line.ends_with(':') && !line.starts_with('-') && line.len() <= 72 {
+            let clean = line.trim_end_matches(':').trim();
+            if !clean.is_empty() {
+                rough_headings.push(format!("`## {clean}`"));
+            }
+        } else if line.ends_with('?') {
+            rough_questions.push(line.to_string());
+        }
+    }
+    let mut rough_directive = String::new();
+    if !rough_headings.is_empty() {
+        rough_directive.push_str(&format!(
+            "\nRequired Sections from Rough Notes (must include as ## headings): {}",
+            rough_headings.join(", ")
+        ));
+    }
+    if !rough_questions.is_empty() {
+        rough_directive.push_str(&format!(
+            "\nQuestions from Rough Notes (answer each directly in the notes): {}",
+            rough_questions.join(" | ")
+        ));
+    }
 
-    // Merge consecutive segments into clean prose paragraphs without `Me:`/`Others:` prefixes
-    // so small models never parrot transcript speaker lines.
+    let prefix = format!(
+        "<|im_start|>system\n{BLURB_SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n\
+         Date: {date_str}\n\
+         Title: {title_str}\n\
+         Rough Notes:\n{notes_str}{rough_directive}\n\n\
+         Transcript:\n"
+    );
+    let suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".to_string();
+
+    // Merge consecutive segments per speaker with clean `Me:` / `Others:` (or named speaker)
+    // prefixes so Qwen can attribute action items accurately while staying 1:1 with training data.
     let mut transcript_block = String::new();
-    let mut last_channel: Option<SpeakerChannel> = None;
+    let mut last_speaker: Option<String> = None;
     let mut para_len = 0usize;
     for seg in segments {
         let text = seg.text.trim();
         if text.is_empty() {
             continue;
         }
-        if last_channel == Some(seg.channel) && para_len < 420 {
+        let speaker = match seg.channel {
+            SpeakerChannel::Mic => "Me".to_string(),
+            SpeakerChannel::Desktop => {
+                if seg.speaker_label.trim().is_empty() {
+                    "Others".to_string()
+                } else {
+                    seg.speaker_label.trim().to_string()
+                }
+            }
+        };
+        if last_speaker.as_deref() == Some(speaker.as_str()) && para_len < 420 {
             transcript_block.push(' ');
             transcript_block.push_str(text);
             para_len += text.len() + 1;
@@ -416,13 +611,15 @@ fn build_prompt_parts(
             if !transcript_block.is_empty() {
                 transcript_block.push('\n');
             }
+            transcript_block.push_str(&speaker);
+            transcript_block.push_str(": ");
             transcript_block.push_str(text);
-            last_channel = Some(seg.channel);
+            last_speaker = Some(speaker);
             para_len = text.len();
         }
     }
     if transcript_block.trim().is_empty() {
-        transcript_block.push_str("(no transcript recorded)\n");
+        transcript_block.push_str("(no transcript recorded)");
     }
 
     (prefix, transcript_block, suffix)

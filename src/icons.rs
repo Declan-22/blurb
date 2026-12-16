@@ -64,7 +64,10 @@ pub const ICON_STAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 
 pub const ICON_NOTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" d="M6 4h9l4 4v11.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19.5v-14A1.5 1.5 0 0 1 6 4zM9 12h6M9 16h4" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M16.5 2v3m-9-3v3M12 2v3m1-1.5h-2c-3.3 0-4.95 0-5.975 1.025S4 7.2 4 10.5V15c0 3.3 0 4.95 1.025 5.975S7.7 22 11 22h2c3.3 0 4.95 0 5.975-1.025S20 18.3 20 15v-4.5c0-3.3 0-4.95-1.025-5.975S16.3 3.5 13 3.5" />
+		<path d="M13 3.5h-2c-3.3 0-4.95 0-5.975 1.025S4 7.2 4 10.5V12c0 3.3 0 4.95 1.025 5.975S7.7 19 11 19h2c3.3 0 4.95 0 5.975-1.025S20 15.3 20 12v-1.5c0-3.3 0-4.95-1.025-5.975S16.3 3.5 13 3.5M8 14h4m-4-4h8" />
+	</g>
 </svg>"#;
 
 pub const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -195,6 +198,14 @@ pub const ICON_SLASH_CHECKLIST: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/s
 		<path stroke-linecap="round" d="M12.996 6h8m-8 6h8m-8 6h8" />
 		<path stroke-linejoin="round" d="M4.23 19.348c.368.152.834.152 1.766.152s1.398 0 1.765-.152a2 2 0 0 0 1.083-1.083c.152-.367.152-.833.152-1.765s0-1.398-.152-1.765a2 2 0 0 0-1.083-1.083c-.367-.152-.833-.152-1.765-.152s-1.398 0-1.765.152a2 2 0 0 0-1.083 1.083c-.152.367-.152.833-.152 1.765s0 1.398.152 1.765a2 2 0 0 0 1.083 1.083Z" />
 		<path stroke-linecap="round" stroke-linejoin="round" d="M2.996 7.167s.75 0 1.5 1.333c0 0 2.382-3.333 4.5-4" />
+	</g>
+</svg>"#;
+
+pub const ICON_MODEL_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M13.666 6.494H16c2.828 0 4.243 0 5.121.88c.879.878.879 2.292.879 5.12V14.5c0 2.828 0 4.243-.879 5.121c-.878.879-2.293.879-5.121.879H8c-2.828 0-4.243 0-5.121-.879C2 18.743 2 17.328 2 14.5V8.992c0-2.338 0-3.507.616-4.313a3 3 0 0 1 .563-.563C3.985 3.5 5.154 3.5 7.492 3.5c.674 0 1.012 0 1.322.104q.125.043.245.101c.293.145.533.382 1.012.857l.777.772c.577.573.866.859 1.232 1.01c.366.15.772.15 1.586.15" />
+		<path d="M12 11.625V13.5m0 0v1.875m0-1.875h-1.5m1.5 0h1.5m1.5 0l-1.301-.434a2 2 0 0 1-1.265-1.265L12 10.5l-.434 1.301a2 2 0 0 1-1.265 1.265L9 13.5l1.301.434a2 2 0 0 1 1.265 1.265L12 16.5l.434-1.301a2 2 0 0 1 1.265-1.265z" />
 	</g>
 </svg>"#;
 

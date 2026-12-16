@@ -3,17 +3,32 @@
 //! - Folder: Granola-style left-aligned icon + serif title, description, [Notes] + [+ Add notes] bar, compact note list.
 //! - Space: centered icon + serif title + subtitle, [Notes] + [+ Add notes] bar, compact note list.
 
+use std::collections::HashMap;
+
 use chrono::{Datelike, Duration, Local, TimeZone};
-use gpui::{AnyElement, FontWeight, MouseButton, WeakEntity, div, prelude::*, px, rgba, svg};
+use gpui::{
+    AnyElement, FontWeight, MouseButton, WeakEntity, deferred, div, prelude::*, px, rgba, svg,
+};
 
 use super::root::RootView;
-use crate::icons::{FILLED_ICONS, ICON_CHECK, ICON_NOTE, ICON_PLUS, icon_by_name};
+use crate::icons::{
+    FILLED_ICONS, ICON_CHECK, ICON_MODEL_FOLDER, ICON_NOTE, ICON_PLUS, icon_by_name,
+};
 use crate::models::{
-    DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID, QWEN3_1_7B_ID, QWEN3_4B_ID, files_for_model,
-    is_model_downloaded,
+    BLURB_BRIEF_1_7B_ID, BLURB_JOT_0_6B_ID, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID,
+    QWEN3_1_7B_ID, QWEN3_4B_ID, files_for_model,
+    is_model_downloaded, open_models_folder,
 };
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
-use crate::theme::{FONT_SERIF, FONT_UI, Theme, color_index_from_stored, rem};
+use crate::theme::{
+    FONT_SERIF, FONT_UI, TAG_COLOR_COUNT, Theme, color_index_from_stored, lerp_rgb, rem,
+    with_alpha,
+};
+
+const PICKER_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
+</svg>"#;
 
 fn date_bucket_label(timestamp_secs: i64) -> String {
     let today = Local::now().date_naive();
@@ -62,7 +77,8 @@ pub fn render_collection_page(
     root: WeakEntity<RootView>,
     kind: CollectionKind<'_>,
     meetings: &[MeetingRecord],
-    icon_picker_open: bool,
+    icon_picker_progress: f32,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
 
@@ -86,8 +102,10 @@ pub fn render_collection_page(
         CollectionKind::Home => {
             // Home has NO header, NO icon, NO subtitle — literally just the compact notes list.
         }
-        CollectionKind::Folder(fl, space_name) => {
+        CollectionKind::Folder(fl, _space_name) => {
             let tag = t.tag_color(fl.color);
+            let folder_id = fl.id;
+            let desc_fade = fades.get("col-desc-btn").copied().unwrap_or(0.0);
             inner = inner
                 .child(
                     div()
@@ -98,10 +116,126 @@ pub fn render_collection_page(
                         .gap(rem(10.))
                         .child(
                             div()
-                                .id("collection-icon-badge")
-                                .w(rem(32.))
-                                .h(rem(32.))
+                                .relative()
+                                .child(
+                                    div()
+                                        .id("collection-icon-badge")
+                                        .w(rem(32.))
+                                        .h(rem(32.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(tag.bg))
+                                        .border_1()
+                                        .border_color(rgba(tag.border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(rgba(t.border_strong)))
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_icon_picker(cx)
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(icon_by_name(&fl.icon))
+                                                .w(rem(16.))
+                                                .h(rem(16.))
+                                                .text_color(rgba(tag.fg)),
+                                        ),
+                                )
+                                .when(icon_picker_progress > 0.005, |el| {
+                                    el.child(render_icon_customizer(
+                                        &t_copy,
+                                        root.clone(),
+                                        false,
+                                        fl.id,
+                                        &fl.icon,
+                                        fl.color,
+                                        icon_picker_progress,
+                                        fades,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_SERIF)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(rem(26.))
+                                .text_color(rgba(t.text_primary))
+                                .child(fl.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(rem(4.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("folder-description-btn")
+                                .px(rem(8.))
+                                .py(rem(4.))
                                 .rounded(rem(8.))
+                                .bg(rgba(with_alpha(t.bg_hover, desc_fade)))
+                                .cursor_pointer()
+                                .font_family(FONT_UI)
+                                .text_size(rem(13.))
+                                .text_color(rgba(if fl.description.trim().is_empty() {
+                                    lerp_rgb(t.text_muted, t.text_secondary, desc_fade)
+                                } else {
+                                    lerp_rgb(t.text_secondary, t.text_primary, desc_fade)
+                                }))
+                                .on_hover({
+                                    let root = root.clone();
+                                    move |hovered, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "col-desc-btn",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = root.clone();
+                                    move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.open_rename_folder_modal_on_description(
+                                                folder_id, cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(if fl.description.trim().is_empty() {
+                                    "Add description".to_string()
+                                } else {
+                                    fl.description.clone()
+                                }),
+                        ),
+                )
+                .child(render_notes_action_bar(t, root.clone(), "+ Add notes", fades));
+        }
+        CollectionKind::Space(sp, folder_count) => {
+            let tag = t.tag_color(sp.color);
+            inner = inner
+                .items_center()
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            div()
+                                .id("collection-icon-badge")
+                                .w(rem(34.))
+                                .h(rem(34.))
+                                .rounded(rem(9.))
                                 .bg(rgba(tag.bg))
                                 .border_1()
                                 .border_color(rgba(tag.border))
@@ -119,88 +253,25 @@ pub fn render_collection_page(
                                 })
                                 .child(
                                     svg()
-                                        .data(icon_by_name(&fl.icon))
-                                        .w(rem(16.))
-                                        .h(rem(16.))
+                                        .data(icon_by_name(&sp.icon))
+                                        .w(rem(17.))
+                                        .h(rem(17.))
                                         .text_color(rgba(tag.fg)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .font_family(FONT_SERIF)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(rem(26.))
-                                .text_color(rgba(t.text_primary))
-                                .child(fl.name.clone()),
-                        ),
-                )
-                .when(icon_picker_open, |el| {
-                    el.child(render_icon_customizer(
-                        &t_copy,
-                        root.clone(),
-                        false,
-                        fl.id,
-                        &fl.icon,
-                        fl.color,
-                    ))
-                })
-                .child(
-                    div()
-                        .mt(rem(6.))
-                        .font_family(FONT_UI)
-                        .text_size(rem(13.))
-                        .text_color(rgba(t.text_muted))
-                        .child(if fl.description.trim().is_empty() {
-                            format!("Add description · {space_name}")
-                        } else {
-                            format!("{} · {space_name}", fl.description)
+                        .when(icon_picker_progress > 0.005, |el| {
+                            el.child(render_icon_customizer(
+                                &t_copy,
+                                root.clone(),
+                                true,
+                                sp.id,
+                                &sp.icon,
+                                sp.color,
+                                icon_picker_progress,
+                                fades,
+                            ))
                         }),
                 )
-                .child(render_notes_action_bar(t, root.clone(), "+ Add notes"));
-        }
-        CollectionKind::Space(sp, folder_count) => {
-            let tag = t.tag_color(sp.color);
-            inner = inner
-                .items_center()
-                .child(
-                    div()
-                        .id("collection-icon-badge")
-                        .w(rem(34.))
-                        .h(rem(34.))
-                        .rounded(rem(9.))
-                        .bg(rgba(tag.bg))
-                        .border_1()
-                        .border_color(rgba(tag.border))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgba(t.border_strong)))
-                        .on_mouse_down(MouseButton::Left, {
-                            let root = root.clone();
-                            move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| r.toggle_icon_picker(cx));
-                                cx.stop_propagation();
-                            }
-                        })
-                        .child(
-                            svg()
-                                .data(icon_by_name(&sp.icon))
-                                .w(rem(17.))
-                                .h(rem(17.))
-                                .text_color(rgba(tag.fg)),
-                        ),
-                )
-                .when(icon_picker_open, |el| {
-                    el.child(render_icon_customizer(
-                        &t_copy,
-                        root.clone(),
-                        true,
-                        sp.id,
-                        &sp.icon,
-                        sp.color,
-                    ))
-                })
                 .child(
                     div()
                         .mt(rem(10.))
@@ -227,7 +298,7 @@ pub fn render_collection_page(
                             if folder_count == 1 { "folder" } else { "folders" }
                         )),
                 )
-                .child(render_notes_action_bar(t, root.clone(), "+ Add notes"));
+                .child(render_notes_action_bar(t, root.clone(), "+ Add notes", fades));
         }
     }
 
@@ -305,7 +376,7 @@ pub fn render_collection_page(
                                 .rounded(rem(8.))
                                 .bg(rgba(t_copy.bg_sunken))
                                 .border_1()
-                                .border_color(rgba(t_copy.border_color))
+                                .border_color(rgba(t_copy.border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -381,60 +452,39 @@ fn render_notes_action_bar(
     t: &Theme,
     root: WeakEntity<RootView>,
     add_label: &'static str,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
+    let add_fade = fades.get("col-add-notes").copied().unwrap_or(0.0);
+    let add_bg = lerp_rgb(t.bg_elevated, t.bg_hover, add_fade);
+    let add_border = lerp_rgb(t.border_color, t.border_strong, add_fade);
+    let root_h = root.clone();
+
     div()
-        .mt(rem(20.))
+        .mt(rem(14.))
         .w_full()
-        .pb(rem(10.))
-        .border_b_1()
-        .border_color(rgba(t.border_color))
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
-        .child(
-            div()
-                .px(rem(10.))
-                .py(rem(4.))
-                .rounded(rem(14.))
-                .bg(rgba(t.bg_sunken))
-                .border_1()
-                .border_color(rgba(t.border_color))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(rem(6.))
-                .child(
-                    svg()
-                        .data(ICON_NOTE)
-                        .w(rem(13.))
-                        .h(rem(13.))
-                        .text_color(rgba(t.text_secondary)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(rem(12.5))
-                        .text_color(rgba(t.text_primary))
-                        .child("Notes"),
-                ),
-        )
+        .justify_start()
         .child(
             div()
                 .id("collection-new-meeting")
-                .px(rem(11.))
-                .py(rem(4.))
-                .rounded(rem(14.))
-                .bg(rgba(t.bg_elevated))
+                .h(rem(28.))
+                .px(rem(10.))
+                .rounded(rem(8.))
+                .bg(rgba(add_bg))
                 .border_1()
-                .border_color(rgba(t.border_color))
+                .border_color(rgba(add_border))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(rem(5.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(t.bg_hover)))
+                .on_hover(move |hovered, _, cx| {
+                    let _ = root_h.update(cx, |r, cx| {
+                        r.animate_fade("col-add-notes", if *hovered { 1.0 } else { 0.0 }, cx);
+                    });
+                })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = root.update(cx, |r, cx| r.create_and_open_meeting(cx));
                     cx.stop_propagation();
@@ -458,6 +508,7 @@ fn render_notes_action_bar(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_icon_customizer(
     t: &Theme,
     root: WeakEntity<RootView>,
@@ -465,123 +516,180 @@ fn render_icon_customizer(
     entity_id: i64,
     cur_icon: &str,
     cur_color: u32,
+    progress: f32,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
+    let is_dark = t.is_dark();
     let cur_icon_owned = cur_icon.to_string();
     let cur_idx = color_index_from_stored(cur_color);
     let active_tag = t.tag_colors[cur_idx];
+    let chip_check_color = |rgb: u32| -> u32 {
+        let r = ((rgb >> 24) & 0xff) as f32;
+        let g = ((rgb >> 16) & 0xff) as f32;
+        let b = ((rgb >> 8) & 0xff) as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        if luma > 165.0 { 0x201f1cff } else { 0xffffffff }
+    };
 
-    div()
-        .mt(rem(10.))
-        .w(rem(312.))
-        .p(rem(10.))
-        .rounded(rem(12.))
-        .bg(rgba(t.bg_canvas))
-        .border_1()
-        .border_color(rgba(t.border_color))
-        .shadow(vec![t.shadow_lg()])
-        .flex()
-        .flex_col()
-        .gap(rem(10.))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .children((0..10).map(|idx| {
-                    let tc = t_copy.tag_colors[idx];
-                    let icon_keep = cur_icon_owned.clone();
-                    let selected = cur_idx == idx;
-                    let root = root.clone();
-                    div()
-                        .id(format!("pick-col-{idx}"))
-                        .w(rem(22.))
-                        .h(rem(22.))
-                        .rounded(rem(99.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(selected, |el| {
-                            el.border_2().border_color(rgba(t_copy.text_primary))
-                        })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = root.update(cx, |r, cx| {
-                                r.set_custom_icon(is_space, entity_id, &icon_keep, idx as u32, cx)
-                            });
-                            cx.stop_propagation();
-                        })
-                        .child(
+    // Floating deferred popover — identical to Rename modal's icon picker, shifts nothing on page
+    deferred(
+        div()
+            .id("collection-icon-popover")
+            .occlude()
+            .absolute()
+            .top(rem(40.))
+            .left(rem(if is_space { -110.0 } else { 0.0 }))
+            .w(rem(254.))
+            .p(rem(7.))
+            .rounded(rem(11.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .shadow(vec![t.shadow_lg()])
+            .opacity(progress.clamp(0.0, 1.0))
+            .flex()
+            .flex_col()
+            .gap(rem(7.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 20 compact squircle color chips (2 rows x 10) identical to Rename modal
+            .child(
+                div()
+                    .w_full()
+                    .px(rem(2.))
+                    .flex()
+                    .flex_col()
+                    .gap(rem(5.))
+                    .children([0..10, 10..TAG_COLOR_COUNT].into_iter().enumerate().map(
+                        |(row_i, range)| {
                             div()
-                                .w(rem(16.))
-                                .h(rem(16.))
-                                .rounded(rem(99.))
-                                .bg(rgba(tc.fg)),
-                        )
-                })),
-        )
-        .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(rem(2.))
-                .children(FILLED_ICONS.chunks(10).enumerate().map(|(row_i, row)| {
-                    div()
-                        .id(format!("cust-row-{row_i}"))
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .children(row.iter().map(|(key, svg_bytes)| {
-                            let key_s = (*key).to_string();
-                            let active = cur_icon_owned == *key;
-                            let root = root.clone();
-                            div()
-                                .id(format!("pick-icon-{key}"))
-                                .w(rem(27.))
-                                .h(rem(27.))
-                                .rounded(rem(6.))
+                                .id(format!("pick-col-row-{row_i}"))
+                                .w_full()
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(rgba(if active {
-                                    active_tag.bg
-                                } else {
-                                    0x00000000
+                                .justify_between()
+                                .children(range.map(|idx| {
+                                    let tc = t_copy.tag_colors[idx];
+                                    let icon_keep = cur_icon_owned.clone();
+                                    let is_sel = cur_idx == idx;
+                                    let key = format!("col-chip-{idx}");
+                                    let hov = fades.get(&key).copied().unwrap_or(0.0);
+                                    let chip_bg = lerp_rgb(tc.fg, 0x000000ff, hov * 0.20);
+                                    let chip_border = if is_dark {
+                                        lerp_rgb(chip_bg, 0xffffffff, 0.28)
+                                    } else {
+                                        lerp_rgb(chip_bg, 0x000000ff, 0.24)
+                                    };
+                                    let check_col = chip_check_color(chip_bg);
+                                    let root_h = root.clone();
+                                    let root_c = root.clone();
+                                    div()
+                                        .id(format!("pick-col-{idx}"))
+                                        .w(rem(18.))
+                                        .h(rem(18.))
+                                        .rounded(rem(7.))
+                                        .bg(rgba(chip_bg))
+                                        .border_1()
+                                        .border_color(rgba(chip_border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_c.update(cx, |r, cx| {
+                                                r.set_custom_icon(
+                                                    is_space,
+                                                    entity_id,
+                                                    &icon_keep,
+                                                    idx as u32,
+                                                    cx,
+                                                )
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.child(
+                                                svg()
+                                                    .data(PICKER_CHECK_ICON)
+                                                    .w(rem(11.))
+                                                    .h(rem(11.))
+                                                    .text_color(rgba(check_col)),
+                                            )
+                                        })
                                 }))
-                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    let _ = root.update(cx, |r, cx| {
-                                        r.set_custom_icon(
-                                            is_space,
-                                            entity_id,
-                                            &key_s,
-                                            cur_idx as u32,
-                                            cx,
-                                        )
-                                    });
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    svg()
-                                        .data(*svg_bytes)
-                                        .w(rem(15.))
-                                        .h(rem(15.))
-                                        .text_color(rgba(if active {
-                                            active_tag.fg
-                                        } else {
-                                            t_copy.text_secondary
-                                        })),
-                                )
-                        }))
-                })),
-        )
-        .into_any_element()
+                        },
+                    )),
+            )
+            .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
+            // 70 compact solid filled icons in 7 rows x 10 columns (all tinted by selected color)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(1.))
+                    .children(FILLED_ICONS.chunks(10).enumerate().map(|(row_i, row)| {
+                        div()
+                            .id(format!("cust-row-{row_i}"))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .gap(rem(1.))
+                            .children(row.iter().map(|(key, svg_bytes)| {
+                                let key_s = (*key).to_string();
+                                let active = cur_icon_owned == *key;
+                                let root = root.clone();
+                                div()
+                                    .id(format!("pick-icon-{key}"))
+                                    .w(rem(23.))
+                                    .h(rem(23.))
+                                    .rounded(rem(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(rgba(if active {
+                                        t_copy.bg_active
+                                    } else {
+                                        0x00000000
+                                    }))
+                                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.set_custom_icon(
+                                                is_space,
+                                                entity_id,
+                                                &key_s,
+                                                cur_idx as u32,
+                                                cx,
+                                            )
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(*svg_bytes)
+                                            .w(rem(14.))
+                                            .h(rem(14.))
+                                            .text_color(rgba(active_tag.fg)),
+                                    )
+                            }))
+                    })),
+            ),
+    )
+    .with_priority(960)
+    .into_any_element()
 }
 
 pub fn render_models_page(
@@ -590,6 +698,7 @@ pub fn render_models_page(
     selected_asr: &str,
     selected_llm: &str,
     download: Option<&DownloadProgress>,
+    fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let asr_options = [
         (
@@ -613,6 +722,18 @@ pub fn render_models_page(
     ];
 
     let llm_options = [
+        (
+            BLURB_BRIEF_1_7B_ID,
+            "Blurb Brief 1.7B",
+            "~1.85 GB · Q8_0 · Fine-tuned · Vulkan GPU / CPU",
+            "Custom fine-tuned Qwen3 1.7B for sharper detail retention, rough-note headers, and long recordings.",
+        ),
+        (
+            BLURB_JOT_0_6B_ID,
+            "Blurb Jot 0.6B",
+            "~400 MB · Q4_K_M · Fine-tuned · Vulkan GPU / CPU",
+            "Custom fine-tuned Qwen3 0.6B trained on Blurb's formatting spec and rough-note anchoring.",
+        ),
         (
             QWEN3_0_6B_ID,
             "Qwen3 0.6B",
@@ -658,11 +779,70 @@ pub fn render_models_page(
                         .gap(rem(4.))
                         .child(
                             div()
-                                .font_family(FONT_SERIF)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(rem(26.))
-                                .text_color(rgba(t.text_primary))
-                                .child("Models"),
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(rem(12.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_SERIF)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(rem(26.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child("Models"),
+                                )
+                                .child({
+                                    let mf_fade =
+                                        fades.get("models-folder-btn").copied().unwrap_or(0.0);
+                                    let mf_bg = lerp_rgb(t.bg_canvas, t.bg_sunken, mf_fade);
+                                    let mf_border =
+                                        lerp_rgb(t.border_subtle, t.border_color, mf_fade);
+                                    let root_mf = root.clone();
+                                    div()
+                                        .id("open-models-folder-btn")
+                                        .h(rem(30.))
+                                        .px(rem(10.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(mf_bg))
+                                        .border_1()
+                                        .border_color(rgba(mf_border))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(6.))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_mf.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "models-folder-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            open_models_folder();
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_MODEL_FOLDER)
+                                                .w(rem(15.))
+                                                .h(rem(15.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(t.text_secondary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_size(rem(12.5))
+                                                .text_color(rgba(t.text_secondary))
+                                                .child("Model Folder"),
+                                        )
+                                }),
                         )
                         .child(
                             div()
@@ -736,7 +916,7 @@ fn render_model_section(
                     let root_row = root.clone();
                     let root_dl = root.clone();
                     let is_downloadable = !files_for_model(id_str).is_empty();
-                    let downloaded = is_downloadable && is_model_downloaded(id_str);
+                    let downloaded = is_model_downloaded(id_str);
                     let dl_state = download.filter(|d| d.model_id == id_str);
                     let is_downloading = dl_state.is_some_and(|d| !d.done);
                     let dl_error = dl_state.and_then(|d| d.error.as_deref());

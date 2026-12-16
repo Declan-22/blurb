@@ -61,7 +61,7 @@ pub struct Theme {
     pub shadow: u32,
     pub shadow_subtle: u32,
 
-    pub tag_colors: [TagColor; 10],
+    pub tag_colors: [TagColor; super::color::TAG_COLOR_COUNT],
 }
 
 impl Theme {
@@ -156,18 +156,18 @@ impl Theme {
     }
 }
 
-/// Maps either a modern `0..10` palette index or a legacy `0xRRGGBBAA` hex color to `0..10`.
+/// Maps either a modern `0..20` palette index or a legacy `0xRRGGBBAA` hex color to `0..20`.
 pub fn color_index_from_stored(raw: u32) -> usize {
-    if raw < 10 {
+    if (raw as usize) < super::color::TAG_COLOR_COUNT {
         return raw as usize;
     }
     match raw {
-        0x5d8758ff => 5, // Sage Green
-        0x8fa300ff => 4, // Chartreuse
-        0xc87a28ff => 2, // Warm Orange
-        0xb95954ff => 1, // Coral Red
-        0x5377a6ff => 7, // Steel Blue
-        0x8661a8ff => 8, // Soft Violet
-        _ => 0,          // Neutral Gray
+        0x5d8758ff => 12, // Moss Sage
+        0x8fa300ff => 9,  // Olive
+        0xc87a28ff => 7,  // Tangerine
+        0xb95954ff => 5,  // Coral Red
+        0x5377a6ff => 15, // Cobalt Blue
+        0x8661a8ff => 18, // Soft Lavender
+        _ => 0,           // Adaptive Ink
     }
 }

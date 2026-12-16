@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, WeakEntity, Window, deferred, div, prelude::*, px, rgba,
-    svg,
+    AnyElement, FontWeight, MouseButton, PathBuilder, WeakEntity, Window, canvas, deferred, div,
+    point, prelude::*, px, rgba, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
@@ -206,10 +206,23 @@ pub fn render_sidebar(
                         open_menu_target == Some(SidebarMenuTarget::Space(space_id));
                     let space_tag = t_copy.tag_color(space.color);
                     let row_key = format!("sb-space-row-{space_id}");
+                    let row_hover = fades.get(&row_key).copied().unwrap_or(0.0);
                     let row_fade = if is_space_active || is_space_menu_open {
                         1.0
                     } else {
-                        fades.get(&row_key).copied().unwrap_or(0.0)
+                        row_hover
+                    };
+                    let closed_key = format!("sb-space-closed-{space_id}");
+                    let closed_p = fades.get(&closed_key).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                    let closed_eased = closed_p * closed_p * (3.0 - 2.0 * closed_p);
+                    let open_eased = 1.0 - closed_eased;
+                    // Smooth 90° rotation: 0 rad = downward (expanded), -PI/2 rad = right-facing (collapsed)
+                    let chevron_angle = -std::f32::consts::FRAC_PI_2 * closed_eased;
+                    let folders_count = space_folders.len();
+                    let full_folders_h = if folders_count == 0 {
+                        0.0
+                    } else {
+                        folders_count as f32 * 25.0 + (folders_count.saturating_sub(1)) as f32 * 1.0
                     };
                     let more_key = format!("sb-more-space-{space_id}");
                     let more_fade = if is_space_menu_open {
@@ -276,6 +289,8 @@ pub fn render_sidebar(
                                 })
                                 .child(
                                     div()
+                                        .id(format!("space-toggle-{space_id}"))
+                                        .relative()
                                         .w(rem(18.))
                                         .h(rem(18.))
                                         .rounded(rem(5.))
@@ -286,13 +301,47 @@ pub fn render_sidebar(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(
-                                            svg()
-                                                .data(icon_by_name(&space.icon))
-                                                .w(rem(12.))
-                                                .h(rem(12.))
-                                                .text_color(rgba(space_tag.fg)),
-                                        ),
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_space_collapsed(space_id, cx)
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        // Space icon fades out on hover as rotating chevron fades in
+                                        .when(row_hover < 0.99, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .opacity(1.0 - row_hover)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .data(icon_by_name(&space.icon))
+                                                            .w(rem(12.))
+                                                            .h(rem(12.))
+                                                            .text_color(rgba(space_tag.fg)),
+                                                    ),
+                                            )
+                                        })
+                                        .when(row_hover > 0.01, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .opacity(row_hover)
+                                                    .child(render_rotating_chevron(
+                                                        chevron_angle,
+                                                        space_tag.fg,
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -477,7 +526,23 @@ pub fn render_sidebar(
                                         ),
                                 ),
                         )
-                        .children(space_folders.into_iter().map(|folder| {
+                        .when(folders_count > 0 && open_eased > 0.005, |el| {
+                            el.child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(rem(full_folders_h * open_eased))
+                                    .opacity(open_eased)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .top(rem(-6.0 * closed_eased))
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rem(1.))
+                                            .children(space_folders.into_iter().map(|folder| {
                             let fid = folder.id;
                             let is_active = active_target == Some(TabTarget::Folder(fid));
                             let is_folder_menu_open =
@@ -649,10 +714,40 @@ pub fn render_sidebar(
                                             },
                                         ),
                                 )
-                        }))
+                        })),
+                                    ),
+                            )
+                        })
                 })),
         )
         .into_any_element()
+}
+
+/// Crisp vector chevron rotated smoothly by `angle_rad` (`0` = downward, `-PI/2` = right-facing).
+fn render_rotating_chevron(angle_rad: f32, color: u32) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = window.rem_size().as_f32() / 16.0;
+            let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
+            let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+            let (sin_a, cos_a) = angle_rad.sin_cos();
+            let rot = |x: f32, y: f32| {
+                let rx = (x * cos_a - y * sin_a) * scale;
+                let ry = (x * sin_a + y * cos_a) * scale;
+                point(px(cx + rx), px(cy + ry))
+            };
+            let mut pb = PathBuilder::stroke(px(1.5 * scale));
+            pb.move_to(rot(-3.2, -1.5));
+            pb.line_to(rot(0.0, 1.8));
+            pb.line_to(rot(3.2, -1.5));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba(color));
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 /// Slash-menu-styled dropdown for Space (Create folder, Rename, Delete space)
@@ -683,7 +778,7 @@ pub fn render_sidebar_item_menu(
     let rename_fade = fades.get("sb-menu-rename").copied().unwrap_or(0.0);
     let delete_fade = fades.get("sb-menu-delete").copied().unwrap_or(0.0);
     let delete_red = t.error;
-    let delete_hover_bg = t.tag_colors[1].bg;
+    let delete_hover_bg = t.tag_colors[5].bg;
 
     let mut panel = div()
         .id("sidebar-item-menu")

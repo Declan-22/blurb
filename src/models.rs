@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
+pub const BLURB_JOT_0_6B_ID: &str = "blurb-jot-0.6b-q4";
+pub const BLURB_BRIEF_1_7B_ID: &str = "blurb-brief-0.6b-q8";
 pub const QWEN3_0_6B_ID: &str = "qwen3-0.6b-q4";
 pub const QWEN3_1_7B_ID: &str = "qwen3-1.7b-q4";
 pub const QWEN3_4B_ID: &str = "qwen3-4b-q4";
@@ -57,9 +59,39 @@ pub fn asr_gguf_path(model_id: &str) -> Option<PathBuf> {
     Some(model_dir(model_id).join(spec.filename))
 }
 
+fn find_first_gguf_in_dir(dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|p| {
+            let is_gguf = p
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+            if !is_gguf {
+                return None;
+            }
+            let meta = fs::metadata(&p).ok()?;
+            if meta.len() == 0 {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    // Pick the most recently modified GGUF so dropping a new fine-tune into the folder wins automatically
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
 pub fn llm_gguf_path(model_id: &str) -> Option<PathBuf> {
-    let spec = files_for_model(model_id).first()?;
-    Some(model_dir(model_id).join(spec.filename))
+    if let Some(spec) = files_for_model(model_id).first() {
+        let exact = model_dir(model_id).join(spec.filename);
+        if fs::metadata(&exact).map(|m| m.len() > 0).unwrap_or(false) {
+            return Some(exact);
+        }
+    }
+    find_first_gguf_in_dir(&model_dir(model_id))
 }
 
 pub fn models_root_dir() -> PathBuf {
@@ -68,16 +100,36 @@ pub fn models_root_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("models"))
 }
 
+/// Ensure the models root folder exists and open it in the OS file manager
+/// (File Explorer on Windows, Finder on macOS, xdg-open on Linux).
+pub fn open_models_folder() {
+    let dir = models_root_dir();
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+}
+
 pub fn model_dir(model_id: &str) -> PathBuf {
     models_root_dir().join(model_id)
 }
 
 pub fn is_model_downloaded(model_id: &str) -> bool {
     let specs = files_for_model(model_id);
-    if specs.is_empty() {
-        return false;
-    }
     let dir = model_dir(model_id);
+    if specs.is_empty() {
+        return matches!(model_id, BLURB_JOT_0_6B_ID | BLURB_BRIEF_1_7B_ID)
+            && find_first_gguf_in_dir(&dir).is_some();
+    }
     specs.iter().all(|f| {
         let path = dir.join(f.filename);
         fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)

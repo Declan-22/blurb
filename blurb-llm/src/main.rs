@@ -89,7 +89,7 @@ fn main() {
     // Size KV cache dynamically to the actual prompt length so short notes stay ~150-200 MB RAM
     let needed_ctx = ((tokens.len() + 1400) as u32).clamp(2048, max_ctx);
     let n_ctx = needed_ctx.div_ceil(256) * 256;
-    let n_batch: u32 = 512;
+    let n_batch: u32 = 256;
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(n_ctx))
         .with_n_batch(n_batch);
@@ -125,20 +125,20 @@ fn main() {
         }
         offset = end;
     }
+    // Shed prompt-prefill scratch buffers from Windows Working Set before token streaming
+    trim_working_set();
 
     let mut sampler = LlamaSampler::chain_simple([
-        LlamaSampler::penalties(vocab.n_tokens(), 128, 1.15, 0.1, 0.1),
+        LlamaSampler::penalties(vocab.n_tokens(), 256, 1.15, 0.1, 0.1),
         LlamaSampler::temp(0.3),
         LlamaSampler::top_p(0.9, 1),
         LlamaSampler::dist(42),
     ]);
 
     let mut stdout = io::stdout();
-    let _ = stdout.write_all(b"# ");
-    let _ = stdout.flush();
 
     let mut n_cur = total_prompt as i32;
-    let max_gen = 1280i32;
+    let max_gen = 2048i32;
     let mut generated = 0i32;
     let mut utf8_carry: Vec<u8> = Vec::new();
     let mut first_token = true;

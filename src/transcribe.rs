@@ -52,6 +52,7 @@ impl RecordingSession {
         model_path: PathBuf,
         input_device: Option<String>,
         output_device: Option<String>,
+        base_offset_ms: i64,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(VecDeque::new()));
@@ -138,7 +139,14 @@ impl RecordingSession {
                     drop(capture);
                     while let Ok(utt) = rx.try_recv() {
                         if utt.is_final {
-                            transcribe_utterance(&mut session, utt, &opts, &transcribing_bg, &push);
+                            transcribe_utterance(
+                                &mut session,
+                                utt,
+                                &opts,
+                                &transcribing_bg,
+                                base_offset_ms,
+                                &push,
+                            );
                         }
                     }
                     // Explicitly drop session & model so VRAM and CPU RAM free immediately
@@ -160,7 +168,14 @@ impl RecordingSession {
                                 pending.push(next);
                             }
                         }
-                        transcribe_utterance(&mut session, utt, &opts, &transcribing_bg, &push);
+                        transcribe_utterance(
+                            &mut session,
+                            utt,
+                            &opts,
+                            &transcribing_bg,
+                            base_offset_ms,
+                            &push,
+                        );
                         for p in pending {
                             if p.is_final || !stop_bg.load(Ordering::Relaxed) {
                                 transcribe_utterance(
@@ -168,6 +183,7 @@ impl RecordingSession {
                                     p,
                                     &opts,
                                     &transcribing_bg,
+                                    base_offset_ms,
                                     &push,
                                 );
                             }
@@ -231,6 +247,7 @@ fn transcribe_utterance(
     utt: AudioUtterance,
     opts: &RunOptions,
     transcribing_ch: &AtomicU8,
+    base_offset_ms: i64,
     push: &impl Fn(TranscriptEvent),
 ) {
     let ch_code = match utt.channel {
@@ -247,7 +264,7 @@ fn transcribe_utterance(
                 if utt.is_final {
                     push(TranscriptEvent::Segment {
                         channel: utt.channel,
-                        start_ms: utt.start_ms,
+                        start_ms: base_offset_ms + utt.start_ms,
                         text,
                     });
                 } else {

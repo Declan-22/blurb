@@ -315,27 +315,31 @@ impl gpui::RenderOnce for TopBar {
                             tb_tt_display.as_deref() == Some("tb-settings"),
                             tb_tt_progress,
                         ))
+                        // Pill divider stays right next to the buttons and fades out as the sidebar opens
+                        .when(1.0 - sp > 0.01, |el| {
+                            el.child(
+                                div()
+                                    .w(rem(13.5 * (1.0 - sp)))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .opacity((1.0 - sp).clamp(0.0, 1.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(rem(2.))
+                                            .h(rem(FOLDER_SEPARATOR_HEIGHT))
+                                            .rounded(rem(2.))
+                                            .bg(rgba(t.border_color)),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
                                 .h_full()
                                 .window_control_area(WindowControlArea::Drag),
-                        )
-                        .child(
-                            div()
-                                .w(rem(13.5 * (1.0 - sp)))
-                                .h_full()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .w(rem(2.))
-                                        .h(rem(FOLDER_SEPARATOR_HEIGHT))
-                                        .rounded(rem(2.))
-                                        .bg(rgba(t.border_color)),
-                                ),
                         )
                 })
                 .with_priority(800),
@@ -735,7 +739,7 @@ impl gpui::RenderOnce for TabBar {
         let scroll_offset = tab_scroll_offset.clamp(0.0, max_scroll);
         const RIGHT_FADE_W: f32 = 48.0;
         const RIGHT_FADE_DRAG_W: f32 = RIGHT_FADE_W * 0.6;
-        const LEFT_FADE_W: f32 = 20.0;
+        const LEFT_FADE_W: f32 = 48.0;
 
         let (dragged_overflows_left, dragged_overflows_right) = match tab_reorder {
             Some(d) if d.active => {
@@ -758,9 +762,10 @@ impl gpui::RenderOnce for TabBar {
             }
             _ => (false, false),
         };
-        let show_left_fade = scroll_offset > 1.0 || dragged_overflows_left;
-        let show_right_fade = scroll_offset + 1.0 < max_scroll || dragged_overflows_right;
         let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let show_left_fade =
+            pinned_count == 0 && (scroll_offset > 1.0 || dragged_overflows_left);
+        let show_right_fade = scroll_offset + 1.0 < max_scroll || dragged_overflows_right;
         let pinned_total_w: f32 = {
             let map = tab_widths.borrow();
             let mut sum = 0.0_f32;
@@ -1398,15 +1403,16 @@ impl gpui::RenderOnce for TabBar {
                             .with_priority(415),
                         )
                     })
-                    // Left-edge gradient fade ONLY when there are no pinned tabs.
-                    .when(show_left_fade && pinned_total_w <= 1.0, |vp| {
+                    // Left-edge gradient fade (instant, full width) + window drag overlay.
+                    .when(show_left_fade, |vp| {
+                        let drag_w = LEFT_FADE_W * 0.6;
                         vp.child(
                             deferred(
                                 div()
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(px(-4.))
+                                    .left_0()
                                     .w(rem(LEFT_FADE_W))
                                     .child(
                                         div()
@@ -1442,6 +1448,24 @@ impl gpui::RenderOnce for TabBar {
                                     ),
                             )
                             .with_priority(700),
+                        )
+                        .child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(rem(drag_w))
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .window_control_area(WindowControlArea::Drag),
+                                    ),
+                            )
+                            .with_priority(710),
                         )
                     })
                     // Right-edge gradient fade + drag blocker

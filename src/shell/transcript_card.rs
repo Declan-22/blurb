@@ -6,21 +6,25 @@
 //! - Fade-in Audio Device & Transcription Model pickers
 //! - Delayed fade-in tooltips on every control button
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, FontWeight, HighlightStyle, MouseButton, ScrollHandle, StyledText, WeakEntity,
-    deferred, div, prelude::*, px, rgba, svg,
+    canvas, deferred, div, prelude::*, px, rgba, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
-use crate::icons::{ICON_CHECK, ICON_COPY, ICON_MINIMIZE, ICON_SEARCH, ICON_SLIDERS};
+use crate::icons::{
+    ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_MINIMIZE, ICON_SEARCH, ICON_SLIDERS, ICON_TRASH,
+};
 use crate::models::{PARAKEET_V3_ID, is_model_downloaded};
 use crate::persist::{SpeakerChannel, TranscriptSegment};
-use crate::theme::{FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
+use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const DEFAULT_TRANSCRIPT_RAIL_WIDTH: f32 = 360.0;
 pub const MIN_TRANSCRIPT_RAIL_WIDTH: f32 = 260.0;
@@ -35,6 +39,8 @@ const ICON_CLOSE_SM: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 	<path d="M0 0h24v24H0z" fill="none" />
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="m18 6l-6 6m0 0l-6 6m6-6l6 6m-6-6L6 6" />
 </svg>"#;
+
+const TR_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="6 6.5 12 12"><path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M8 13.75s1.6.912 2.4 2.25c0 0 2.4-5.25 5.6-7"/></svg>"#;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_transcript_rail(
@@ -76,11 +82,7 @@ pub fn render_transcript_rail(
         })
         .collect();
 
-    let mic_bubble_bg = if t.is_dark() {
-        with_alpha(t.accent, 0.24)
-    } else {
-        with_alpha(t.accent, 0.30)
-    };
+    let mic_bubble_bg = t.accent_bg;
 
     // Two-stage search box animation:
     // Stage 1 (0.0 -> 0.25): border fades in
@@ -1436,5 +1438,1204 @@ fn render_device_row(
                     .text_color(rgba(t.text_primary)),
             )
         })
+        .into_any_element()
+}
+
+/// Unified recording settings dropdown modal with 3 sections:
+/// Microphone, Desktop Audio, and Models — anchored below the expanded recording pill.
+#[allow(clippy::too_many_arguments)]
+pub fn render_recording_settings_modal(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    inputs: &[String],
+    outputs: &[String],
+    selected_input: Option<&str>,
+    selected_output: Option<&str>,
+    selected_asr: &str,
+    progress: f32,
+) -> AnyElement {
+    let t_copy = *t;
+    let p = progress.clamp(0.0, 1.0);
+    let parakeet_ready = is_model_downloaded(PARAKEET_V3_ID);
+    let models = [
+        (
+            PARAKEET_V3_ID,
+            "Parakeet TDT 0.6B v3",
+            if parakeet_ready { None } else { Some("Not downloaded") },
+        ),
+        ("moonshine-base", "Moonshine Base", Some("Soon")),
+        ("whisper-base-en", "Whisper base.en", Some("Soon")),
+    ];
+
+    let panel = div()
+        .id("recording-settings-modal")
+        .occlude()
+        .absolute()
+        .top(rem(34.))
+        .right_0()
+        .w(rem(252.))
+        .max_h(rem(380.))
+        .overflow_y_scroll()
+        .px(rem(PANEL_PADDING_X))
+        .py(rem(PANEL_PADDING_Y))
+        .rounded(rem(12.))
+        .bg(rgba(t.bg_canvas))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .shadow(vec![t.shadow_lg()])
+        .opacity(p)
+        .flex()
+        .flex_col()
+        .gap(rem(2.))
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // Section 1: Microphone
+        .child(
+            div()
+                .px(rem(6.))
+                .pt(rem(4.))
+                .pb(rem(3.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(rem(11.))
+                .text_color(rgba(t.text_muted))
+                .child("Microphone"),
+        )
+        .child(render_device_row(
+            "rec-in-default",
+            "System Default",
+            selected_input.is_none(),
+            t,
+            {
+                let root = root.clone();
+                move |cx| {
+                    let _ = root.update(cx, |r, cx| r.set_input_device(None, cx));
+                }
+            },
+        ))
+        .children(inputs.iter().enumerate().map(|(i, name)| {
+            let name_owned = name.clone();
+            let sel = selected_input == Some(name.as_str());
+            let root = root.clone();
+            render_device_row(&format!("rec-in-{i}"), name, sel, &t_copy, move |cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.set_input_device(Some(name_owned.clone()), cx);
+                });
+            })
+        }))
+        .child(
+            div()
+                .my(rem(4.))
+                .w_full()
+                .h(px(1.))
+                .bg(rgba(t.border_subtle)),
+        )
+        // Section 2: Desktop Audio
+        .child(
+            div()
+                .px(rem(6.))
+                .pt(rem(2.))
+                .pb(rem(3.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(rem(11.))
+                .text_color(rgba(t.text_muted))
+                .child("Desktop Audio"),
+        )
+        .child(render_device_row(
+            "rec-out-default",
+            "System Default",
+            selected_output.is_none(),
+            t,
+            {
+                let root = root.clone();
+                move |cx| {
+                    let _ = root.update(cx, |r, cx| r.set_output_device(None, cx));
+                }
+            },
+        ))
+        .children(outputs.iter().enumerate().map(|(i, name)| {
+            let name_owned = name.clone();
+            let sel = selected_output == Some(name.as_str());
+            let root = root.clone();
+            render_device_row(&format!("rec-out-{i}"), name, sel, &t_copy, move |cx| {
+                let _ = root.update(cx, |r, cx| {
+                    r.set_output_device(Some(name_owned.clone()), cx);
+                });
+            })
+        }))
+        .child(
+            div()
+                .my(rem(4.))
+                .w_full()
+                .h(px(1.))
+                .bg(rgba(t.border_subtle)),
+        )
+        // Section 3: Models
+        .child(
+            div()
+                .px(rem(6.))
+                .pt(rem(2.))
+                .pb(rem(3.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(rem(11.))
+                .text_color(rgba(t.text_muted))
+                .child("Models"),
+        )
+        .children(models.iter().map(|(id, label, badge)| {
+            let id_str = *id;
+            let is_sel = selected_asr == id_str;
+            let root = root.clone();
+            div()
+                .id(format!("rec-model-opt-{id_str}"))
+                .h(rem(ENTRY_HEIGHT))
+                .px(rem(6.))
+                .rounded(rem(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(rem(6.))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| {
+                        r.set_selected_asr(id_str, cx);
+                        r.close_transcript_popovers(cx);
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_sm()
+                        .font_family(FONT_UI)
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(t_copy.text_primary))
+                        .child(*label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(5.))
+                        .flex_shrink_0()
+                        .when_some(*badge, |el, b| {
+                            el.child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(11.))
+                                    .text_color(rgba(t_copy.text_muted))
+                                    .child(b),
+                            )
+                        })
+                        .when(is_sel, |el| {
+                            el.child(
+                                svg()
+                                    .data(ICON_CHECK)
+                                    .w(rem(13.))
+                                    .h(rem(13.))
+                                    .text_color(rgba(t_copy.text_primary)),
+                            )
+                        }),
+                )
+        }));
+
+    deferred(panel).with_priority(1070).into_any_element()
+}
+
+/// Inline actions rendered on the far right of the note's 3-tab row across Notes, Enhanced & Transcript:
+/// animated expanding Find box + Copy button (copies Markdown for Notes/Enhanced, formatted lines for Transcript).
+#[allow(clippy::too_many_arguments)]
+pub fn render_transcript_header_actions(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    search_query: &str,
+    search_open: bool,
+    search_progress: f32,
+    search_caret_visible: bool,
+    copy_done_fade: f32,
+    find_tooltip: &'static str,
+    copy_tooltip: &'static str,
+    tooltip_display: Option<&str>,
+    tooltip_progress: f32,
+) -> AnyElement {
+    let show_tt = |id: &str| tooltip_display == Some(id) && tooltip_progress > 0.005;
+
+    let sp = search_progress.clamp(0.0, 1.0);
+    let border_alpha = (sp / 0.25).clamp(0.0, 1.0);
+    let slide_raw = ((sp - 0.18) / 0.82).clamp(0.0, 1.0);
+    let slide = slide_raw * slide_raw * (3.0 - 2.0 * slide_raw);
+    let search_box_w = 28.0 + 160.0 * slide;
+    let show_close_icon = search_open || sp > 0.18;
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(rem(4.))
+        // Animated expanding Search container (exact 28x28 closed, bg_canvas, border always visible)
+        .child(
+            div()
+                .id("transcript-page-search-box")
+                .w(rem(search_box_w))
+                .h(rem(28.))
+                .rounded(rem(9.))
+                .bg(rgba(t.bg_canvas))
+                .border_1()
+                .border_color(rgba(lerp_rgb(t.border_subtle, t.border_color, border_alpha)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .when(slide > 0.01, |box_el| {
+                    box_el.cursor_text().on_mouse_down(MouseButton::Left, {
+                        let root = root.clone();
+                        move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| r.focus_transcript_search(cx));
+                            cx.stop_propagation();
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .id("transcript-page-search-btn")
+                        .relative()
+                        .w(rem(26.))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    if *hovered {
+                                        r.set_toolbar_tooltip_hover(Some("tr-search"), cx);
+                                    } else {
+                                        r.clear_toolbar_tooltip_hover("tr-search", cx);
+                                    }
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.dismiss_toolbar_tooltip("tr-search", cx);
+                                    r.toggle_transcript_search(cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(if show_close_icon {
+                                    ICON_CLOSE_SM
+                                } else {
+                                    ICON_SEARCH
+                                })
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .text_color(rgba(t.text_muted)),
+                        )
+                        .when(show_tt("tr-search"), |tt_el| {
+                            tt_el.child(render_anchored_tooltip(
+                                if show_close_icon {
+                                    "Clear Search"
+                                } else {
+                                    find_tooltip
+                                },
+                                None,
+                                tooltip_progress,
+                                t,
+                            ))
+                        }),
+                )
+                .when(slide > 0.05, |box_el| {
+                    box_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .pr(rem(8.))
+                            .pl(rem(2.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .opacity(slide)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .font_family(FONT_UI)
+                            .text_size(rem(12.))
+                            .text_color(rgba(if search_query.is_empty() {
+                                t.text_faint
+                            } else {
+                                t.text_primary
+                            }))
+                            .when(search_query.is_empty(), |t_el| {
+                                t_el.child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(rem(13.))
+                                        .bg(rgba(t.text_primary))
+                                        .opacity(if search_caret_visible { 1.0 } else { 0.0 }),
+                                )
+                            })
+                            .child(if search_query.is_empty() {
+                                "Find".to_string()
+                            } else {
+                                search_query.to_string()
+                            })
+                            .when(!search_query.is_empty(), |t_el| {
+                                t_el.child(
+                                    div()
+                                        .ml(px(1.))
+                                        .w(px(1.))
+                                        .h(rem(13.))
+                                        .bg(rgba(t.text_primary))
+                                        .opacity(if search_caret_visible { 1.0 } else { 0.0 }),
+                                )
+                            }),
+                    )
+                }),
+        )
+        // Copy transcript button (exact 28x28 outer + 26x26 inner matching Find button & toggle height)
+        .child(
+            div()
+                .w(rem(28.))
+                .h(rem(28.))
+                .rounded(rem(9.))
+                .border_1()
+                .border_color(rgba(t.border_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("transcript-page-copy-btn")
+                        .relative()
+                        .w(rem(26.))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    if *hovered {
+                                        r.set_toolbar_tooltip_hover(Some("tr-copy"), cx);
+                                    } else {
+                                        r.clear_toolbar_tooltip_hover("tr-copy", cx);
+                                    }
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.dismiss_toolbar_tooltip("tr-copy", cx);
+                                    r.copy_active_view(cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(copy_done_fade < 0.99, |el| {
+                                    el.child(
+                                        svg()
+                                            .data(ICON_COPY)
+                                            .w(rem(14.))
+                                            .h(rem(14.))
+                                            .opacity((1.0 - copy_done_fade).clamp(0.0, 1.0))
+                                            .text_color(rgba(t.text_muted)),
+                                    )
+                                })
+                                .when(copy_done_fade > 0.01, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .data(ICON_COPY_CHECK)
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
+                                                    .opacity(copy_done_fade.clamp(0.0, 1.0))
+                                                    .text_color(rgba(t.text_secondary)),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .when(show_tt("tr-copy"), |tt_el| {
+                            tt_el.child(render_anchored_tooltip(
+                                copy_tooltip,
+                                None,
+                                tooltip_progress,
+                                t,
+                            ))
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Fast pure-Rust word-wrap height estimator (in rem) for virtualizing transcript bubbles.
+fn estimate_bubble_height_rem(text: &str, col_w_rem: f32) -> f32 {
+    let inner_w = (col_w_rem - 24.0).max(120.0);
+    let char_unit = 7.35_f32;
+    let mut lines = 1usize;
+    let mut line_w = 0.0_f32;
+    let space_w = 0.45 * char_unit;
+
+    for (wi, word) in text.split_whitespace().enumerate() {
+        let mut word_w = 0.0_f32;
+        for ch in word.chars() {
+            let factor = match ch {
+                'i' | 'l' | 't' | 'f' | 'r' | 'j' | 'I' | '1' | '.' | ',' | ':' | ';' | '\''
+                | '!' | '|' => 0.48,
+                'm' | 'w' | 'M' | 'W' | '@' | '%' => 1.42,
+                c if c.is_uppercase() => 1.15,
+                _ => 1.0,
+            };
+            word_w += factor * char_unit;
+        }
+        if wi == 0 {
+            if word_w > inner_w {
+                lines += (word_w / inner_w).floor() as usize;
+                line_w = word_w % inner_w;
+            } else {
+                line_w = word_w;
+            }
+        } else if line_w + space_w + word_w <= inner_w {
+            line_w += space_w + word_w;
+        } else {
+            lines += 1;
+            if word_w > inner_w {
+                lines += (word_w / inner_w).floor() as usize;
+                line_w = word_w % inner_w;
+            } else {
+                line_w = word_w;
+            }
+        }
+    }
+    lines.max(1) as f32 * 19.5 + 16.0
+}
+
+/// Full-page Transcript tab body rendered directly inside the centered note column.
+/// Virtualized: only builds GPUI elements for bubbles overlapping the visible viewport (+overscan).
+#[allow(clippy::too_many_arguments)]
+pub fn render_transcript_page(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    segments: &[TranscriptSegment],
+    selected_segments: &HashSet<i64>,
+    fades: &HashMap<String, f32>,
+    is_recording: bool,
+    active_channel: Option<SpeakerChannel>,
+    partial_live: Option<(SpeakerChannel, &str)>,
+    anim_secs: f32,
+    status_text: Option<&str>,
+    search_query: &str,
+    live_bubble_size: (f32, f32),
+    live_bubble_target: &std::cell::Cell<(f32, f32)>,
+    scroll_handle: &ScrollHandle,
+    ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
+    row_heights: Rc<RefCell<HashMap<i64, f32>>>,
+    col_w_rem: f32,
+    pinned_ts_idx: Option<usize>,
+    hidden_for_scroll: bool,
+    window: &mut gpui::Window,
+) -> AnyElement {
+    let t_copy = *t;
+    let has_query = !search_query.is_empty();
+    let query_lower = if has_query {
+        search_query.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let filtered: Vec<(usize, &TranscriptSegment)> = if has_query {
+        segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.text.to_ascii_lowercase().contains(&query_lower))
+            .collect()
+    } else {
+        segments.iter().enumerate().collect()
+    };
+
+    let mic_bubble_bg = t.accent_bg;
+    let col_w = 610.0_f32;
+    let line_h_rem = 19.5_f32;
+    let min_bubble_w = 48.0_f32;
+    let min_bubble_h = line_h_rem + 16.0; // 1 line (19.5) + py(8) * 2 = 35.5
+
+    // Compute exact target (width, height) for the live streaming bubble (hugs text up to 560px)
+    let live_ch = if is_recording {
+        partial_live.map(|(ch, _)| ch).or(active_channel)
+    } else {
+        None
+    };
+    let partial_opt = partial_live.map(|(_, s)| s.trim()).filter(|s| !s.is_empty());
+    let (display_w, display_h, target_inner_w) = if live_ch.is_some() {
+        let (target_w, target_h) = if let Some(txt) = partial_opt {
+            let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+            let font = gpui::Font {
+                family: FONT_UI.into(),
+                features: gpui::FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: gpui::FontStyle::Normal,
+            };
+            let run = gpui::TextRun {
+                len: txt.len(),
+                font,
+                color: rgba(0xffffffff).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let max_inner_w = (col_w - 24.0) * scale;
+            let line_h_px = line_h_rem * scale;
+            let (inner_w_rem, lines_count) = match window.text_system().shape_text(
+                txt.to_string().into(),
+                px(13.5 * scale),
+                &[run],
+                Some(px(max_inner_w)),
+                None,
+            ) {
+                Ok(lines) => lines
+                    .first()
+                    .and_then(|wl| wl.position_for_index(txt.len(), px(line_h_px)))
+                    .map(|end_pos| {
+                        let lc = ((end_pos.y.as_f32() / line_h_px).round() as usize) + 1;
+                        let w = if lc > 1 {
+                            col_w - 24.0
+                        } else {
+                            (end_pos.x.as_f32() / scale).ceil() + 30.0
+                        };
+                        (w, lc)
+                    })
+                    .unwrap_or((col_w - 24.0, 1)),
+                Err(_) => (col_w - 24.0, 1),
+            };
+            let tw = (inner_w_rem + 24.0).clamp(min_bubble_w, col_w);
+            let th = (lines_count as f32 * line_h_rem + 16.0).max(min_bubble_h);
+            (tw, th)
+        } else {
+            (min_bubble_w, min_bubble_h)
+        };
+        live_bubble_target.set((target_w, target_h));
+        let dw = if live_bubble_size.0 > 1.0 {
+            live_bubble_size.0
+        } else {
+            target_w
+        };
+        let dh = if live_bubble_size.1 > 1.0 {
+            live_bubble_size.1
+        } else {
+            target_h
+        };
+        (
+            dw.clamp(min_bubble_w, col_w),
+            dh.max(min_bubble_h),
+            (target_w - 24.0).max(24.0),
+        )
+    } else {
+        live_bubble_target.set((min_bubble_w, min_bubble_h));
+        (min_bubble_w, min_bubble_h, 24.0)
+    };
+
+    // Decide which bubbles show a timestamp (first bubble, then every >=30 seconds)
+    // and compute virtualized cumulative Y positions in O(N) pure arithmetic.
+    let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+    let row_gap_rem = 8.0_f32;
+    let mut last_shown_ts_ms: Option<i64> = None;
+    let mut cum_y_rem = 0.0_f32;
+    let mut layouts: Vec<(usize, &TranscriptSegment, Option<String>, f32, f32)> =
+        Vec::with_capacity(filtered.len());
+    {
+        let heights_map = row_heights.borrow();
+        let mut marks_guard = ts_marks.borrow_mut();
+        marks_guard.clear();
+        for (idx, seg) in filtered {
+            let h = heights_map
+                .get(&seg.id)
+                .copied()
+                .unwrap_or_else(|| estimate_bubble_height_rem(&seg.text, col_w_rem));
+            let show = match last_shown_ts_ms {
+                None => true,
+                Some(prev) => seg.start_ms - prev >= 30_000,
+            };
+            let ts_opt = if show {
+                last_shown_ts_ms = Some(seg.start_ms);
+                let ts_str = crate::enhance::format_timestamp_ms(seg.start_ms);
+                // Scroll container has pt(rem(12.)); store content-space Y in px for sticky timestamp
+                let content_y_px = (12.0 + cum_y_rem) * scale;
+                marks_guard.insert(
+                    idx,
+                    (content_y_px, ts_str.clone(), seg.channel == SpeakerChannel::Mic),
+                );
+                Some(ts_str)
+            } else {
+                None
+            };
+            layouts.push((idx, seg, ts_opt, cum_y_rem, h));
+            cum_y_rem += h + row_gap_rem;
+        }
+    }
+
+    let total_list_h = (cum_y_rem - row_gap_rem).max(0.0);
+    let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
+    let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
+    // When opening the Transcript tab (about to jump to bottom), virtualize around the bottom immediately.
+    let eff_scroll_y = if hidden_for_scroll {
+        (total_list_h - vp_h_rem).max(0.0)
+    } else {
+        scroll_y_rem
+    };
+    let overscan_rem = 450.0_f32;
+    let min_vis_y = (eff_scroll_y - overscan_rem).max(0.0);
+    let max_vis_y = eff_scroll_y + vp_h_rem + overscan_rem;
+
+    let vis_start = layouts.partition_point(|(_, _, _, top, h)| top + h < min_vis_y);
+    let vis_end = layouts.partition_point(|(_, _, _, top, _)| *top <= max_vis_y);
+    let vis_start = vis_start.min(layouts.len());
+    let vis_end = vis_end.max(vis_start).min(layouts.len());
+
+    let top_spacer_rem = if vis_start > 0 {
+        (layouts[vis_start].3 - row_gap_rem).max(0.0)
+    } else {
+        0.0
+    };
+    let bottom_spacer_rem = if vis_end < layouts.len() {
+        let rendered_end_y = if vis_end > 0 {
+            layouts[vis_end - 1].3 + layouts[vis_end - 1].4
+        } else {
+            0.0
+        };
+        (total_list_h - rendered_end_y - row_gap_rem).max(0.0)
+    } else {
+        0.0
+    };
+
+    div()
+        .id("transcript-page-body")
+        .w_full()
+        .min_w(px(0.))
+        .when(hidden_for_scroll, |el| el.opacity(0.0))
+        .flex()
+        .flex_col()
+        .gap(rem(8.))
+        .when(layouts.is_empty() && live_ch.is_none(), |el| {
+            el.child(
+                div()
+                    .py(rem(40.))
+                    .text_center()
+                    .font_family(FONT_UI)
+                    .text_size(rem(13.))
+                    .text_color(rgba(t.text_muted))
+                    .child(if let Some(st) = status_text {
+                        st.to_string()
+                    } else if segments.is_empty() {
+                        "Press Play above to start local transcription.".to_string()
+                    } else {
+                        "No transcript lines match your search.".to_string()
+                    }),
+            )
+        })
+        .when(top_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())
+        })
+        .children(
+            layouts[vis_start..vis_end]
+                .iter()
+                .map(|&(seg_idx, seg, ref ts_opt, _, est_h)| {
+            let is_mic = seg.channel == SpeakerChannel::Mic;
+            let bubble_content: AnyElement = if has_query {
+                let ranges = find_case_insensitive_ranges(&seg.text, search_query);
+                if ranges.is_empty() {
+                    div().child(seg.text.clone()).into_any_element()
+                } else {
+                    let style = HighlightStyle {
+                        background_color: Some(rgba(t_copy.selection).into()),
+                        ..Default::default()
+                    };
+                    let hl: Vec<(Range<usize>, HighlightStyle)> =
+                        ranges.into_iter().map(|r| (r, style)).collect();
+                    StyledText::new(seg.text.clone())
+                        .with_highlights(hl)
+                        .into_any_element()
+                }
+            } else {
+                div().child(seg.text.clone()).into_any_element()
+            };
+
+            let seg_id = seg.id;
+            let _is_sel = selected_segments.contains(&seg_id);
+            let hov_key = format!("tr-bub-hov-{seg_id}");
+            let gutter_hov_key = format!("tr-gut-hov-{seg_id}");
+            let chk_hov_key = format!("tr-chk-hov-{seg_id}");
+            let chk_val_key = format!("tr-chk-val-{seg_id}");
+            let row_hov = fades.get(&hov_key).copied().unwrap_or(0.0);
+            let gutter_hov = fades.get(&gutter_hov_key).copied().unwrap_or(0.0);
+            let chk_hov = fades.get(&chk_hov_key).copied().unwrap_or(0.0);
+            // Always read live tween value (no instant 1.0 fallback) so border & check fade smoothly with zero flash
+            let chk_val = fades.get(&chk_val_key).copied().unwrap_or(0.0);
+            let show_chk = row_hov.max(gutter_hov).max(chk_hov).max(chk_val).clamp(0.0, 1.0);
+
+            let heights_ref = row_heights.clone();
+            let is_pinned = pinned_ts_idx == Some(seg_idx);
+            let ts_color = if is_mic {
+                t_copy.accent_text_muted
+            } else {
+                t_copy.text_faint
+            };
+            let bubble_bg = if is_mic {
+                mic_bubble_bg
+            } else {
+                t_copy.bg_sunken
+            };
+            // Every bubble has a 2px border matching its own fill when unselected,
+            // transitioning to accent_border (Me) or border_color (Others) when selected (zero layout/size shift).
+            let selected_border = if is_mic {
+                t_copy.accent_border
+            } else {
+                t_copy.border_color
+            };
+            let bubble_border = lerp_rgb(bubble_bg, selected_border, chk_val);
+
+            let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, chk_hov);
+            let chk_bg = lerp_rgb(unchecked_bg, t_copy.text_primary, chk_val);
+            let chk_border = lerp_rgb(t_copy.border_strong, t_copy.text_primary, chk_val);
+
+            let root_bub_click = root.clone();
+
+            div()
+                .id(format!("tr-row-{seg_id}"))
+                .relative()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_start()
+                .on_hover({
+                    let root = root.clone();
+                    let key = hov_key.clone();
+                    move |hovered, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    }
+                })
+                // Lightweight painted-height cache for visible rows only (keeps virtualization pixel-exact)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let s = (window.rem_size().as_f32() / 16.0).max(0.5);
+                            let actual_h = bounds.size.height.as_f32() / s;
+                            if actual_h > 10.0 && (actual_h - est_h).abs() > 0.5 {
+                                heights_ref.borrow_mut().insert(seg_id, actual_h);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .when_some(ts_opt.clone(), |el, ts_str| {
+                    el.when(!is_pinned && show_chk < 0.99, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(rem(-48.))
+                                .top(rem(11.))
+                                .w(rem(40.))
+                                .text_right()
+                                .opacity((1.0 - show_chk).clamp(0.0, 1.0))
+                                .font_family(FONT_MONO)
+                                .text_size(rem(11.5))
+                                .line_height(rem(14.))
+                                .text_color(rgba(ts_color))
+                                .child(ts_str),
+                        )
+                    })
+                })
+                // Hover bridge + checklist-styled checkbox in the left timestamp gutter (zero gap from bubble edge)
+                .child({
+                    let root_g = root.clone();
+                    let g_key = gutter_hov_key.clone();
+                    let root_h = root.clone();
+                    let root_c = root.clone();
+                    let key = chk_hov_key.clone();
+                    div()
+                        .id(format!("tr-gut-{seg_id}"))
+                        .absolute()
+                        .left(rem(-32.))
+                        .top_0()
+                        .bottom_0()
+                        .w(rem(32.))
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_g.update(cx, |r, cx| {
+                                r.animate_fade(&g_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                            });
+                        })
+                        .when(show_chk > 0.01, |el| {
+                            el.child(
+                                div()
+                                    .id(format!("tr-chk-{seg_id}"))
+                                    .absolute()
+                                    .left(rem(6.))
+                                    .top(rem(10.))
+                                    .w(rem(15.))
+                                    .h(rem(15.))
+                                    .rounded(rem(4.))
+                                    .bg(rgba(chk_bg))
+                                    .border_1()
+                                    .border_color(rgba(chk_border))
+                                    .opacity(show_chk)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                &key,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root_c.update(cx, |r, cx| {
+                                            r.toggle_segment_selected(seg_id, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .when(chk_val > 0.01, |el| {
+                                        el.child(
+                                            svg()
+                                                .data(TR_CHECK_SVG)
+                                                .w(rem(11.))
+                                                .h(rem(11.))
+                                                .opacity(chk_val)
+                                                .text_color(rgba(t_copy.bg_elevated)),
+                                        )
+                                    }),
+                            )
+                        })
+                })
+                // Bubble hugs its text width up to full manuscript width, permanent 2px border, click to select
+                .child(
+                    div()
+                        .id(format!("tr-bub-{seg_id}"))
+                        .max_w_full()
+                        .px(rem(10.))
+                        .py(rem(6.))
+                        .rounded(rem(11.))
+                        .bg(rgba(bubble_bg))
+                        .border_2()
+                        .border_color(rgba(bubble_border))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = root_bub_click.update(cx, |r, cx| {
+                                r.toggle_segment_selected(seg_id, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .font_family(FONT_UI)
+                        .text_size(rem(13.5))
+                        .line_height(rem(line_h_rem))
+                        .text_color(rgba(if is_mic {
+                            t_copy.accent_text
+                        } else {
+                            t_copy.text_primary
+                        }))
+                        .child(bubble_content),
+                )
+        }),
+        )
+        .when(bottom_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(bottom_spacer_rem)).flex_shrink_0())
+        })
+        // Live streaming bubble: hugs text up to 560px, smooth animated width/height, same 1-line ellipsis height
+        .when_some(live_ch, |el, ch| {
+            let is_mic = ch == SpeakerChannel::Mic;
+            let dots = [0.0_f32, 0.18, 0.36];
+            let animated_dots = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(3.5))
+                .children(dots.into_iter().map(|offset| {
+                    let phase = (anim_secs * 1.25 - offset) * std::f32::consts::TAU;
+                    let wave = (0.5 + 0.5 * phase.sin()).powf(2.0);
+                    let pulse = 0.14 + 0.86 * wave;
+                    div()
+                        .w(rem(4.5))
+                        .h(rem(4.5))
+                        .rounded(rem(99.))
+                        .bg(rgba(with_alpha(t_copy.text_primary, pulse)))
+                }));
+
+            let bubble_body: AnyElement = if let Some(txt) = partial_opt {
+                div()
+                    .w(rem(target_inner_w))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(rem(3.5))
+                    .children(txt.split_whitespace().map(|w| div().child(w.to_string())))
+                    .child(
+                        div()
+                            .pl(rem(2.))
+                            .h(rem(line_h_rem))
+                            .flex()
+                            .items_center()
+                            .child(animated_dots),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .h(rem(line_h_rem))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(animated_dots)
+                    .into_any_element()
+            };
+
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_start()
+                    .child(
+                        div()
+                            .w(rem(display_w))
+                            .h(rem(display_h))
+                            .overflow_hidden()
+                            .px(rem(10.))
+                            .py(rem(6.))
+                            .rounded(rem(11.))
+                            .bg(rgba(if is_mic {
+                                mic_bubble_bg
+                            } else {
+                                t_copy.bg_sunken
+                            }))
+                            .border_2()
+                            .border_color(rgba(if is_mic {
+                                mic_bubble_bg
+                            } else {
+                                t_copy.bg_sunken
+                            }))
+                            .font_family(FONT_UI)
+                            .text_size(rem(13.5))
+                            .line_height(rem(line_h_rem))
+                            .text_color(rgba(if is_mic {
+                                t_copy.accent_text
+                            } else {
+                                t_copy.text_muted
+                            }))
+                            .child(bubble_body),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+/// Bottom floating action pill centered with the note column when 1+ transcript bubbles are selected.
+/// Contains 3 `2px`-padded square SVG buttons with proportional concentric rounding: Copy, Delete, Clear selection.
+pub fn render_transcript_selection_pill(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    progress: f32,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let p = progress.clamp(0.0, 1.0);
+    let eased = p * p * (3.0 - 2.0 * p);
+    let slide_bottom = 20.0 - 12.0 * (1.0 - eased);
+    let copy_hov = fades.get("tr-sel-copy").copied().unwrap_or(0.0);
+    let del_hov = fades.get("tr-sel-del").copied().unwrap_or(0.0);
+    let clr_hov = fades.get("tr-sel-clear").copied().unwrap_or(0.0);
+
+    div()
+        .absolute()
+        .bottom(rem(slide_bottom))
+        .left_0()
+        .right_0()
+        .opacity(eased)
+        .flex()
+        .flex_row()
+        .justify_center()
+        .child(
+            div()
+                .id("transcript-selection-pill")
+                .occlude()
+                .h(rem(32.))
+                .p(rem(2.))
+                .rounded(rem(10.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .shadow(vec![t.shadow_md()])
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // 1. Copy (square SVG button)
+                .child(
+                    div()
+                        .id("tr-sel-copy-btn")
+                        .w(rem(26.))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t.bg_hover, copy_hov)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "tr-sel-copy",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| r.copy_selected_segments(cx));
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(ICON_COPY)
+                                .w(rem(13.5))
+                                .h(rem(13.5))
+                                .text_color(rgba(lerp_rgb(
+                                    t.text_muted,
+                                    t.text_primary,
+                                    copy_hov,
+                                ))),
+                        ),
+                )
+                // 2. Delete (square SVG button, identical hover bg to other buttons)
+                .child(
+                    div()
+                        .id("tr-sel-del-btn")
+                        .w(rem(26.))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t.bg_hover, del_hov)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "tr-sel-del",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| r.delete_selected_segments(cx));
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(ICON_TRASH)
+                                .w(rem(13.5))
+                                .h(rem(13.5))
+                                .text_color(rgba(lerp_rgb(t.text_muted, t.error, del_hov))),
+                        ),
+                )
+                // 3. Clear selection (square SVG button)
+                .child(
+                    div()
+                        .id("tr-sel-clear-btn")
+                        .w(rem(26.))
+                        .h(rem(26.))
+                        .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t.bg_hover, clr_hov)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover({
+                            let root = root.clone();
+                            move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "tr-sel-clear",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let root = root.clone();
+                            move |_, _, cx| {
+                                let _ = root.update(cx, |r, cx| r.clear_selected_segments(cx));
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            svg()
+                                .data(ICON_CLOSE_SM)
+                                .w(rem(13.5))
+                                .h(rem(13.5))
+                                .text_color(rgba(lerp_rgb(
+                                    t.text_muted,
+                                    t.text_primary,
+                                    clr_hov,
+                                ))),
+                        ),
+                ),
+        )
         .into_any_element()
 }

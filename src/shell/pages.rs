@@ -12,7 +12,7 @@ use gpui::{
 
 use super::root::RootView;
 use crate::icons::{
-    FILLED_ICONS, ICON_CHECK, ICON_MODEL_FOLDER, ICON_NOTE, ICON_PLUS, icon_by_name,
+    FILLED_ICONS, ICON_CHECK, ICON_MODEL_FOLDER, ICON_NOTE, ICON_PLUS, ICON_TRASH, icon_by_name,
 };
 use crate::models::{
     BLURB_BRIEF_1_7B_ID, BLURB_JOT_0_6B_ID, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID,
@@ -179,6 +179,7 @@ pub fn render_collection_page(
                         .child(
                             div()
                                 .id("folder-description-btn")
+                                .ml(rem(-8.))
                                 .px(rem(8.))
                                 .py(rem(4.))
                                 .rounded(rem(8.))
@@ -302,6 +303,8 @@ pub fn render_collection_page(
         }
     }
 
+    let allow_row_delete = !matches!(kind, CollectionKind::Home);
+
     // Compact grouped notes list
     let list = div()
         .mt(rem(12.))
@@ -347,6 +350,18 @@ pub fn render_collection_page(
                         .to_uppercase()
                         .to_string();
                     let time_str = format_meeting_time(m.created_at);
+                    let row_hov_key = format!("row-hov-{mid}");
+                    let row_del_key = format!("row-del-{mid}");
+                    let row_fade = if allow_row_delete {
+                        fades.get(&row_hov_key).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let del_fade = if allow_row_delete {
+                        fades.get(&row_del_key).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
 
                     div()
                         .id(format!("meeting-row-{mid}"))
@@ -360,6 +375,15 @@ pub fn render_collection_page(
                         .gap(rem(10.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                        .when(allow_row_delete, |el| {
+                            let root = root.clone();
+                            let key = row_hov_key.clone();
+                            el.on_hover(move |hovered, _, cx| {
+                                let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
+                                });
+                            })
+                        })
                         .on_mouse_down(MouseButton::Left, {
                             let root = root.clone();
                             move |_, _, cx| {
@@ -424,11 +448,65 @@ pub fn render_collection_page(
                         )
                         .child(
                             div()
+                                .relative()
                                 .flex_shrink_0()
-                                .font_family(FONT_UI)
-                                .text_size(rem(12.))
-                                .text_color(rgba(t_copy.text_muted))
-                                .child(time_str),
+                                .h(rem(26.))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .opacity((1.0 - row_fade).clamp(0.0, 1.0))
+                                        .font_family(FONT_UI)
+                                        .text_size(rem(12.))
+                                        .text_color(rgba(t_copy.text_muted))
+                                        .child(time_str),
+                                )
+                                .when(allow_row_delete && row_fade > 0.01, |el| {
+                                    let root_h = root.clone();
+                                    let root_c = root.clone();
+                                    let key = row_del_key.clone();
+                                    let del_bg = with_alpha(t_copy.bg_active, del_fade);
+                                    let del_fg =
+                                        lerp_rgb(t_copy.text_muted, t_copy.error, del_fade);
+                                    el.child(
+                                        div()
+                                            .id(format!("meeting-row-del-{mid}"))
+                                            .absolute()
+                                            .right_0()
+                                            .w(rem(26.))
+                                            .h(rem(26.))
+                                            .rounded(rem(7.))
+                                            .bg(rgba(del_bg))
+                                            .opacity(row_fade.clamp(0.0, 1.0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_hover(move |hovered, _, cx| {
+                                                let _ = root_h.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        &key,
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                let _ = root_c.update(cx, |r, cx| {
+                                                    r.open_delete_meeting_modal(mid, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                svg()
+                                                    .data(ICON_TRASH)
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
+                                                    .text_color(rgba(del_fg)),
+                                            ),
+                                    )
+                                }),
                         )
                 }))
         }));
@@ -451,12 +529,10 @@ pub fn render_collection_page(
 fn render_notes_action_bar(
     t: &Theme,
     root: WeakEntity<RootView>,
-    add_label: &'static str,
+    _add_label: &'static str,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let add_fade = fades.get("col-add-notes").copied().unwrap_or(0.0);
-    let add_bg = lerp_rgb(t.bg_elevated, t.bg_hover, add_fade);
-    let add_border = lerp_rgb(t.border_color, t.border_strong, add_fade);
     let root_h = root.clone();
 
     div()
@@ -465,20 +541,20 @@ fn render_notes_action_bar(
         .flex()
         .flex_row()
         .items_center()
-        .justify_start()
+        .justify_end()
         .child(
             div()
                 .id("collection-new-meeting")
-                .h(rem(28.))
-                .px(rem(10.))
-                .rounded(rem(8.))
-                .bg(rgba(add_bg))
+                .relative()
+                .w(rem(30.))
+                .h(rem(30.))
+                .rounded(rem(9.))
+                .bg(rgba(t.accent_bg))
                 .border_1()
-                .border_color(rgba(add_border))
+                .border_color(rgba(t.accent_border))
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap(rem(5.))
+                .justify_center()
                 .cursor_pointer()
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_h.update(cx, |r, cx| {
@@ -489,20 +565,21 @@ fn render_notes_action_bar(
                     let _ = root.update(cx, |r, cx| r.create_and_open_meeting(cx));
                     cx.stop_propagation();
                 })
+                .when(add_fade > 0.005, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(rem(8.))
+                            .bg(rgba(with_alpha(t.text_primary, 0.08 * add_fade))),
+                    )
+                })
                 .child(
                     svg()
                         .data(ICON_PLUS)
-                        .w(rem(12.))
-                        .h(rem(12.))
-                        .text_color(rgba(t.text_secondary)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(rem(12.5))
-                        .text_color(rgba(t.text_primary))
-                        .child(add_label.trim_start_matches("+ ")),
+                        .w(rem(18.))
+                        .h(rem(18.))
+                        .text_color(rgba(t.accent_text)),
                 ),
         )
         .into_any_element()

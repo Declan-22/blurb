@@ -34,6 +34,10 @@ pub struct Palette {
 
     // Accent & selection
     pub accent: u32,
+    pub accent_bg: u32,
+    pub accent_border: u32,
+    pub accent_text: u32,
+    pub accent_text_muted: u32,
     pub selection: u32,
 
     // Status
@@ -83,8 +87,12 @@ pub const LIGHT: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0x9DD2FFff,    // #B8CB00 light mode chartreuse accent
-        selection: 0x9DD2FF99, // #B8CB00 highlighter selection
+        accent: 0xFCEB53ff,            // #fceb53 warm yellow accent
+        accent_bg: 0xFFF6B0ff,         // bright sunny yellow bubble/button bg (no opacity)
+        accent_border: 0xEDE085ff,     // subtle 1-step border around accent_bg
+        accent_text: 0xA38200ff,       // saturated golden-yellow text on accent_bg
+        accent_text_muted: 0xCBB038ff, // softer golden-yellow text on bg_canvas (timestamps, etc.)
+        selection: 0xFCEB5388,         // yellow highlighter selection
 
         success: 0x5d8758ff,
         warning: 0xb58531ff,
@@ -174,8 +182,12 @@ pub const DARK: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0x9DD2FFff,    // #B8CB00 dark mode chartreuse accent
-        selection: 0x9DD2FF99, // #B8CB00 highlighter selection
+        accent: 0xFCEB53ff,            // #fceb53 warm yellow accent
+        accent_bg: 0x5E541Eff,         // brighter saturated warm yellow bubble bg on dark canvas
+        accent_border: 0x786B27ff,     // subtle 1-step border around accent_bg on dark canvas
+        accent_text: 0xFFF176ff,       // brighter luminous yellow text on accent_bg
+        accent_text_muted: 0xB8A846ff, // mid-tone warm yellow text on bg_canvas (timestamps, etc.)
+        selection: 0xFCEB5355,         // dark-mode yellow highlighter selection
 
         success: 0x86b281ff,
         warning: 0xd7a85bff,

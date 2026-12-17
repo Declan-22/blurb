@@ -52,6 +52,10 @@ pub struct Theme {
     pub text_faint: u32,
 
     pub accent: u32,
+    pub accent_bg: u32,
+    pub accent_border: u32,
+    pub accent_text: u32,
+    pub accent_text_muted: u32,
     pub selection: u32,
 
     pub success: u32,
@@ -84,6 +88,10 @@ impl Theme {
             text_faint: p.text_faint,
 
             accent: p.accent,
+            accent_bg: p.accent_bg,
+            accent_border: p.accent_border,
+            accent_text: p.accent_text,
+            accent_text_muted: p.accent_text_muted,
             selection: p.selection,
 
             success: p.success,

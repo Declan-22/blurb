@@ -31,6 +31,29 @@ const MODAL_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" widt
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
 </svg>"#;
 
+#[derive(Clone, Debug)]
+pub struct DeleteConfirmModalState {
+    pub meeting_id: i64,
+    pub title: String,
+    pub progress: f32,
+    pub closing: bool,
+}
+
+impl DeleteConfirmModalState {
+    pub fn new(meeting_id: i64, title: String) -> Self {
+        Self {
+            meeting_id,
+            title: if title.trim().is_empty() {
+                "Untitled note".to_string()
+            } else {
+                title
+            },
+            progress: 0.0,
+            closing: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateModalKind {
     Space,
@@ -967,5 +990,216 @@ fn render_space_dropdown(
             })),
     )
     .with_priority(1200)
+    .into_any_element()
+}
+
+pub fn render_delete_confirm_modal(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    modal: &DeleteConfirmModalState,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let opacity = modal.progress.clamp(0.0, 1.0);
+    let close_fade = fades.get("del-modal-close-btn").copied().unwrap_or(0.0);
+    let cancel_fade = fades.get("del-modal-cancel-btn").copied().unwrap_or(0.0);
+    let confirm_fade = fades.get("del-modal-confirm-btn").copied().unwrap_or(0.0);
+
+    deferred(
+        div()
+            .id("delete-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(with_alpha(0x000000ff, 0.36 * opacity)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, {
+                let root = root.clone();
+                move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| r.close_delete_modal(cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .id("delete-modal-card")
+                    .relative()
+                    .w(rem(356.))
+                    .p(rem(10.))
+                    .rounded(rem(13.))
+                    .bg(rgba(t.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(t.border_color))
+                    .shadow(vec![t.shadow_lg()])
+                    .opacity(opacity)
+                    .flex()
+                    .flex_col()
+                    .gap(rem(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .pl(rem(2.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(rem(14.5))
+                                    .text_color(rgba(t.text_primary))
+                                    .child("Delete note"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-modal-close-btn")
+                                    .w(rem(24.))
+                                    .h(rem(24.))
+                                    .rounded(rem(7.))
+                                    .bg(rgba(with_alpha(t.bg_hover, close_fade)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_hover({
+                                        let root = root.clone();
+                                        move |hovered, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "del-modal-close-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let root = root.clone();
+                                        move |_, _, cx| {
+                                            let _ =
+                                                root.update(cx, |r, cx| r.close_delete_modal(cx));
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(MODAL_CLOSE_ICON)
+                                            .w(rem(14.))
+                                            .h(rem(14.))
+                                            .text_color(rgba(t.text_muted)),
+                                    ),
+                            ),
+                    )
+                    // Message
+                    .child(
+                        div()
+                            .px(rem(2.))
+                            .py(rem(2.))
+                            .font_family(FONT_UI)
+                            .text_size(rem(13.))
+                            .line_height(rem(18.5))
+                            .text_color(rgba(t.text_secondary))
+                            .child(format!(
+                                "Are you sure you want to delete “{}”? This note and its transcript will be permanently removed.",
+                                modal.title
+                            )),
+                    )
+                    // Footer buttons
+                    .child(
+                        div()
+                            .mt(rem(4.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(rem(6.))
+                            .child(
+                                div()
+                                    .id("del-modal-cancel-btn")
+                                    .h(rem(28.))
+                                    .px(rem(12.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
+                                    .border_1()
+                                    .border_color(rgba(lerp_rgb(
+                                        t.border_color,
+                                        t.border_strong,
+                                        cancel_fade,
+                                    )))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t.text_primary))
+                                    .on_hover({
+                                        let root = root.clone();
+                                        move |hovered, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "del-modal-cancel-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let root = root.clone();
+                                        move |_, _, cx| {
+                                            let _ =
+                                                root.update(cx, |r, cx| r.close_delete_modal(cx));
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-modal-confirm-btn")
+                                    .h(rem(28.))
+                                    .px(rem(14.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(lerp_rgb(t.error, 0x000000ff, confirm_fade * 0.14)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(0xffffffff))
+                                    .on_hover({
+                                        let root = root.clone();
+                                        move |hovered, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "del-modal-confirm-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let root = root.clone();
+                                        move |_, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.confirm_delete_modal(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .child("Delete"),
+                            ),
+                    ),
+            ),
+    )
+    .with_priority(1050)
     .into_any_element()
 }

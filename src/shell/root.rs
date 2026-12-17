@@ -20,7 +20,8 @@ use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::modals::{
-    CreateModalField, CreateModalKind, CreateModalState, render_create_modal,
+    CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState,
+    render_create_modal, render_delete_confirm_modal,
 };
 use super::note_editor::{
     NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
@@ -32,7 +33,8 @@ use super::sidebar::{
 };
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
-    render_live_waveform, render_transcript_rail,
+    render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
+    render_transcript_page, render_transcript_selection_pill,
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::enhance::{EnhanceEvent, EnhanceSession};
@@ -45,7 +47,9 @@ use crate::persist::{
     FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, Store, TabRecord, TabTarget,
     TranscriptSegment,
 };
-use crate::theme::{self, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha};
+use crate::theme::{
+    self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
+};
 use crate::transcribe::{RecordingSession, TranscriptEvent};
 
 pub const TAB_FALLBACK_WIDTH: f32 = 128.0;
@@ -69,6 +73,7 @@ pub struct TabReorderDrag {
 pub enum NoteViewMode {
     MyNotes,
     Enhanced,
+    Transcript,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +133,7 @@ pub struct RootView {
     enhanced_menu_open: bool,
     icon_picker_open: bool,
     create_modal: Option<CreateModalState>,
+    delete_modal: Option<DeleteConfirmModalState>,
     sidebar_item_menu: Option<SidebarItemMenu>,
     sidebar_item_menu_progress: f32,
 
@@ -164,6 +170,7 @@ pub struct RootView {
     last_caret_visible: bool,
     blink_started: bool,
     segments: Vec<TranscriptSegment>,
+    selected_segments: HashSet<i64>,
     transcript_expanded: bool,
     transcript_progress: f32,
     transcript_target: f32,
@@ -178,6 +185,9 @@ pub struct RootView {
     recording_status: Option<String>,
     recording_active_channel: Option<SpeakerChannel>,
     recording_partial: Option<(SpeakerChannel, String)>,
+    live_bubble_size: (f32, f32),
+    live_bubble_target: Rc<Cell<(f32, f32)>>,
+    live_bubble_animating: bool,
     recording_anim_epoch: Instant,
     audio_level: f32,
     transcript_search_open: bool,
@@ -185,6 +195,14 @@ pub struct RootView {
     transcript_search_target: f32,
     transcript_search_animating: bool,
     transcript_search_query: String,
+    meeting_scroll: ScrollHandle,
+    transcript_scroll_pending: bool,
+    transcript_ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
+    transcript_row_heights: Rc<RefCell<HashMap<i64, f32>>>,
+    sticky_ts_last_idx: Cell<Option<usize>>,
+    sticky_ts_display_y: Cell<f32>,
+    sticky_ts_target_y: Cell<f32>,
+    sticky_ts_animating: bool,
     transcript_scroll: ScrollHandle,
     /// `(origin_mouse_y, origin_scroll_y, track_travel, max_scroll_y)` while dragging the transcript scrollbar thumb.
     transcript_scrollbar_drag: Option<(f32, f32, f32, f32)>,
@@ -296,6 +314,7 @@ impl RootView {
             enhanced_menu_open: false,
             icon_picker_open: false,
             create_modal: None,
+            delete_modal: None,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
             toolbar_tooltip_hover: None,
@@ -327,11 +346,12 @@ impl RootView {
             last_caret_visible: true,
             blink_started: false,
             segments: Vec::new(),
+            selected_segments: HashSet::new(),
             transcript_expanded: false,
             transcript_progress: 0.0,
             transcript_target: 0.0,
             transcript_animating: false,
-            note_col_width: 560.0,
+            note_col_width: 610.0,
             transcript_rail_width: DEFAULT_TRANSCRIPT_RAIL_WIDTH,
             transcript_resize_drag: None,
             recording_meeting_id: None,
@@ -340,6 +360,9 @@ impl RootView {
             recording_status: None,
             recording_active_channel: None,
             recording_partial: None,
+            live_bubble_size: (48.0, 35.5),
+            live_bubble_target: Rc::new(Cell::new((48.0, 35.5))),
+            live_bubble_animating: false,
             recording_anim_epoch: Instant::now(),
             audio_level: 0.0,
             transcript_search_open: false,
@@ -347,6 +370,14 @@ impl RootView {
             transcript_search_target: 0.0,
             transcript_search_animating: false,
             transcript_search_query: String::new(),
+            meeting_scroll: ScrollHandle::new(),
+            transcript_scroll_pending: false,
+            transcript_ts_marks: Rc::new(RefCell::new(HashMap::new())),
+            transcript_row_heights: Rc::new(RefCell::new(HashMap::new())),
+            sticky_ts_last_idx: Cell::new(None),
+            sticky_ts_display_y: Cell::new(11.0),
+            sticky_ts_target_y: Cell::new(11.0),
+            sticky_ts_animating: false,
             transcript_scroll: ScrollHandle::new(),
             transcript_scrollbar_drag: None,
             audio_settings_open: false,
@@ -422,9 +453,24 @@ impl RootView {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.clear_fades_with_prefix("chk-");
+                self.clear_fades_with_prefix("tr-bub-");
+                self.clear_fades_with_prefix("tr-gut-");
+                self.clear_fades_with_prefix("tr-chk-");
+                self.selected_segments.clear();
                 self.segments = self.store.segments_for_meeting(mid);
                 self.refresh_enhanced_caches();
                 self.view_mode = NoteViewMode::MyNotes;
+                self.transcript_ts_marks.borrow_mut().clear();
+                self.transcript_row_heights.borrow_mut().clear();
+                self.sticky_ts_last_idx.set(None);
+                self.sticky_ts_display_y.set(11.0);
+                self.meeting_scroll.set_offset(point(px(0.), px(0.)));
+                self.fades.insert("vtab-exp-notes".to_string(), 1.0);
+                self.fades.insert("vtab-exp-enhanced".to_string(), 0.0);
+                self.fades.insert("vtab-exp-transcript".to_string(), 0.0);
+                self.fade_targets.remove("vtab-exp-notes");
+                self.fade_targets.remove("vtab-exp-enhanced");
+                self.fade_targets.remove("vtab-exp-transcript");
                 self.view_mode_progress = 0.0;
                 self.view_mode_target = 0.0;
                 self.focus_target = FocusTarget::Notes;
@@ -434,7 +480,11 @@ impl RootView {
                 self.folder_picker_open = false;
             }
         } else {
+            self.commit_placeholder_title_if_empty();
             self.active_meeting_id = None;
+            self.selected_segments.clear();
+            self.clear_fades_with_prefix("tr-bub-");
+            self.clear_fades_with_prefix("tr-chk-");
             self.folder_picker_open = false;
         }
     }
@@ -491,7 +541,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -502,7 +552,28 @@ impl RootView {
                             let target = root.fade_targets[&k];
                             let cur = root.fades.get(&k).copied().unwrap_or(0.0);
                             let diff = target - cur;
-                            if diff.abs() < 0.02 {
+                            let step = if k == "tb-folder-btn" {
+                                0.14
+                            } else if k == "rec-pill-exp" || k == "tab-left-fade" {
+                                0.18
+                            } else if k.starts_with("vtab-exp-") {
+                                0.24
+                            } else if k.starts_with("tr-chk-val-") {
+                                0.26
+                            } else {
+                                0.44
+                            };
+                            let eps = if k == "tb-folder-btn"
+                                || k == "rec-pill-exp"
+                                || k == "tab-left-fade"
+                                || k.starts_with("vtab-exp-")
+                                || k.starts_with("tr-chk-val-")
+                            {
+                                0.006
+                            } else {
+                                0.02
+                            };
+                            if diff.abs() < eps {
                                 if target == 0.0 {
                                     root.fades.remove(&k);
                                     root.fade_targets.remove(&k);
@@ -511,7 +582,7 @@ impl RootView {
                                     root.fade_targets.remove(&k);
                                 }
                             } else {
-                                root.fades.insert(k.clone(), cur + diff * 0.44);
+                                root.fades.insert(k.clone(), cur + diff * step);
                                 any_active = true;
                             }
                         }
@@ -704,7 +775,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -874,7 +945,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -917,6 +988,10 @@ impl RootView {
     }
 
     pub fn close_tab_by_id(&mut self, tab_id: i64, cx: &mut Context<Self>) {
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == tab_id && m.title.trim().is_empty()) {
+            m.title = "Untitled meeting".into();
+            self.store.update_meeting_title(tab_id, "Untitled meeting");
+        }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.tabs.remove(idx);
             if self.tabs.is_empty() {
@@ -963,7 +1038,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -1034,7 +1109,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -1173,7 +1248,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -1437,7 +1512,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this
                     .update(cx, |root, cx| {
@@ -1512,7 +1587,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this
                     .update(cx, |root, cx| {
@@ -1617,7 +1692,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this
                     .update(cx, |root, cx| {
@@ -1890,16 +1965,136 @@ impl RootView {
         .detach();
     }
 
+    fn sync_view_tab_expands(&mut self, cx: &mut Context<Self>) {
+        self.animate_fade(
+            "vtab-exp-notes",
+            if self.view_mode == NoteViewMode::MyNotes { 1.0 } else { 0.0 },
+            cx,
+        );
+        self.animate_fade(
+            "vtab-exp-enhanced",
+            if self.view_mode == NoteViewMode::Enhanced { 1.0 } else { 0.0 },
+            cx,
+        );
+        self.animate_fade(
+            "vtab-exp-transcript",
+            if self.view_mode == NoteViewMode::Transcript { 1.0 } else { 0.0 },
+            cx,
+        );
+    }
+
+    fn schedule_meeting_scroll_bottom(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let new_max = r.meeting_scroll.max_offset().y.as_f32().max(0.0);
+                r.meeting_scroll.set_offset(point(px(0.0), px(-new_max)));
+                r.transcript_scroll_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn animate_live_bubble(&mut self, cx: &mut Context<Self>) {
+        if self.live_bubble_animating {
+            return;
+        }
+        self.live_bubble_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let (tw, th) = root.live_bubble_target.get();
+                        let dw = tw - root.live_bubble_size.0;
+                        let dh = th - root.live_bubble_size.1;
+                        if dw.abs() < 0.4 && dh.abs() < 0.4 {
+                            root.live_bubble_size = (tw, th);
+                            root.live_bubble_animating = false;
+                            cx.notify();
+                            return false;
+                        }
+                        root.live_bubble_size.0 += dw * 0.22;
+                        root.live_bubble_size.1 += dh * 0.22;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn animate_sticky_ts(&mut self, cx: &mut Context<Self>) {
+        if self.sticky_ts_animating {
+            return;
+        }
+        self.sticky_ts_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let target = root.sticky_ts_target_y.get();
+                        let cur = root.sticky_ts_display_y.get();
+                        let diff = target - cur;
+                        if diff.abs() < 0.35 {
+                            root.sticky_ts_display_y.set(target);
+                            root.sticky_ts_animating = false;
+                            cx.notify();
+                            return false;
+                        }
+                        root.sticky_ts_display_y.set(cur + diff * 0.32);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn set_view_mode(&mut self, mode: NoteViewMode, cx: &mut Context<Self>) {
         self.view_mode = mode;
-        if mode == NoteViewMode::MyNotes {
+        self.transcript_ts_marks.borrow_mut().clear();
+        self.sticky_ts_last_idx.set(None);
+        self.sticky_ts_display_y.set(11.0);
+        if mode == NoteViewMode::Transcript {
+            self.transcript_scroll_pending = true;
+            self.schedule_meeting_scroll_bottom(cx);
+        } else {
+            self.transcript_scroll_pending = false;
+            self.meeting_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if mode != NoteViewMode::Enhanced {
             self.enhanced_menu_open = false;
+        }
+        if mode != NoteViewMode::Transcript && !self.selected_segments.is_empty() {
+            self.selected_segments.clear();
+            self.clear_fades_with_prefix("tr-chk-val-");
+        }
+        if mode == NoteViewMode::MyNotes && self.focus_target != FocusTarget::TranscriptSearch {
             self.focus_target = FocusTarget::Notes;
             self.reset_caret_blink();
         }
+        self.sync_view_tab_expands(cx);
         let target = match mode {
             NoteViewMode::MyNotes => 0.0,
             NoteViewMode::Enhanced => 1.0,
+            NoteViewMode::Transcript => 2.0,
         };
         self.view_mode_target = target;
         if (self.view_mode_progress - target).abs() < 0.001 {
@@ -1916,7 +2111,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -2032,7 +2227,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -2129,6 +2324,108 @@ impl RootView {
         .detach();
     }
 
+    pub fn open_delete_meeting_modal(&mut self, meeting_id: i64, cx: &mut Context<Self>) {
+        let title = self
+            .meetings
+            .iter()
+            .find(|m| m.id == meeting_id)
+            .map(|m| m.title.clone())
+            .unwrap_or_default();
+        self.delete_modal = Some(DeleteConfirmModalState::new(meeting_id, title));
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    fn start_delete_modal_fade(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(modal) = root.delete_modal.as_mut() else {
+                            return false;
+                        };
+                        let target = if modal.closing { 0.0 } else { 1.0 };
+                        modal.progress += (target - modal.progress) * 0.36;
+                        if (target - modal.progress).abs() < 0.01 {
+                            if modal.closing {
+                                root.delete_modal = None;
+                            } else {
+                                modal.progress = 1.0;
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_delete_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.delete_modal.as_mut() {
+            if modal.closing {
+                return;
+            }
+            modal.closing = true;
+            self.start_delete_modal_fade(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_delete_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.delete_modal.as_ref() {
+            let mid = modal.meeting_id;
+            self.delete_meeting(mid, cx);
+            self.close_delete_modal(cx);
+        }
+    }
+
+    pub fn delete_meeting(&mut self, meeting_id: i64, cx: &mut Context<Self>) {
+        if self.recording_meeting_id == Some(meeting_id) {
+            if let Some(session) = self.recording_session.take() {
+                session.stop();
+            }
+            self.recording_meeting_id = None;
+            self.recording_active_channel = None;
+            self.recording_partial = None;
+            self.audio_level = 0.0;
+        }
+        if self
+            .enhance_session
+            .as_ref()
+            .is_some_and(|s| s.meeting_id == meeting_id)
+        {
+            self.cancel_enhancement(cx);
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == meeting_id) {
+            self.tabs.remove(pos);
+            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab = self.tabs.len() - 1;
+            }
+            self.persist_tabs();
+        }
+        self.store.delete_meeting(meeting_id);
+        self.meetings = self.store.meetings();
+        self.fades.remove(&format!("row-hov-{meeting_id}"));
+        self.fade_targets.remove(&format!("row-hov-{meeting_id}"));
+        self.fades.remove(&format!("row-del-{meeting_id}"));
+        self.fade_targets.remove(&format!("row-del-{meeting_id}"));
+        if self.active_meeting_id == Some(meeting_id) {
+            self.active_meeting_id = None;
+            self.sync_active_meeting();
+        }
+        cx.notify();
+    }
+
     pub fn toggle_audio_settings(&mut self, cx: &mut Context<Self>) {
         self.audio_settings_open = !self.audio_settings_open;
         if self.audio_settings_open {
@@ -2155,7 +2452,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this
                     .update(cx, |root, cx| {
@@ -2286,6 +2583,51 @@ impl RootView {
         }
     }
 
+    pub fn copy_active_view(&mut self, cx: &mut Context<Self>) {
+        match self.view_mode {
+            NoteViewMode::MyNotes => {
+                let md = self.note_doc.to_markdown();
+                if md.trim().is_empty() {
+                    return;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                self.trigger_copy_done_fade(cx);
+            }
+            NoteViewMode::Enhanced => {
+                let Some(mid) = self.active_meeting_id else {
+                    return;
+                };
+                let Some(md) = self
+                    .meetings
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.enhanced_notes.clone())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                self.trigger_copy_done_fade(cx);
+            }
+            NoteViewMode::Transcript => {
+                self.copy_transcript(cx);
+            }
+        }
+    }
+
+    fn trigger_copy_done_fade(&mut self, cx: &mut Context<Self>) {
+        self.animate_fade("tr-copy-done", 1.0, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2000))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.animate_fade("tr-copy-done", 0.0, cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn copy_transcript(&mut self, cx: &mut Context<Self>) {
         if self.segments.is_empty() {
             return;
@@ -2310,6 +2652,7 @@ impl RootView {
             ));
         }
         cx.write_to_clipboard(ClipboardItem::new_string(out.trim_end().to_string()));
+        self.trigger_copy_done_fade(cx);
     }
 
     pub fn copy_enhanced_notes(&mut self, cx: &mut Context<Self>) {
@@ -2635,11 +2978,20 @@ impl RootView {
         let Some(model_path) = models::asr_gguf_path(PARAKEET_V3_ID) else {
             return;
         };
+        // Continue timestamps seamlessly from the last recorded segment instead of resetting to 00:00
+        let base_offset_ms = self
+            .segments
+            .iter()
+            .map(|s| s.start_ms)
+            .max()
+            .map(|m| m + 2_000)
+            .unwrap_or(0);
         let session = RecordingSession::start(
             mid,
             model_path,
             self.selected_input_device.clone(),
             self.selected_output_device.clone(),
+            base_offset_ms,
         );
         self.recording_meeting_id = Some(mid);
         self.recording_session = Some(session);
@@ -2648,6 +3000,8 @@ impl RootView {
         self.recording_partial = None;
         self.recording_anim_epoch = Instant::now();
         self.audio_level = 0.0;
+        self.fades.insert("rec-pill-exp".to_string(), 0.0);
+        self.animate_fade("rec-pill-exp", 1.0, cx);
         cx.notify();
 
         // Poll live audio levels & transcription events at ~15 FPS (low CPU, smooth animations)
@@ -2691,30 +3045,17 @@ impl RootView {
                                 TranscriptEvent::Partial { channel, text } => {
                                     if root.active_meeting_id == Some(rec_mid) {
                                         let cur_y =
-                                            (-root.transcript_scroll.offset().y.as_f32()).max(0.0);
+                                            (-root.meeting_scroll.offset().y.as_f32()).max(0.0);
                                         let max_y =
-                                            root.transcript_scroll.max_offset().y.as_f32().max(0.0);
+                                            root.meeting_scroll.max_offset().y.as_f32().max(0.0);
                                         let was_at_bottom =
-                                            max_y <= 1.0 || (max_y - cur_y) <= 28.0;
+                                            max_y <= 1.0 || (max_y - cur_y) <= 36.0;
                                         root.recording_partial = Some((channel, text));
-                                        if was_at_bottom {
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_millis(24))
-                                                    .await;
-                                                let _ = this.update(cx, |r, cx| {
-                                                    let new_max = r
-                                                        .transcript_scroll
-                                                        .max_offset()
-                                                        .y
-                                                        .as_f32()
-                                                        .max(0.0);
-                                                    r.transcript_scroll
-                                                        .set_offset(point(px(0.0), px(-new_max)));
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
+                                        root.animate_live_bubble(cx);
+                                        if root.view_mode == NoteViewMode::Transcript
+                                            && was_at_bottom
+                                        {
+                                            root.schedule_meeting_scroll_bottom(cx);
                                         }
                                     }
                                 }
@@ -2730,6 +3071,8 @@ impl RootView {
                                     {
                                         root.recording_partial = None;
                                     }
+                                    root.live_bubble_size = (48.0, 35.5);
+                                    root.live_bubble_target.set((48.0, 35.5));
                                     let speaker = match channel {
                                         SpeakerChannel::Mic => "Me",
                                         SpeakerChannel::Desktop => "Others",
@@ -2739,11 +3082,11 @@ impl RootView {
                                     );
                                     if root.active_meeting_id == Some(rec_mid) {
                                         let cur_y =
-                                            (-root.transcript_scroll.offset().y.as_f32()).max(0.0);
+                                            (-root.meeting_scroll.offset().y.as_f32()).max(0.0);
                                         let max_y =
-                                            root.transcript_scroll.max_offset().y.as_f32().max(0.0);
+                                            root.meeting_scroll.max_offset().y.as_f32().max(0.0);
                                         let was_at_bottom =
-                                            max_y <= 1.0 || (max_y - cur_y) <= 28.0;
+                                            max_y <= 1.0 || (max_y - cur_y) <= 36.0;
                                         root.segments.push(TranscriptSegment {
                                             id: seg_id,
                                             meeting_id: rec_mid,
@@ -2752,24 +3095,10 @@ impl RootView {
                                             start_ms,
                                             text,
                                         });
-                                        if was_at_bottom {
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_millis(24))
-                                                    .await;
-                                                let _ = this.update(cx, |r, cx| {
-                                                    let new_max = r
-                                                        .transcript_scroll
-                                                        .max_offset()
-                                                        .y
-                                                        .as_f32()
-                                                        .max(0.0);
-                                                    r.transcript_scroll
-                                                        .set_offset(point(px(0.0), px(-new_max)));
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
+                                        if root.view_mode == NoteViewMode::Transcript
+                                            && was_at_bottom
+                                        {
+                                            root.schedule_meeting_scroll_bottom(cx);
                                         }
                                     }
                                 }
@@ -2788,6 +3117,8 @@ impl RootView {
                             root.recording_active_channel = None;
                             root.recording_partial = None;
                             root.audio_level = 0.0;
+                            root.audio_settings_open = false;
+                            root.animate_fade("rec-pill-exp", 0.0, cx);
                             // Keep error text visible if one occurred, otherwise clear status
                             if root
                                 .recording_status
@@ -2856,7 +3187,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let mut done = false;
                 let alive = this
@@ -2946,6 +3277,15 @@ impl RootView {
         let key_char = ev.keystroke.key_char.as_deref();
 
         // Modal keyboard capture (Name & Description inputs, Escape, Tab, Enter, Paste)
+        if self.delete_modal.is_some() {
+            match key {
+                "escape" => self.close_delete_modal(cx),
+                "enter" => self.confirm_delete_modal(cx),
+                _ => {}
+            }
+            return;
+        }
+
         if self.create_modal.is_some() {
             if key == "escape" {
                 let had_popover = self
@@ -3500,99 +3840,128 @@ impl RootView {
         &self,
         t: &Theme,
         meeting: &MeetingRecord,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root = cx.entity().downgrade();
         let active_folder = meeting
             .folder_id
             .and_then(|fid| self.folders.iter().find(|f| f.id == fid));
+        let active_space = self.spaces.iter().find(|s| s.id == meeting.space_id);
         let folder_label = active_folder
             .map(|f| f.name.clone())
+            .or_else(|| active_space.map(|s| s.name.clone()))
             .unwrap_or_else(|| "Add to folder".into());
         let folder_icon = active_folder
             .map(|f| icon_by_name(&f.icon))
+            .or_else(|| active_space.map(|s| icon_by_name(&s.icon)))
             .unwrap_or(ICON_FOLDER);
         let folder_icon_color = active_folder
             .map(|f| t.tag_color(f.color).fg)
+            .or_else(|| active_space.map(|s| t.tag_color(s.color).fg))
             .unwrap_or(t.text_muted);
 
         let is_recording = self.recording_meeting_id == Some(meeting.id);
         let t_copy = *t;
         let mid = meeting.id;
 
-        let vm_p = self.view_mode_progress.clamp(0.0, 1.0);
-        let vm_eased = vm_p * vm_p * (3.0 - 2.0 * vm_p);
-        let left_w = 94.0 - 60.0 * vm_eased;
-        let right_w = 34.0 + 80.0 * vm_eased;
-        let ind_left = left_w * vm_eased;
-        let ind_w = left_w * (1.0 - vm_eased) + right_w * vm_eased;
-        let my_notes_op = (1.0 - vm_eased * 1.8).clamp(0.0, 1.0);
-        let enhanced_op = ((vm_eased - 0.35) / 0.65).clamp(0.0, 1.0);
+        let smooth = |p: f32| {
+            let c = p.clamp(0.0, 1.0);
+            c * c * (3.0 - 2.0 * c)
+        };
+        let e_notes = smooth(self.fade("vtab-exp-notes"));
+        let e_enh = smooth(self.fade("vtab-exp-enhanced"));
+        let e_tr = smooth(self.fade("vtab-exp-transcript"));
 
-        let tr_p = self.transcript_progress.clamp(0.0, 1.0);
-        let tr_eased = tr_p * tr_p * (3.0 - 2.0 * tr_p);
-
-        // Keep notes dead-center whenever there's room; smoothly glide left (and back right!)
-        // proportionally with `tr_eased` if the right-side transcript card would overlap the notes.
+        // Measure exact text widths at 13px UI font (toggle) and 12px (folder) so nothing clips/truncates
         let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
-        let vp_rem = window.viewport_size().width.as_f32() / scale;
-        let canvas_rem = (vp_rem - SIDEBAR_WIDTH * self.sidebar_progress).max(0.0);
-        let center_margin = ((canvas_rem - self.note_col_width) * 0.5).max(0.0);
-        let full_card_reserve = self.transcript_rail_width + 32.0;
-        let full_overlap = (full_card_reserve - center_margin).max(0.0);
-        let avail_left = (center_margin - 24.0).max(0.0);
-        let note_shift_left = full_overlap.min(avail_left) * tr_eased;
+        let measure_rem = |window: &mut Window, text: &str, size_px: f32, weight: FontWeight| -> f32 {
+            let shaped = shape_text_line(
+                window,
+                text,
+                rgba(0xffffffff).into(),
+                size_px * scale,
+                weight,
+                FONT_UI,
+            );
+            (shaped.width.as_f32() / scale).ceil()
+        };
+        let notes_txt_w = measure_rem(window, "Notes", 13.0, FontWeight::MEDIUM) + 2.0;
+        let enh_txt_w = measure_rem(window, "Enhanced", 13.0, FontWeight::MEDIUM) + 2.0;
+        let tr_txt_w = measure_rem(window, "Transcript", 13.0, FontWeight::MEDIUM) + 2.0;
+        let folder_txt_w = measure_rem(window, &folder_label, 12.0, FontWeight::NORMAL) + 2.0;
+
+        // Fixed 28px icon box so icons NEVER shift/bounce
+        let w_notes = 28.0 + (notes_txt_w + 8.0) * e_notes;
+        let w_enh = 28.0 + (enh_txt_w + 13.0 + 7.0) * e_enh;
+        let w_tr = 28.0 + (tr_txt_w + 8.0) * e_tr;
+
+        // Smoothly slide the active pill background between Notes (0), Enhanced (1), Transcript (2)
+        let vm_p = self.view_mode_progress.clamp(0.0, 2.0);
+        let (ind_left, ind_w) = if vm_p <= 1.0 {
+            let s = smooth(vm_p);
+            (w_notes * s, w_notes * (1.0 - s) + w_enh * s)
+        } else {
+            let s = smooth(vm_p - 1.0);
+            (
+                w_notes + w_enh * s,
+                w_enh * (1.0 - s) + w_tr * s,
+            )
+        };
+
+        let op_notes = ((e_notes - 0.20) / 0.80).clamp(0.0, 1.0);
+        let op_enh = ((e_enh - 0.20) / 0.80).clamp(0.0, 1.0);
+        let op_tr = ((e_tr - 0.20) / 0.80).clamp(0.0, 1.0);
 
         let show_tt = |id: &str| {
             self.toolbar_tooltip_display.as_deref() == Some(id)
                 && self.toolbar_tooltip_progress > 0.005
         };
-        let tr_btn_fade = if self.transcript_expanded {
-            1.0
-        } else {
-            self.fade("tb-transcript")
-        };
         let play_btn_fade = self.fade("tb-play-stop");
-        let my_notes_hov = if self.view_mode == NoteViewMode::Enhanced {
-            self.fade("tb-my-notes-hov")
+        let wf_btn_fade = self.fade("rec-wf-btn");
+        let rec_exp_raw = if is_recording {
+            self.fades.get("rec-pill-exp").copied().unwrap_or(1.0)
         } else {
-            0.0
+            self.fade("rec-pill-exp")
         };
-        let enhanced_hov = if self.view_mode == NoteViewMode::MyNotes {
-            self.fade("tb-enhanced-hov")
-        } else {
-            0.0
-        };
-        let folder_btn_fade = if self.folder_picker_open {
+        let e_rec = smooth(rec_exp_raw);
+        let op_rec = ((e_rec - 0.20) / 0.80).clamp(0.0, 1.0);
+
+        let notes_icon_k = e_notes.max(self.fade("vtab-hov-notes"));
+        let enh_icon_k = e_enh.max(self.fade("vtab-hov-enhanced"));
+        let tr_icon_k = e_tr.max(self.fade("vtab-hov-transcript"));
+
+        // Folder button: exact 28x28 square when minimized; hovering (or open picker) smoothly slides open full name
+        let folder_exp_raw = if self.folder_picker_open {
             1.0
         } else {
             self.fade("tb-folder-btn")
         };
-        let folder_btn_bg = crate::theme::lerp_rgb(t.bg_canvas, t.bg_hover, folder_btn_fade);
+        let e_folder = smooth(folder_exp_raw);
+        let folder_btn_w = if e_folder < 0.005 {
+            28.0
+        } else {
+            28.0 + (folder_txt_w + 8.0) * e_folder
+        };
+        let folder_text_op = ((e_folder - 0.20) / 0.80).clamp(0.0, 1.0);
+        let folder_btn_bg = crate::theme::lerp_rgb(t.bg_canvas, t.bg_hover, folder_exp_raw);
 
-        // Top Note Toolbar directly below the TopBar tabs (exact 4px padding on all sides)
-        let note_toolbar = div()
-            .id("note-toolbar")
+        let view_tab_bar = div()
+            .mt(rem(12.))
             .w_full()
-            .p(rem(4.))
-            .flex_shrink_0()
-            .bg(rgba(t.bg_canvas))
-            .border_b_1()
-            .border_color(rgba(t.border_color))
             .flex()
             .flex_row()
             .items_center()
-            // Left group: [My notes | Enhanced] toggle + Folder dropdown
+            .justify_between()
+            .gap(rem(10.))
+            // Left group: click-only 3-tab toggle + hover-expanding square Folder button (both 28px tall)
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(rem(6.))
-                    // Segmented toggle with bg_canvas, border_subtle, hover fade on inactive side, and Enhanced dropdown
+                    // 3-tab toggle: Notes | Enhanced | Transcript (click-only slide & expand)
                     .child(
                         div()
                             .relative()
@@ -3608,8 +3977,7 @@ impl RootView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .overflow_hidden()
-                                    // Sliding active highlight
+                                    // Sliding active pill highlight
                                     .child(
                                         div()
                                             .absolute()
@@ -3621,81 +3989,129 @@ impl RootView {
                                             .bg(rgba(t.bg_elevated))
                                             .shadow(vec![t.shadow_sm()]),
                                     )
-                                    // Left segment: My notes (collapses to icon-only when Enhanced)
+                                    // Tab 1: Notes
                                     .child(
                                         div()
                                             .id("pill-my-notes")
                                             .relative()
-                                            .w(rem(left_w))
+                                            .w(rem(w_notes))
                                             .h_full()
-                                            .bg(rgba(with_alpha(t.bg_sunken, my_notes_hov)))
                                             .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .gap(rem(6.0 * (1.0 - vm_eased)))
+                                            .justify_start()
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 this.animate_fade(
-                                                    "tb-my-notes-hov",
+                                                    "vtab-hov-notes",
                                                     if *hovered { 1.0 } else { 0.0 },
                                                     cx,
                                                 );
+                                                if *hovered {
+                                                    this.set_toolbar_tooltip_hover(
+                                                        Some("vtab-notes"),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.clear_toolbar_tooltip_hover(
+                                                        "vtab-notes",
+                                                        cx,
+                                                    );
+                                                }
                                             }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip("vtab-notes", cx);
                                                     this.set_view_mode(NoteViewMode::MyNotes, cx);
                                                     cx.stop_propagation();
                                                 }),
                                             )
                                             .child(
-                                                svg()
-                                                    .data(ICON_LINES)
-                                                    .w(rem(14.))
-                                                    .h(rem(14.))
+                                                div()
+                                                    .w(rem(28.))
+                                                    .h_full()
                                                     .flex_shrink_0()
-                                                    .text_color(rgba(t.text_secondary)),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_LINES)
+                                                            .w(rem(12.))
+                                                            .h(rem(12.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(
+                                                                crate::theme::lerp_rgb(
+                                                                    t.text_faint,
+                                                                    t.text_secondary,
+                                                                    notes_icon_k,
+                                                                ),
+                                                            )),
+                                                    ),
                                             )
-                                            .when(my_notes_op > 0.01, |el| {
+                                            .when(op_notes > 0.01, |el| {
                                                 el.child(
                                                     div()
-                                                        .w(rem(56.0 * (1.0 - vm_eased)))
+                                                        .w(rem((notes_txt_w + 8.0) * e_notes))
+                                                        .pt(px(1.))
+                                                        .pr(rem(8.))
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
-                                                        .opacity(my_notes_op)
+                                                        .opacity(op_notes)
                                                         .font_family(FONT_UI)
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_size(rem(12.))
-                                                        .text_color(rgba(t.text_primary))
-                                                        .child("My notes"),
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(t.text_secondary))
+                                                        .child("Notes"),
                                                 )
+                                            })
+                                            .when(show_tt("vtab-notes"), |el| {
+                                                el.child(render_anchored_tooltip(
+                                                    "Notes",
+                                                    None,
+                                                    self.toolbar_tooltip_progress,
+                                                    t,
+                                                ))
                                             }),
                                     )
-                                    // Right segment: Enhanced (expands smoothly with label + small chevron)
+                                    // Tab 2: Enhanced (with dropdown chevron when active)
                                     .child(
                                         div()
                                             .id("pill-enhanced")
                                             .relative()
-                                            .w(rem(right_w))
+                                            .w(rem(w_enh))
                                             .h_full()
-                                            .bg(rgba(with_alpha(t.bg_sunken, enhanced_hov)))
                                             .cursor_pointer()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .gap(rem(4.0 * vm_eased))
+                                            .justify_start()
                                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                                 this.animate_fade(
-                                                    "tb-enhanced-hov",
+                                                    "vtab-hov-enhanced",
                                                     if *hovered { 1.0 } else { 0.0 },
                                                     cx,
                                                 );
+                                                if *hovered {
+                                                    this.set_toolbar_tooltip_hover(
+                                                        Some("vtab-enhanced"),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.clear_toolbar_tooltip_hover(
+                                                        "vtab-enhanced",
+                                                        cx,
+                                                    );
+                                                }
                                             }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip(
+                                                        "vtab-enhanced",
+                                                        cx,
+                                                    );
                                                     if this.view_mode == NoteViewMode::Enhanced {
                                                         this.enhanced_menu_open =
                                                             !this.enhanced_menu_open;
@@ -3711,48 +4127,169 @@ impl RootView {
                                                 }),
                                             )
                                             .child(
-                                                svg()
-                                                    .data(ICON_SPARK)
-                                                    .w(rem(14.))
-                                                    .h(rem(14.))
+                                                div()
+                                                    .w(rem(28.))
+                                                    .h_full()
                                                     .flex_shrink_0()
-                                                    .text_color(rgba(crate::theme::lerp_rgb(
-                                                        t.text_secondary,
-                                                        t.text_muted,
-                                                        vm_eased,
-                                                    ))),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_SPARK)
+                                                            .w(rem(14.))
+                                                            .h(rem(14.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(
+                                                                crate::theme::lerp_rgb(
+                                                                    t.text_faint,
+                                                                    t.text_secondary,
+                                                                    enh_icon_k,
+                                                                ),
+                                                            )),
+                                                    ),
                                             )
-                                            .when(enhanced_op > 0.01, |el| {
+                                            .when(op_enh > 0.01, |el| {
                                                 el.child(
                                                     div()
-                                                        .w(rem(58.0 * vm_eased))
+                                                        .w(rem((enh_txt_w + 13.0 + 7.0) * e_enh))
+                                                        .pr(rem(7.))
                                                         .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .opacity(enhanced_op)
-                                                        .font_family(FONT_UI)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_size(rem(12.))
-                                                        .text_color(rgba(t.text_primary))
-                                                        .child("Enhanced"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(rem(11.0 * vm_eased))
-                                                        .h(rem(11.))
-                                                        .overflow_hidden()
-                                                        .opacity(enhanced_op)
-                                                        .flex_shrink_0()
+                                                        .opacity(op_enh)
                                                         .flex()
+                                                        .flex_row()
                                                         .items_center()
-                                                        .justify_center()
+                                                        .gap(rem(4.))
                                                         .child(
-                                                            svg()
-                                                                .data(ICON_CHEVRON_DOWN)
-                                                                .w(rem(10.))
+                                                            div()
+                                                                .pt(px(1.))
+                                                                .whitespace_nowrap()
+                                                                .font_family(FONT_UI)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(rem(13.))
+                                                                .text_color(rgba(t.text_secondary))
+                                                                .child("Enhanced"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .pt(px(1.))
+                                                                .w(rem(9.))
                                                                 .h(rem(10.))
-                                                                .text_color(rgba(t.text_muted)),
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    svg()
+                                                                        .data(ICON_CHEVRON_DOWN)
+                                                                        .w(rem(9.))
+                                                                        .h(rem(9.))
+                                                                        .text_color(rgba(
+                                                                            t.text_muted,
+                                                                        )),
+                                                                ),
                                                         ),
                                                 )
+                                            })
+                                            .when(show_tt("vtab-enhanced"), |el| {
+                                                el.child(render_anchored_tooltip(
+                                                    "Enhanced",
+                                                    None,
+                                                    self.toolbar_tooltip_progress,
+                                                    t,
+                                                ))
+                                            }),
+                                    )
+                                    // Tab 3: Transcript
+                                    .child(
+                                        div()
+                                            .id("pill-transcript")
+                                            .relative()
+                                            .w(rem(w_tr))
+                                            .h_full()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_start()
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.animate_fade(
+                                                    "vtab-hov-transcript",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                                if *hovered {
+                                                    this.set_toolbar_tooltip_hover(
+                                                        Some("vtab-transcript"),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.clear_toolbar_tooltip_hover(
+                                                        "vtab-transcript",
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip(
+                                                        "vtab-transcript",
+                                                        cx,
+                                                    );
+                                                    this.set_view_mode(
+                                                        NoteViewMode::Transcript,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(rem(28.))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_TRANSCRIPT)
+                                                            .w(rem(14.))
+                                                            .h(rem(14.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(
+                                                                crate::theme::lerp_rgb(
+                                                                    t.text_faint,
+                                                                    t.text_secondary,
+                                                                    tr_icon_k,
+                                                                ),
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(op_tr > 0.01, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(rem((tr_txt_w + 8.0) * e_tr))
+                                                        .pt(px(1.))
+                                                        .pr(rem(8.))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .opacity(op_tr)
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(t.text_secondary))
+                                                        .child("Transcript"),
+                                                )
+                                            })
+                                            .when(show_tt("vtab-transcript"), |el| {
+                                                el.child(render_anchored_tooltip(
+                                                    "Transcript",
+                                                    None,
+                                                    self.toolbar_tooltip_progress,
+                                                    t,
+                                                ))
                                             }),
                                     ),
                             )
@@ -3760,24 +4297,27 @@ impl RootView {
                                 el.child(self.render_enhanced_menu(&t_copy, cx))
                             }),
                     )
-                    // Folder dropdown directly to the right of the notes toggle (bg_canvas + border_subtle + hover fade)
+                    // Hover-expanding square Folder button right beside the toggle (icon fixed in 26px box, never bounces)
                     .child(
                         div()
                             .relative()
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .id("pill-add-folder")
+                                    .flex_shrink_0()
+                                    .w(rem(folder_btn_w))
                                     .h(rem(28.))
-                                    .px(rem(9.))
                                     .rounded(rem(9.))
                                     .bg(rgba(folder_btn_bg))
                                     .border_1()
                                     .border_color(rgba(t.border_subtle))
                                     .cursor_pointer()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(rem(6.))
+                                    .justify_start()
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                         this.animate_fade(
                                             "tb-folder-btn",
@@ -3795,166 +4335,274 @@ impl RootView {
                                         }),
                                     )
                                     .child(
-                                        svg()
-                                            .data(folder_icon)
-                                            .w(rem(14.))
-                                            .h(rem(14.))
-                                            .flex_shrink_0()
-                                            .text_color(rgba(folder_icon_color)),
-                                    )
-                                    .child(
                                         div()
-                                            .font_family(FONT_UI)
-                                            .text_size(rem(12.))
-                                            .whitespace_nowrap()
-                                            .text_color(rgba(t.text_secondary))
-                                            .child(folder_label),
-                                    ),
+                                            .w(rem(26.))
+                                            .h(rem(26.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .data(folder_icon)
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
+                                                    .flex_shrink_0()
+                                                    .text_color(rgba(folder_icon_color)),
+                                            ),
+                                    )
+                                    .when(folder_text_op > 0.01, |el| {
+                                        el.child(
+                                            div()
+                                                .w(rem((folder_txt_w + 8.0) * e_folder))
+                                                .pr(rem(8.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .opacity(folder_text_op)
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(12.))
+                                                .text_color(rgba(t.text_secondary))
+                                                .child(folder_label),
+                                        )
+                                    }),
                             )
-                            .when(self.folder_picker_open, |el| {
-                                el.child(self.render_folder_picker(
-                                    &t_copy,
-                                    mid,
-                                    meeting.space_id,
-                                    cx,
-                                ))
-                            }),
+                            .when(
+                                self.folder_picker_open || self.fade("folder-picker-fade") > 0.01,
+                                |el| {
+                                    el.child(self.render_folder_picker(
+                                        &t_copy,
+                                        mid,
+                                        meeting.space_id,
+                                        meeting.folder_id,
+                                        self.fade("folder-picker-fade"),
+                                        cx,
+                                    ))
+                                },
+                            ),
                     ),
             )
-            // Dead center: square Transcript button (left) + square Play/Stop button (right)
+            // Right group: Find + Copy (available on Notes, Enhanced & Transcript) + Start/Stop Transcription pill
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(rem(4.))
-                    // Square Transcript button (morphs into reactive waveform while recording;
-                    // pastel red when silent/flat)
+                    .gap(rem(6.))
+                    .child({
+                        let (find_tt, copy_tt) = match self.view_mode {
+                            NoteViewMode::MyNotes => ("Find in Notes", "Copy Notes"),
+                            NoteViewMode::Enhanced => ("Find in Enhanced", "Copy Enhanced"),
+                            NoteViewMode::Transcript => ("Find in Transcript", "Copy Transcript"),
+                        };
+                        render_transcript_header_actions(
+                            t,
+                            root.clone(),
+                            &self.transcript_search_query,
+                            self.transcript_search_open,
+                            self.transcript_search_progress,
+                            self.focus_target == FocusTarget::TranscriptSearch
+                                && self.caret_visible(),
+                            self.fade("tr-copy-done"),
+                            find_tt,
+                            copy_tt,
+                            self.toolbar_tooltip_display.as_deref(),
+                            self.toolbar_tooltip_progress,
+                        )
+                    })
+                    // Far-right Start/Stop Transcription pill (matches other buttons; expands left on recording)
                     .child(
                         div()
-                            .id("toolbar-transcript-btn")
                             .relative()
-                            .w(rem(28.))
-                            .h(rem(28.))
-                            .rounded(rem(8.))
-                            .bg(rgba(with_alpha(t.bg_active, tr_btn_fade)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.animate_fade(
-                                    "tb-transcript",
-                                    if *hovered { 1.0 } else { 0.0 },
-                                    cx,
-                                );
-                                if *hovered {
-                                    this.set_toolbar_tooltip_hover(Some("tb-transcript"), cx);
-                                } else {
-                                    this.clear_toolbar_tooltip_hover("tb-transcript", cx);
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dismiss_toolbar_tooltip("tb-transcript", cx);
-                                    this.toggle_transcript(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(if is_recording {
-                                render_live_waveform(
-                                    self.audio_level,
-                                    t.success,
-                                    t.error,
-                                    self.recording_anim_epoch.elapsed().as_secs_f32(),
-                                )
-                            } else {
-                                svg()
-                                    .data(ICON_TRANSCRIPT)
-                                    .w(rem(19.))
-                                    .h(rem(19.))
-                                    .text_color(rgba(crate::theme::lerp_rgb(
-                                        t.text_secondary,
-                                        t.text_primary,
-                                        tr_btn_fade,
-                                    )))
-                                    .into_any_element()
-                            })
-                            .when(show_tt("tb-transcript"), |el| {
-                                el.child(render_anchored_tooltip(
-                                    if self.transcript_expanded {
-                                        "Hide Transcript"
-                                    } else {
-                                        "Show Transcript"
-                                    },
-                                    None,
-                                    self.toolbar_tooltip_progress,
-                                    t,
-                                ))
-                            }),
-                    )
-                    // Square Play / Stop transcription button (same normal colors & 20px icon size)
-                    .child(
-                        div()
-                            .id("toolbar-play-stop-btn")
-                            .relative()
-                            .w(rem(28.))
-                            .h(rem(28.))
-                            .rounded(rem(8.))
-                            .bg(rgba(with_alpha(t.bg_active, play_btn_fade)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.animate_fade(
-                                    "tb-play-stop",
-                                    if *hovered { 1.0 } else { 0.0 },
-                                    cx,
-                                );
-                                if *hovered {
-                                    this.set_toolbar_tooltip_hover(Some("tb-play-stop"), cx);
-                                } else {
-                                    this.clear_toolbar_tooltip_hover("tb-play-stop", cx);
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dismiss_toolbar_tooltip("tb-play-stop", cx);
-                                    this.toggle_recording(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
+                            .flex_shrink_0()
                             .child(
-                                svg()
-                                    .data(if is_recording { ICON_STOP } else { ICON_PLAY })
-                                    .w(rem(20.))
-                                    .h(rem(20.))
-                                    .text_color(rgba(crate::theme::lerp_rgb(
-                                        t.text_secondary,
-                                        t.text_primary,
-                                        play_btn_fade,
-                                    ))),
+                                div()
+                                    .h(rem(28.))
+                                    .p(rem(2.0 * e_rec))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(t.bg_canvas))
+                                    .border_1()
+                                    .border_color(rgba(t.border_subtle))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rem(2.0 * e_rec))
+                                    // Expanding left segment: [Waveform ⌄] audio/model modal trigger (no divider)
+                                    .when(e_rec > 0.01, |pill| {
+                                        pill.child(
+                                            div()
+                                                .id("rec-audio-dropdown-btn")
+                                                .relative()
+                                                .w(rem(42.0 * e_rec))
+                                                .h(rem(26.0 - 4.0 * e_rec))
+                                                .rounded(rem(8.0 - 1.0 * e_rec))
+                                                .bg(rgba(with_alpha(t.bg_hover, wf_btn_fade)))
+                                                .overflow_hidden()
+                                                .opacity(op_rec)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(rem(3.))
+                                                .on_hover(cx.listener(
+                                                    |this, hovered: &bool, _, cx| {
+                                                        this.animate_fade(
+                                                            "rec-wf-btn",
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                        if *hovered {
+                                                            this.set_toolbar_tooltip_hover(
+                                                                Some("rec-audio-settings"),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.clear_toolbar_tooltip_hover(
+                                                                "rec-audio-settings",
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.dismiss_toolbar_tooltip(
+                                                            "rec-audio-settings",
+                                                            cx,
+                                                        );
+                                                        this.toggle_audio_settings(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(render_live_waveform(
+                                                    self.audio_level,
+                                                    t.success,
+                                                    t.error,
+                                                    self.recording_anim_epoch
+                                                        .elapsed()
+                                                        .as_secs_f32(),
+                                                ))
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_CHEVRON_DOWN)
+                                                        .w(rem(10.))
+                                                        .h(rem(10.))
+                                                        .flex_shrink_0()
+                                                        .text_color(rgba(
+                                                            crate::theme::lerp_rgb(
+                                                                t.text_muted,
+                                                                t.text_secondary,
+                                                                wf_btn_fade,
+                                                            ),
+                                                        )),
+                                                )
+                                                .when(
+                                                    !self.audio_settings_open
+                                                        && show_tt("rec-audio-settings"),
+                                                    |el| {
+                                                        el.child(render_anchored_tooltip(
+                                                            "Audio & Model",
+                                                            None,
+                                                            self.toolbar_tooltip_progress,
+                                                            t,
+                                                        ))
+                                                    },
+                                                ),
+                                        )
+                                    })
+                                    // Play button: full 26x26 (unpadded) when idle; smoothly insets to 22x22 (2px pad, rounded 7) when expanded
+                                    .child(
+                                        div()
+                                            .id("header-play-stop-btn")
+                                            .relative()
+                                            .w(rem(26.0 - 4.0 * e_rec))
+                                            .h(rem(26.0 - 4.0 * e_rec))
+                                            .rounded(rem(8.0 - 1.0 * e_rec))
+                                            .bg(rgba(with_alpha(t.bg_hover, play_btn_fade)))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_hover(cx.listener(
+                                                |this, hovered: &bool, _, cx| {
+                                                    this.animate_fade(
+                                                        "tb-play-stop",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                    if *hovered {
+                                                        this.set_toolbar_tooltip_hover(
+                                                            Some("tb-play-stop"),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.clear_toolbar_tooltip_hover(
+                                                            "tb-play-stop",
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip(
+                                                        "tb-play-stop",
+                                                        cx,
+                                                    );
+                                                    this.toggle_recording(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .data(if is_recording {
+                                                        ICON_STOP
+                                                    } else {
+                                                        ICON_PLAY
+                                                    })
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
+                                                    .text_color(rgba(crate::theme::lerp_rgb(
+                                                        t.text_muted,
+                                                        t.text_secondary,
+                                                        play_btn_fade,
+                                                    ))),
+                                            )
+                                            .when(show_tt("tb-play-stop"), |el| {
+                                                el.child(render_anchored_tooltip(
+                                                    if is_recording {
+                                                        "Stop Transcription"
+                                                    } else {
+                                                        "Start Transcription"
+                                                    },
+                                                    None,
+                                                    self.toolbar_tooltip_progress,
+                                                    t,
+                                                ))
+                                            }),
+                                    ),
                             )
-                            .when(show_tt("tb-play-stop"), |el| {
-                                el.child(render_anchored_tooltip(
-                                    if is_recording {
-                                        "Stop Transcription"
-                                    } else {
-                                        "Start Transcription"
-                                    },
-                                    None,
-                                    self.toolbar_tooltip_progress,
-                                    t,
-                                ))
-                            }),
+                            .when(
+                                self.audio_settings_open || self.fade("rec-modal-fade") > 0.01,
+                                |el| {
+                                    el.child(render_recording_settings_modal(
+                                        &t_copy,
+                                        root.clone(),
+                                        &self.audio_inputs,
+                                        &self.audio_outputs,
+                                        self.selected_input_device.as_deref(),
+                                        self.selected_output_device.as_deref(),
+                                        &self.selected_asr,
+                                        self.fade("rec-modal-fade"),
+                                    ))
+                                },
+                            ),
                     ),
-            )
-            // Right spacer to keep center buttons dead-center
-            .child(div().flex_1().min_w(px(0.)));
+            );
 
         div()
             .id("meeting-canvas-shell")
@@ -3965,34 +4613,25 @@ impl RootView {
             .bg(rgba(t.bg_canvas))
             .flex()
             .flex_col()
-            .child(note_toolbar)
-            // Centered notes canvas + vertically centered right-side Transcript card overlay
+            // Sticky top header: Editable Serif Title + 3-tab toggle + Folder button + Transcript actions
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
                     .w_full()
-                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .bg(rgba(t.bg_canvas))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(rem(32.))
+                    .pt(rem(26.))
+                    .pb(rem(8.))
                     .child(
                         div()
-                            .id("meeting-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
+                            .w_full()
+                            .max_w(rem(self.note_col_width))
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .pl(rem(32.))
-                            .pr(rem(32.0 + 2.0 * note_shift_left))
-                            .pt(rem(30.))
-                            .pb(rem(88.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(rem(self.note_col_width))
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
                                     // Editable Libre Baskerville Serif Title with ShapedLine click-to-cursor & highlight
                                     .child({
                                         let title_str = meeting.title.clone();
@@ -4191,60 +4830,127 @@ impl RootView {
                                         )
                                     })
                             })
-                            // Note body
-                            .child(div().mt(rem(18.)).w_full().min_w(px(0.)).child(
-                                match self.view_mode {
-                                    NoteViewMode::MyNotes => render_block_editor(
-                                        t,
-                                        root.clone(),
-                                        &self.note_doc,
-                                        self.focus_target == FocusTarget::Notes,
-                                        self.caret_visible(),
-                                        &self.fades,
-                                        self.block_text_bounds.clone(),
-                                        self.slash_menu.as_ref(),
-                                    ),
-                                    NoteViewMode::Enhanced => render_enhanced_view(
-                                        t,
-                                        root.clone(),
-                                        &meeting.enhanced_notes,
-                                        &self.enhanced_doc,
-                                        &self.enhanced_from_user,
-                                        &self.enhanced_grounded,
-                                        self.enhanced_text_bounds.clone(),
-                                        self.enhance_session
-                                            .as_ref()
-                                            .is_some_and(|s| s.meeting_id == mid),
-                                        self.enhance_status.as_deref(),
-                                        self.hovered_enhanced_bullet,
-                                    ),
-                                },
-                            )),
+                            // 3-tab bar (Notes | Enhanced | Transcript) + Folder button + inline Transcript actions
+                            .child(view_tab_bar),
                     ),
-                    )
-                    // Vertically centered right-side Transcript card with max height
-                    .when(tr_p > 0.005, |el| {
-                        let slide_right = 16.0 - 20.0 * (1.0 - tr_eased);
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(rem(16.))
-                                .bottom(rem(16.))
-                                .right(rem(slide_right))
-                                .opacity(tr_eased)
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .w(rem(self.transcript_rail_width))
-                                        .h_full()
-                                        .max_h(rem(520.))
-                                        .child(render_transcript_rail(
+            )
+            // Scrollable note/transcript body with scroll-reactive top fade, sticky transcript timestamp & bottom fade
+            .child({
+                let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
+                let scroll_y = (-self.meeting_scroll.offset().y.as_f32()).max(0.0);
+                let top_fade_op = if max_y > 1.0 {
+                    (scroll_y / 28.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let _scroll_vp_top = self.meeting_scroll.bounds().origin.y.as_f32();
+                // Compute scroll-sticky timestamp using scroll-invariant content_y - live scroll_y (ZERO lag):
+                // Each timestamp's true Y relative to scroll viewport is `(content_y - scroll_y) / scale + 11.0`.
+                // When a timestamp scrolls past `pin_rest_rem` (11px), it sticks at 11px.
+                // When the next timestamp reaches 30px below it, it pushes the sticky timestamp smoothly upward.
+                let sticky_ts: Option<(usize, String, bool, f32)> =
+                    if self.view_mode == NoteViewMode::Transcript && !self.transcript_scroll_pending
+                    {
+                        let marks_guard = self.transcript_ts_marks.borrow();
+                        let mut ordered: Vec<(usize, f32, String, bool)> = marks_guard
+                            .iter()
+                            .map(|(&idx, (content_y, ts, mic))| {
+                                (
+                                    idx,
+                                    (*content_y - scroll_y) / scale + 11.0,
+                                    ts.clone(),
+                                    *mic,
+                                )
+                            })
+                            .collect();
+                        ordered.sort_by_key(|(idx, _, _, _)| *idx);
+                        let pin_rest_rem = 11.0_f32;
+                        let ts_push_dist = 30.0_f32;
+                        let mut active: Option<(usize, usize, String, bool)> = None;
+                        for (pos, (idx, ts_rel_y, ts, mic)) in ordered.iter().enumerate() {
+                            if *ts_rel_y <= pin_rest_rem {
+                                active = Some((pos, *idx, ts.clone(), *mic));
+                            } else {
+                                break;
+                            }
+                        }
+                        active.map(|(pos, idx, ts, mic)| {
+                            let pin_y = if let Some((_, next_ts_y, _, _)) = ordered.get(pos + 1) {
+                                (*next_ts_y - ts_push_dist).min(pin_rest_rem)
+                            } else {
+                                pin_rest_rem
+                            };
+                            (idx, ts, mic, pin_y)
+                        })
+                    } else {
+                        None
+                    };
+                let pinned_ts_idx = sticky_ts.as_ref().map(|(idx, _, _, _)| *idx);
+
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("meeting-scroll")
+                            .track_scroll(&self.meeting_scroll)
+                            // Passive notify (no stop_propagation) so native GPUI scroll stays 100% untouched
+                            // while sticky timestamps smoothly slide & top fade updates live on every scroll tick.
+                            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                                this.animate_sticky_ts(cx);
+                                cx.notify();
+                            }))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px(rem(56.))
+                            .pt(rem(12.))
+                            .pb(rem(96.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(rem(self.note_col_width))
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(match self.view_mode {
+                                        NoteViewMode::MyNotes => render_block_editor(
                                             t,
-                                            root,
+                                            root.clone(),
+                                            &self.note_doc,
+                                            self.focus_target == FocusTarget::Notes,
+                                            self.caret_visible(),
+                                            &self.fades,
+                                            self.block_text_bounds.clone(),
+                                            self.slash_menu.as_ref(),
+                                            &self.transcript_search_query,
+                                        ),
+                                        NoteViewMode::Enhanced => render_enhanced_view(
+                                            t,
+                                            root.clone(),
+                                            &meeting.enhanced_notes,
+                                            &self.enhanced_doc,
+                                            &self.enhanced_from_user,
+                                            &self.enhanced_grounded,
+                                            self.enhanced_text_bounds.clone(),
+                                            self.enhance_session
+                                                .as_ref()
+                                                .is_some_and(|s| s.meeting_id == mid),
+                                            self.enhance_status.as_deref(),
+                                            self.hovered_enhanced_bullet,
+                                            &self.transcript_search_query,
+                                        ),
+                                        NoteViewMode::Transcript => render_transcript_page(
+                                            t,
+                                            root.clone(),
                                             &self.segments,
-                                            self.transcript_rail_width,
+                                            &self.selected_segments,
+                                            &self.fades,
                                             is_recording,
                                             if is_recording {
                                                 self.recording_active_channel
@@ -4260,30 +4966,209 @@ impl RootView {
                                             },
                                             self.recording_anim_epoch.elapsed().as_secs_f32(),
                                             self.recording_status.as_deref(),
-                                            &self.transcript_scroll,
-                                            self.transcript_scrollbar_drag.is_some(),
-                                            self.audio_settings_open,
-                                            self.model_picker_open,
-                                            self.transcript_popover_progress,
-                                            &self.selected_asr,
-                                            &self.audio_inputs,
-                                            &self.audio_outputs,
-                                            self.selected_input_device.as_deref(),
-                                            self.selected_output_device.as_deref(),
-                                            &self.fades,
-                                            self.toolbar_tooltip_display.as_deref(),
-                                            self.toolbar_tooltip_progress,
                                             &self.transcript_search_query,
-                                            self.transcript_search_open,
-                                            self.transcript_search_progress,
-                                            self.focus_target == FocusTarget::TranscriptSearch
-                                                && self.caret_visible(),
+                                            self.live_bubble_size,
+                                            &self.live_bubble_target,
+                                            &self.meeting_scroll,
+                                            self.transcript_ts_marks.clone(),
+                                            self.transcript_row_heights.clone(),
+                                            self.note_col_width,
+                                            pinned_ts_idx,
+                                            self.transcript_scroll_pending,
+                                            window,
+                                        ),
+                                    }),
+                            ),
+                    )
+                    // Top downward gradient fade over the note/bubble column only (leaves left timestamp gutter 100% crisp)
+                    .when(top_fade_op > 0.01, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(rem(56.))
+                                .px(rem(56.))
+                                .flex()
+                                .flex_row()
+                                .justify_center()
+                                .opacity(top_fade_op)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(rem(self.note_col_width))
+                                        .h_full()
+                                        .bg(gpui::linear_gradient(
+                                            180.0,
+                                            gpui::linear_color_stop(rgba(t.bg_canvas), 0.0),
+                                            gpui::linear_color_stop(
+                                                rgba(t.bg_canvas & 0xffffff00),
+                                                1.0,
+                                            ),
                                         )),
                                 ),
                         )
-                    }),
-            )
+                    })
+                    // Sticky left-gutter mono timestamp with smooth vertical slide animation
+                    .when_some(sticky_ts, |el, (idx, ts_str, is_mic, pin_y)| {
+                        let prev_idx = self.sticky_ts_last_idx.get();
+                        if prev_idx != Some(idx) {
+                            if let Some(p) = prev_idx {
+                                // Smoothly slide incoming timestamp into 11px from below (scrolling down) or above (scrolling up)
+                                self.sticky_ts_display_y
+                                    .set(if idx > p { 26.0 } else { -4.0 });
+                            } else {
+                                self.sticky_ts_display_y.set(pin_y);
+                            }
+                            self.sticky_ts_last_idx.set(Some(idx));
+                        }
+                        self.sticky_ts_target_y.set(pin_y);
+                        let animated_y = self.sticky_ts_display_y.get();
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(rem(animated_y))
+                                .px(rem(56.))
+                                .flex()
+                                .flex_row()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .max_w(rem(self.note_col_width))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(rem(-48.))
+                                                .top_0()
+                                                .w(rem(40.))
+                                                .text_right()
+                                                .font_family(FONT_MONO)
+                                                .text_size(rem(11.5))
+                                                .line_height(rem(14.))
+                                                .text_color(rgba(if is_mic {
+                                                    t.accent_text_muted
+                                                } else {
+                                                    t.text_faint
+                                                }))
+                                                .child(ts_str),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Subtle bottom upward gradient fade for scroll polish
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(rem(40.))
+                            .bg(gpui::linear_gradient(
+                                0.0,
+                                gpui::linear_color_stop(rgba(t.bg_canvas), 0.0),
+                                gpui::linear_color_stop(rgba(t.bg_canvas & 0xffffff00), 1.0),
+                            )),
+                    )
+                    // Floating bottom selection pill when 1+ transcript bubbles are selected
+                    .when(
+                        self.view_mode == NoteViewMode::Transcript
+                            && self.fade("tr-sel-pill") > 0.005,
+                        |el| {
+                            el.child(render_transcript_selection_pill(
+                                t,
+                                root.clone(),
+                                self.fade("tr-sel-pill"),
+                                &self.fades,
+                            ))
+                        },
+                    )
+            })
             .into_any_element()
+    }
+
+    fn clear_tr_sel_pill_hovers(&mut self) {
+        for k in ["tr-sel-copy", "tr-sel-del", "tr-sel-clear"] {
+            self.fades.remove(k);
+            self.fade_targets.remove(k);
+        }
+    }
+
+    pub fn toggle_segment_selected(&mut self, seg_id: i64, cx: &mut Context<Self>) {
+        let was_empty = self.selected_segments.is_empty();
+        let now_selected = if self.selected_segments.contains(&seg_id) {
+            self.selected_segments.remove(&seg_id);
+            false
+        } else {
+            self.selected_segments.insert(seg_id);
+            true
+        };
+        if was_empty && !self.selected_segments.is_empty() {
+            self.clear_tr_sel_pill_hovers();
+        }
+        if self.selected_segments.is_empty() {
+            self.clear_tr_sel_pill_hovers();
+        }
+        let key = format!("tr-chk-val-{seg_id}");
+        self.fades
+            .entry(key.clone())
+            .or_insert(if now_selected { 0.0 } else { 1.0 });
+        self.animate_fade(&key, if now_selected { 1.0 } else { 0.0 }, cx);
+        cx.notify();
+    }
+
+    pub fn copy_selected_segments(&mut self, cx: &mut Context<Self>) {
+        if self.selected_segments.is_empty() {
+            return;
+        }
+        let text = self
+            .segments
+            .iter()
+            .filter(|s| self.selected_segments.contains(&s.id))
+            .map(|s| format!("{}: {}", s.channel.label(), s.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        self.clear_selected_segments(cx);
+    }
+
+    pub fn delete_selected_segments(&mut self, cx: &mut Context<Self>) {
+        if self.selected_segments.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = self.selected_segments.iter().copied().collect();
+        self.store.delete_segments(&ids);
+        self.segments.retain(|s| !self.selected_segments.contains(&s.id));
+        self.selected_segments.clear();
+        self.clear_tr_sel_pill_hovers();
+        self.clear_fades_with_prefix("tr-bub-");
+        self.clear_fades_with_prefix("tr-gut-");
+        self.clear_fades_with_prefix("tr-chk-");
+        self.transcript_ts_marks.borrow_mut().clear();
+        self.transcript_row_heights.borrow_mut().clear();
+        self.sticky_ts_last_idx.set(None);
+        self.sticky_ts_display_y.set(11.0);
+        self.refresh_enhanced_caches();
+        cx.notify();
+    }
+
+    pub fn clear_selected_segments(&mut self, cx: &mut Context<Self>) {
+        self.clear_tr_sel_pill_hovers();
+        if self.selected_segments.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = self.selected_segments.drain().collect();
+        for id in ids {
+            let key = format!("tr-chk-val-{id}");
+            self.animate_fade(&key, 0.0, cx);
+        }
+        cx.notify();
     }
 
     /// Enhanced template dropdown anchored right below the Enhanced segment of the toggle.
@@ -4409,69 +5294,76 @@ impl RootView {
 
     /// Folder picker styled identically to Peeklet's `dropdown.rs`
     /// (`bg_canvas`, `border_subtle`, `rounded(10)`, `shadow_lg`, `ENTRY_HEIGHT`, `rounded(8)` items).
+    /// Lists every Space (assigns note to Space root) and its Folders indented beneath it.
     fn render_folder_picker(
         &self,
         t: &Theme,
         meeting_id: i64,
         current_space_id: i64,
+        current_folder_id: Option<i64>,
+        fade: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t_copy = *t;
-        deferred(
-            div()
-                .id("folder-picker-menu")
-                .occlude()
-                .absolute()
-                .top(rem(34.))
-                .left_0()
-                .w(rem(200.))
-                .px(rem(PANEL_PADDING_X))
-                .py(rem(PANEL_PADDING_Y))
-                .gap(rem(2.))
-                .rounded(rem(10.))
-                .bg(rgba(t.bg_canvas))
-                .border_1()
-                .border_color(rgba(t.border_color))
-                .shadow(vec![t.shadow_lg()])
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .id("fp-none")
-                        .h(rem(ENTRY_HEIGHT))
-                        .px(rem(6.))
-                        .rounded(rem(8.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(t.bg_hover)))
-                        .flex()
-                        .items_center()
-                        .text_sm()
-                        .font_weight(WEIGHT_MEDIUM)
-                        .text_color(rgba(t.text_muted))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.store
-                                    .update_meeting_folder(meeting_id, current_space_id, None);
-                                this.meetings = this.store.meetings();
-                                this.folder_picker_open = false;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child("No folder (Space root)"),
-                )
-                .children(self.folders.iter().map(|f| {
-                    let fid = f.id;
-                    let sid = f.space_id;
-                    let col = t_copy.tag_color(f.color).fg;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for sp in &self.spaces {
+            let sid = sp.id;
+            let sp_col = t_copy.tag_color(sp.color).fg;
+            let is_space_active = current_folder_id.is_none() && current_space_id == sid;
+            rows.push(
+                div()
+                    .id(format!("fp-space-{sid}"))
+                    .h(rem(ENTRY_HEIGHT))
+                    .px(rem(6.))
+                    .rounded(rem(8.))
+                    .cursor_pointer()
+                    .when(is_space_active, |el| el.bg(rgba(t_copy.bg_active)))
+                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(7.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.store.update_meeting_folder(meeting_id, sid, None);
+                            this.meetings = this.store.meetings();
+                            this.folder_picker_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icon_by_name(&sp.icon))
+                            .w(rem(13.))
+                            .h(rem(13.))
+                            .flex_shrink_0()
+                            .text_color(rgba(sp_col)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .text_color(rgba(t_copy.text_primary))
+                            .truncate()
+                            .child(sp.name.clone()),
+                    )
+                    .into_any_element(),
+            );
+            for f in self.folders.iter().filter(|f| f.space_id == sid) {
+                let fid = f.id;
+                let col = t_copy.tag_color(f.color).fg;
+                let is_folder_active = current_folder_id == Some(fid);
+                rows.push(
                     div()
                         .id(format!("fp-folder-{fid}"))
                         .h(rem(ENTRY_HEIGHT))
-                        .px(rem(6.))
+                        .pl(rem(20.))
+                        .pr(rem(6.))
                         .rounded(rem(8.))
                         .cursor_pointer()
+                        .when(is_folder_active, |el| el.bg(rgba(t_copy.bg_active)))
                         .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                         .flex()
                         .flex_row()
@@ -4492,6 +5384,7 @@ impl RootView {
                                 .data(icon_by_name(&f.icon))
                                 .w(rem(13.))
                                 .h(rem(13.))
+                                .flex_shrink_0()
                                 .text_color(rgba(col)),
                         )
                         .child(
@@ -4499,9 +5392,35 @@ impl RootView {
                                 .text_sm()
                                 .font_weight(WEIGHT_MEDIUM)
                                 .text_color(rgba(t_copy.text_primary))
+                                .truncate()
                                 .child(f.name.clone()),
                         )
-                })),
+                        .into_any_element(),
+                );
+            }
+        }
+
+        deferred(
+            div()
+                .id("folder-picker-menu")
+                .occlude()
+                .absolute()
+                .top(rem(34.))
+                .left_0()
+                .w(rem(208.))
+                .px(rem(PANEL_PADDING_X))
+                .py(rem(PANEL_PADDING_Y))
+                .gap(rem(2.))
+                .rounded(rem(10.))
+                .bg(rgba(t.bg_canvas))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .shadow(vec![t.shadow_lg()])
+                .opacity(fade.clamp(0.0, 1.0))
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(rows),
         )
         .with_priority(950)
         .into_any_element()
@@ -4547,6 +5466,43 @@ impl Render for RootView {
             self.animate_fade("col-icon-picker", icon_picker_target, cx);
         }
         let icon_picker_progress = self.fade("col-icon-picker");
+
+        // Smooth fade-in / fade-out for Folder picker modal & Recording settings modal
+        let fp_target = if self.folder_picker_open { 1.0 } else { 0.0 };
+        let cur_fp_target = self
+            .fade_targets
+            .get("folder-picker-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("folder-picker-fade"));
+        if (cur_fp_target - fp_target).abs() > 0.001 {
+            self.animate_fade("folder-picker-fade", fp_target, cx);
+        }
+
+        let rm_target = if self.audio_settings_open { 1.0 } else { 0.0 };
+        let cur_rm_target = self
+            .fade_targets
+            .get("rec-modal-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("rec-modal-fade"));
+        if (cur_rm_target - rm_target).abs() > 0.001 {
+            self.animate_fade("rec-modal-fade", rm_target, cx);
+        }
+
+        // Smooth fade + slide for bottom transcript multi-select action pill
+        let tr_sel_target =
+            if self.view_mode == NoteViewMode::Transcript && !self.selected_segments.is_empty() {
+                1.0
+            } else {
+                0.0
+            };
+        let cur_tr_sel_target = self
+            .fade_targets
+            .get("tr-sel-pill")
+            .copied()
+            .unwrap_or_else(|| self.fade("tr-sel-pill"));
+        if (cur_tr_sel_target - tr_sel_target).abs() > 0.001 {
+            self.animate_fade("tr-sel-pill", tr_sel_target, cx);
+        }
 
         let main_content: AnyElement = match active_target {
             Some(TabTarget::Home) | None => render_collection_page(
@@ -4935,6 +5891,14 @@ impl Render for RootView {
                     modal,
                     &self.spaces,
                     self.caret_visible(),
+                    &self.fades,
+                ))
+            })
+            .when_some(self.delete_modal.as_ref(), |el, modal| {
+                el.child(render_delete_confirm_modal(
+                    &t,
+                    root.clone(),
+                    modal,
                     &self.fades,
                 ))
             })

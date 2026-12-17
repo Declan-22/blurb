@@ -20,6 +20,13 @@ impl SpeakerChannel {
         }
     }
 
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Mic => "Me",
+            Self::Desktop => "Others",
+        }
+    }
+
     pub fn from_str(s: &str) -> Self {
         match s {
             "mic" => Self::Mic,
@@ -427,6 +434,16 @@ impl Store {
             .execute("DELETE FROM folders WHERE id = ?1", rusqlite::params![id]);
     }
 
+    pub fn delete_meeting(&self, id: i64) {
+        let _ = self.conn.execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            rusqlite::params![id],
+        );
+        let _ = self
+            .conn
+            .execute("DELETE FROM meetings WHERE id = ?1", rusqlite::params![id]);
+    }
+
     // ---------- Meetings ----------
 
     pub fn meetings(&self) -> Vec<MeetingRecord> {
@@ -552,6 +569,15 @@ impl Store {
             rusqlite::params![meeting_id, channel.as_str(), speaker_label, start_ms, text],
         );
         self.conn.last_insert_rowid()
+    }
+
+    pub fn delete_segments(&self, ids: &[i64]) {
+        for &id in ids {
+            let _ = self.conn.execute(
+                "DELETE FROM transcript_segments WHERE id = ?1",
+                rusqlite::params![id],
+            );
+        }
     }
 
     // ---------- Tabs ----------

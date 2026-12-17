@@ -792,6 +792,7 @@ pub fn render_block_editor(
     fades: &HashMap<String, f32>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     slash_menu: Option<&SlashMenuState>,
+    search_query: &str,
 ) -> AnyElement {
     let t_copy = *t;
 
@@ -815,6 +816,7 @@ pub fn render_block_editor(
                 block.kind.heading_level(),
                 matches!(block.kind, BlockKind::Checklist { checked: true }),
                 false,
+                search_query,
                 &t_copy,
             );
             // Record `(origin_x, top_y, bottom_y)` for pixel-accurate hit-testing even when
@@ -1162,6 +1164,30 @@ fn render_slash_menu(
     .into_any_element()
 }
 
+fn find_ascii_ci_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let q = query.trim();
+    if q.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let hay = text.to_ascii_lowercase();
+    let needle = q.to_ascii_lowercase();
+    if hay.len() != text.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(pos) = hay[start..].find(&needle) {
+        let s = start + pos;
+        let e = s + needle.len();
+        if text.is_char_boundary(s) && text.is_char_boundary(e) {
+            out.push(s..e);
+        }
+        start = e;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_block_text(
     text: &str,
     bold_ranges: &[std::ops::Range<usize>],
@@ -1171,6 +1197,7 @@ fn render_block_text(
     heading_level: u8,
     is_checked: bool,
     is_muted: bool,
+    search_query: &str,
     t: &Theme,
 ) -> AnyElement {
     let (font_size_px, line_h_px, caret_h_px, weight) = match heading_level {
@@ -1220,12 +1247,27 @@ fn render_block_text(
 
             let valid_sel = sel_bytes.filter(|&(s, e)| s < e && e <= display_text.len());
             let has_bold = !bold_ranges.is_empty() && heading_level == 0;
+            let search_ranges = if !search_query.is_empty() && !text.is_empty() {
+                find_ascii_ci_ranges(&display_text, search_query)
+            } else {
+                Vec::new()
+            };
+            let has_search = !search_ranges.is_empty();
 
-            let text_content: AnyElement = if valid_sel.is_some() || has_bold {
-                // Build sorted, non-overlapping highlight intervals combining bold + selection
-                let mut bounds = Vec::with_capacity(bold_ranges.len() * 2 + 2);
+            let text_content: AnyElement = if valid_sel.is_some() || has_bold || has_search {
+                // Build sorted, non-overlapping highlight intervals combining bold + selection + find matches
+                let mut bounds =
+                    Vec::with_capacity(bold_ranges.len() * 2 + search_ranges.len() * 2 + 2);
                 if has_bold {
                     for r in bold_ranges {
+                        if r.start < r.end && r.end <= display_text.len() {
+                            bounds.push(r.start);
+                            bounds.push(r.end);
+                        }
+                    }
+                }
+                if has_search {
+                    for r in &search_ranges {
                         if r.start < r.end && r.end <= display_text.len() {
                             bounds.push(r.start);
                             bounds.push(r.end);
@@ -1247,14 +1289,16 @@ fn render_block_text(
                     }
                     let in_bold = has_bold && bold_ranges.iter().any(|r| r.start <= a && b <= r.end);
                     let in_sel = valid_sel.is_some_and(|(s, e)| s <= a && b <= e);
-                    if in_bold || in_sel {
+                    let in_search =
+                        has_search && search_ranges.iter().any(|r| r.start <= a && b <= r.end);
+                    if in_bold || in_sel || in_search {
                         let style = HighlightStyle {
                             font_weight: if in_bold {
                                 Some(FontWeight::SEMIBOLD)
                             } else {
                                 None
                             },
-                            background_color: if in_sel {
+                            background_color: if in_sel || in_search {
                                 Some(rgba(sel_color).into())
                             } else {
                                 None
@@ -1417,6 +1461,7 @@ pub fn render_enhanced_view(
     is_enhancing: bool,
     status_text: Option<&str>,
     hovered_bullet: Option<usize>,
+    search_query: &str,
 ) -> AnyElement {
     let t_copy = *t;
 
@@ -1556,6 +1601,66 @@ pub fn render_enhanced_view(
                     let is_checked = matches!(b.kind, BlockKind::Checklist { checked: true });
                     let bounds_ref = enhanced_bounds.clone();
 
+                    let is_ai_muted = !enhanced_from_user.get(idx).copied().unwrap_or(false);
+                    let math_text_color = if is_checked {
+                        t_copy.text_muted
+                    } else if is_ai_muted {
+                        t_copy.text_secondary
+                    } else {
+                        t_copy.text_primary
+                    };
+                    let body_el: AnyElement = if b.kind == BlockKind::Paragraph {
+                        if let Some(latex) = super::math_render::extract_pure_display_math(&b.text) {
+                            super::math_render::render_display_math(latex, math_text_color, &t_copy)
+                        } else if super::math_render::contains_math(&b.text) {
+                            super::math_render::render_text_with_math(
+                                &b.text,
+                                &b.bold_ranges,
+                                heading_level,
+                                is_checked,
+                                math_text_color,
+                                search_query,
+                                &t_copy,
+                            )
+                        } else {
+                            render_block_text(
+                                &b.text,
+                                &b.bold_ranges,
+                                None,
+                                sel_cols,
+                                false,
+                                heading_level,
+                                is_checked,
+                                is_ai_muted,
+                                search_query,
+                                &t_copy,
+                            )
+                        }
+                    } else if super::math_render::contains_math(&b.text) {
+                        super::math_render::render_text_with_math(
+                            &b.text,
+                            &b.bold_ranges,
+                            heading_level,
+                            is_checked,
+                            math_text_color,
+                            search_query,
+                            &t_copy,
+                        )
+                    } else {
+                        render_block_text(
+                            &b.text,
+                            &b.bold_ranges,
+                            None,
+                            sel_cols,
+                            false,
+                            heading_level,
+                            is_checked,
+                            is_ai_muted,
+                            search_query,
+                            &t_copy,
+                        )
+                    };
+
                     let text_el = div()
                         .relative()
                         .flex_1()
@@ -1578,17 +1683,7 @@ pub fn render_enhanced_view(
                             .absolute()
                             .inset_0(),
                         )
-                        .child(render_block_text(
-                            &b.text,
-                            &b.bold_ranges,
-                            None,
-                            sel_cols,
-                            false,
-                            heading_level,
-                            is_checked,
-                            !enhanced_from_user.get(idx).copied().unwrap_or(false),
-                            &t_copy,
-                        ));
+                        .child(body_el);
 
                     let root_down = root.clone();
                     let on_down = move |ev: &gpui::MouseDownEvent,

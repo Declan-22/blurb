@@ -12,8 +12,8 @@ use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
-    ICON_CPU, ICON_FOLDER_ADD, ICON_HOME, ICON_MORE_HORIZONTAL, ICON_PLUS, ICON_RENAME, ICON_TRASH,
-    icon_by_name,
+    ICON_CPU, ICON_FOLDER_ADD, ICON_HOME, ICON_MORE_HORIZONTAL, ICON_PLUS, ICON_RENAME,
+    ICON_SPEAKERS, ICON_TRASH, icon_by_name,
 };
 use crate::persist::{FolderRecord, SpaceRecord, TabTarget};
 use crate::theme::{FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
@@ -97,6 +97,24 @@ pub fn render_sidebar(
                         let root = root.clone();
                         move |cx| {
                             let _ = root.update(cx, |r, cx| r.open_or_focus(TabTarget::Models, cx));
+                        }
+                    },
+                ))
+                .child(render_nav_row(
+                    "nav-speakers",
+                    "sb-nav-speakers",
+                    "Speakers",
+                    ICON_SPEAKERS,
+                    t.text_secondary,
+                    active_target == Some(TabTarget::Speakers),
+                    fades.get("sb-nav-speakers").copied().unwrap_or(0.0),
+                    t,
+                    root.clone(),
+                    {
+                        let root = root.clone();
+                        move |cx| {
+                            let _ =
+                                root.update(cx, |r, cx| r.open_or_focus(TabTarget::Speakers, cx));
                         }
                     },
                 )),

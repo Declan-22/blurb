@@ -2,6 +2,17 @@
 // Stored as 0xRRGGBBAA u32 values; convert at the use site with `gpui::rgba(...)`.
 
 pub const TAG_COLOR_COUNT: usize = 20;
+pub const SPEAKER_ACCENT_COUNT: usize = 11;
+
+/// Theme-aware accent color group for speaker speech bubbles, badges, and pills.
+#[derive(Clone, Copy, Debug)]
+pub struct SpeakerAccent {
+    pub name: &'static str,
+    pub bg: u32,
+    pub border: u32,
+    pub text: u32,
+    pub text_muted: u32,
+}
 
 /// Theme-aware color triple for Space/Folder icons & badges.
 #[derive(Clone, Copy, Debug)]
@@ -51,24 +62,27 @@ pub struct Palette {
 
     // 20 Space/Folder tag colors (2 rows of 10: bg, border, text/icon fg)
     pub tag_colors: [TagColor; TAG_COLOR_COUNT],
+
+    // 5 Botanical Speaker Accent groups (Light Iris, June Bud, Seashell Blush, Cerulean Sky, Petal Rose)
+    pub speaker_accents: [SpeakerAccent; SPEAKER_ACCENT_COUNT],
 }
 
 // ========================================
-// LIGHT — "Warm Paper Light"
+// LIGHT — "Milky Off-White" (Clean Milk + Venice #8894B7)
 // ========================================
 pub const LIGHT: Palette = {
-    const N1: u32 = 0xf2f2efff; // sunken
-    const N2: u32 = 0xf9f8f6ff; // canvas
-    const N3: u32 = 0xfdfdfcff; // elevated
-    const N4: u32 = 0xeeede9ff; // hover
-    const N5: u32 = 0xe5e4e0ff; // active
-    const N6: u32 = 0xe6e5e1ff; // border_subtle
-    const N7: u32 = 0xdad9d5ff; // border_color
-    const N8: u32 = 0xc4c2bdff; // border_strong
-    const N9: u32 = 0xa6a5a0ff; // text_faint
-    const N10: u32 = 0x868581ff; // text_muted
-    const N11: u32 = 0x686764ff; // text_secondary
-    const N12: u32 = 0x201f1cff; // text_primary
+    const N1: u32 = 0xF3F2EFff; // sunken (soft milk sidebar)
+    const N2: u32 = 0xFAF9F7ff; // canvas (crisp barely-warm milky white)
+    const N3: u32 = 0xFDFDFCff; // elevated (clean porcelain)
+    const N4: u32 = 0xEFEEEAff; // hover
+    const N5: u32 = 0xE7E6E2ff; // active
+    const N6: u32 = 0xE8E7E3ff; // border_subtle
+    const N7: u32 = 0xDCDBD6ff; // border_color
+    const N8: u32 = 0xC7C6C1ff; // border_strong
+    const N9: u32 = 0xA6A5A0ff; // text_faint
+    const N10: u32 = 0x858480ff; // text_muted
+    const N11: u32 = 0x656460ff; // text_secondary
+    const N12: u32 = 0x1F1E1Cff; // text_primary
 
     Palette {
         bg_sunken: N1,
@@ -76,7 +90,7 @@ pub const LIGHT: Palette = {
         bg_elevated: N3,
         bg_hover: N4,
         bg_active: N5,
-        bg_active_hover: 0xd4d3ceff, // clearly darker warm step below N5 in light mode
+        bg_active_hover: 0xDCDBD6ff, // clean step below N5
 
         border_subtle: N6,
         border_color: N7,
@@ -87,19 +101,19 @@ pub const LIGHT: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0xFCEB53ff,            // #fceb53 warm yellow accent
-        accent_bg: 0xFFF6B0ff,         // bright sunny yellow bubble/button bg (no opacity)
-        accent_border: 0xEDE085ff,     // subtle 1-step border around accent_bg
-        accent_text: 0xA38200ff,       // saturated golden-yellow text on accent_bg
-        accent_text_muted: 0xCBB038ff, // softer golden-yellow text on bg_canvas (timestamps, etc.)
-        selection: 0xFCEB5388,         // yellow highlighter selection
+        accent: 0x8894B7ff,            // #8894B7 Venice app-wide accent
+        accent_bg: 0xD4DCF0ff,         // rich dusty Venice fill (Mic bubbles, active pills)
+        accent_border: 0xAAB6DCff,     // crisp 1-step Venice border
+        accent_text: 0x2C3659ff,       // deep slate-indigo ink on accent_bg
+        accent_text_muted: 0x5F6B94ff, // muted Venice text on canvas (timestamps, "Me" header)
+        selection: 0x8894B744,         // soft Venice selection highlight
 
-        success: 0x5d8758ff,
-        warning: 0xb58531ff,
-        error: 0xb95954ff,
+        success: 0x505A42ff,           // Deep Olive
+        warning: 0xB88228ff,           // Warm Ochre
+        error: 0xA34843ff,             // Earthy Terracotta Red
 
-        shadow: 0x00000014,
-        shadow_subtle: 0x0000000a,
+        shadow: 0x241E1418,
+        shadow_subtle: 0x241E140c,
 
         tag_colors: [
             // Row 1 (0..10): Neutrals & Warm
@@ -145,25 +159,117 @@ pub const LIGHT: Palette = {
             // 19: Pink (#DD88C1)
             TagColor { bg: 0xf9ebf4ff, border: 0xefd7e6ff, fg: 0xdd88c1ff },
         ],
+
+        // 11 Deep Editorial Speaker Bubble Color Groups (inspired by Deep Olive, Lavender, Venice, Shine, Cream)
+        speaker_accents: [
+            // 0: Deep Olive (#505A42)
+            SpeakerAccent {
+                name: "Deep Olive",
+                bg: 0xCFD6C2ff,
+                border: 0xB2BC9Fff,
+                text: 0x323A28ff,
+                text_muted: 0x576347ff,
+            },
+            // 1: Dusty Lavender (#C8BBD6)
+            SpeakerAccent {
+                name: "Lavender",
+                bg: 0xD8CEE4ff,
+                border: 0xBFAFD1ff,
+                text: 0x423257ff,
+                text_muted: 0x6B5885ff,
+            },
+            // 2: Terracotta Clay
+            SpeakerAccent {
+                name: "Terracotta",
+                bg: 0xE8CCC2ff,
+                border: 0xD4AD9Fff,
+                text: 0x662B1Dff,
+                text_muted: 0x914F3Eff,
+            },
+            // 3: Slate Cerulean
+            SpeakerAccent {
+                name: "Slate Blue",
+                bg: 0xC7D9E6ff,
+                border: 0xA6C1D4ff,
+                text: 0x1F435Eff,
+                text_muted: 0x496E8Aff,
+            },
+            // 4: Shine Ochre (#F5C74D)
+            SpeakerAccent {
+                name: "Shine Ochre",
+                bg: 0xF0DFB4ff,
+                border: 0xDEC587ff,
+                text: 0x5E4309ff,
+                text_muted: 0x8A6A24ff,
+            },
+            // 5: Dusty Rose
+            SpeakerAccent {
+                name: "Dusty Rose",
+                bg: 0xE8CBD5ff,
+                border: 0xD4ACBAff,
+                text: 0x63253Bff,
+                text_muted: 0x8F4B63ff,
+            },
+            // 6: Pine Eucalyptus
+            SpeakerAccent {
+                name: "Eucalyptus",
+                bg: 0xC5DCD2ff,
+                border: 0xA3C4B6ff,
+                text: 0x1D4738ff,
+                text_muted: 0x447362ff,
+            },
+            // 7: Warm Apricot
+            SpeakerAccent {
+                name: "Apricot",
+                bg: 0xEED5BEff,
+                border: 0xDBB999ff,
+                text: 0x663A14ff,
+                text_muted: 0x916136ff,
+            },
+            // 8: Deep Seafoam
+            SpeakerAccent {
+                name: "Seafoam",
+                bg: 0xC4DBDFff,
+                border: 0xA1C3C9ff,
+                text: 0x1B464Fff,
+                text_muted: 0x44717Aff,
+            },
+            // 9: Plum Orchid
+            SpeakerAccent {
+                name: "Plum Orchid",
+                bg: 0xE0C8DFff,
+                border: 0xCAA7C8ff,
+                text: 0x542352ff,
+                text_muted: 0x7E487Cff,
+            },
+            // 10: Moss Sage
+            SpeakerAccent {
+                name: "Moss Sage",
+                bg: 0xD6DEC0ff,
+                border: 0xBCC79Dff,
+                text: 0x3D4A1Eff,
+                text_muted: 0x64753Eff,
+            },
+        ],
     }
 };
 
 // ========================================
-// DARK — "Warm Paper Dark"
+// DARK — "Warm Paper Dark" (Venice #8894B7 + Deep Editorial Tones)
 // ========================================
 pub const DARK: Palette = {
-    const N1: u32 = 0x212121ff; // sunken
-    const N2: u32 = 0x292929ff; // canvas
-    const N3: u32 = 0x2F2F2Fff; // elevated
-    const N4: u32 = 0x373737ff; // hover
-    const N5: u32 = 0x2A2A2Aff; // active
-    const N6: u32 = 0x3D3D3Cff; // border_subtle
-    const N7: u32 = 0x454544ff; // border_color
-    const N8: u32 = 0x4C4C4Bff; // border_strong
-    const N9: u32 = 0x605f5bff; // text_faint
-    const N10: u32 = 0x7d7c78ff; // text_muted
-    const N11: u32 = 0x9e9d99ff; // text_secondary
-    const N12: u32 = 0xe2e1ddff; // text_primary
+    const N1: u32 = 0x201F1Dff; // sunken
+    const N2: u32 = 0x282724ff; // canvas
+    const N3: u32 = 0x302F2Bff; // elevated
+    const N4: u32 = 0x393733ff; // hover
+    const N5: u32 = 0x2B2A27ff; // active
+    const N6: u32 = 0x3D3B37ff; // border_subtle
+    const N7: u32 = 0x474540ff; // border_color
+    const N8: u32 = 0x54514Bff; // border_strong
+    const N9: u32 = 0x66635Cff; // text_faint
+    const N10: u32 = 0x858178ff; // text_muted
+    const N11: u32 = 0xA8A399ff; // text_secondary
+    const N12: u32 = 0xE8E3D9ff; // text_primary (warm cream ink)
 
     Palette {
         bg_sunken: N1,
@@ -171,7 +277,7 @@ pub const DARK: Palette = {
         bg_elevated: N3,
         bg_hover: N4,
         bg_active: N5,
-        bg_active_hover: 0x373737ff, // clearly brighter warm step above N5 in dark mode
+        bg_active_hover: 0x3A3834ff,
 
         border_subtle: N6,
         border_color: N7,
@@ -182,16 +288,16 @@ pub const DARK: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0xFCEB53ff,            // #fceb53 warm yellow accent
-        accent_bg: 0x5E541Eff,         // brighter saturated warm yellow bubble bg on dark canvas
-        accent_border: 0x786B27ff,     // subtle 1-step border around accent_bg on dark canvas
-        accent_text: 0xFFF176ff,       // brighter luminous yellow text on accent_bg
-        accent_text_muted: 0xB8A846ff, // mid-tone warm yellow text on bg_canvas (timestamps, etc.)
-        selection: 0xFCEB5355,         // dark-mode yellow highlighter selection
+        accent: 0x8894B7ff,            // #8894B7 Venice app-wide accent
+        accent_bg: 0x353D54ff,         // deep rich Venice bubble/pill bg
+        accent_border: 0x535F82ff,     // crisp 1-step Venice border
+        accent_text: 0xD8E0F8ff,       // luminous pale Venice text on accent_bg
+        accent_text_muted: 0x9BA7CCff, // muted Venice text on canvas (timestamps, "Me" header)
+        selection: 0x8894B755,         // Venice selection highlight
 
-        success: 0x86b281ff,
-        warning: 0xd7a85bff,
-        error: 0xdf7f78ff,
+        success: 0x8FA378ff,
+        warning: 0xD9AF5Bff,
+        error: 0xD97D77ff,
 
         shadow: 0x00000048,
         shadow_subtle: 0x00000028,
@@ -239,6 +345,97 @@ pub const DARK: Palette = {
             TagColor { bg: 0x2d2436ff, border: 0x3d3149ff, fg: 0xba9ad6ff },
             // 19: Pink
             TagColor { bg: 0x362230ff, border: 0x482e40ff, fg: 0xe89dcfff },
+        ],
+
+        speaker_accents: [
+            // 0: Deep Olive (#505A42)
+            SpeakerAccent {
+                name: "Deep Olive",
+                bg: 0x353D2Cff,
+                border: 0x4E5941ff,
+                text: 0xDCE6CCff,
+                text_muted: 0xA3B38Fff,
+            },
+            // 1: Dusty Lavender (#C8BBD6)
+            SpeakerAccent {
+                name: "Lavender",
+                bg: 0x3E344Aff,
+                border: 0x5B4D6Eff,
+                text: 0xE3D7F2ff,
+                text_muted: 0xB3A0CCff,
+            },
+            // 2: Terracotta Clay
+            SpeakerAccent {
+                name: "Terracotta",
+                bg: 0x4A2E26ff,
+                border: 0x6B4337ff,
+                text: 0xF5D2C6ff,
+                text_muted: 0xC79889ff,
+            },
+            // 3: Slate Cerulean
+            SpeakerAccent {
+                name: "Slate Blue",
+                bg: 0x263A4Aff,
+                border: 0x38556Eff,
+                text: 0xCCE2F2ff,
+                text_muted: 0x8FB2CCff,
+            },
+            // 4: Shine Ochre (#F5C74D)
+            SpeakerAccent {
+                name: "Shine Ochre",
+                bg: 0x473B20ff,
+                border: 0x695730ff,
+                text: 0xF7E4B2ff,
+                text_muted: 0xC9B277ff,
+            },
+            // 5: Dusty Rose
+            SpeakerAccent {
+                name: "Dusty Rose",
+                bg: 0x4A2B37ff,
+                border: 0x6B3F50ff,
+                text: 0xF5CEDCff,
+                text_muted: 0xC793A6ff,
+            },
+            // 6: Pine Eucalyptus
+            SpeakerAccent {
+                name: "Eucalyptus",
+                bg: 0x243D33ff,
+                border: 0x365C4Dff,
+                text: 0xC8E8DBff,
+                text_muted: 0x8CB8A6ff,
+            },
+            // 7: Warm Apricot
+            SpeakerAccent {
+                name: "Apricot",
+                bg: 0x4A3624ff,
+                border: 0x6B4F35ff,
+                text: 0xF5DEC4ff,
+                text_muted: 0xC7A887ff,
+            },
+            // 8: Deep Seafoam
+            SpeakerAccent {
+                name: "Seafoam",
+                bg: 0x223B40ff,
+                border: 0x335961ff,
+                text: 0xC6E5EBff,
+                text_muted: 0x8AB4BDff,
+            },
+            // 9: Plum Orchid
+            SpeakerAccent {
+                name: "Plum Orchid",
+                bg: 0x452B44ff,
+                border: 0x664065ff,
+                text: 0xEED0EDff,
+                text_muted: 0xC295C0ff,
+            },
+            // 10: Moss Sage
+            SpeakerAccent {
+                name: "Moss Sage",
+                bg: 0x383E24ff,
+                border: 0x525C36ff,
+                text: 0xE2EBC5ff,
+                text_muted: 0xABB888ff,
+            },
         ],
     }
 };

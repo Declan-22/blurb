@@ -19,7 +19,10 @@ use transcribe_cpp::{Model, RunOptions, Session};
 static ASR_BACKENDS_INIT: OnceLock<()> = OnceLock::new();
 
 use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
-use crate::persist::SpeakerChannel;
+use crate::diarize::{
+    MeetingDiarizer, SAMPLE_RATE as DIARIZE_SR, SpeakerEmbedder, SpeakerSegmenter,
+};
+use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 
 #[derive(Clone, Debug)]
 pub enum TranscriptEvent {
@@ -31,8 +34,18 @@ pub enum TranscriptEvent {
     },
     Segment {
         channel: SpeakerChannel,
+        speaker_id: Option<i64>,
+        speaker_label: Option<String>,
+        speaker_color: Option<u32>,
         start_ms: i64,
         text: String,
+    },
+    AutoCreatedSpeaker {
+        name: String,
+        color_idx: u32,
+        embeddings: Vec<Vec<f32>>,
+        sample_count: i64,
+        clips: Vec<Vec<f32>>,
     },
     Error(String),
     Stopped,
@@ -50,6 +63,9 @@ impl RecordingSession {
     pub fn start(
         meeting_id: i64,
         model_path: PathBuf,
+        diarize_model_path: Option<PathBuf>,
+        seg_model_path: Option<PathBuf>,
+        saved_speakers: Vec<SpeakerProfileRecord>,
         input_device: Option<String>,
         output_device: Option<String>,
         base_offset_ms: i64,
@@ -64,7 +80,10 @@ impl RecordingSession {
         let levels_bg = levels.clone();
         let transcribing_bg = transcribing_ch.clone();
 
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new()
+            .name("blurb-asr".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
             let push = |ev: TranscriptEvent| {
                 if let Ok(mut q) = events_bg.lock() {
                     q.push_back(ev);
@@ -111,15 +130,55 @@ impl RecordingSession {
                 return;
             }
 
+            let mut diarizer_pair: Option<(
+                SpeakerEmbedder,
+                Option<SpeakerSegmenter>,
+                MeetingDiarizer,
+            )> = if let Some(d_path) = diarize_model_path {
+                push(TranscriptEvent::Status(
+                    "Loading speaker diarization models...".to_string(),
+                ));
+                match SpeakerEmbedder::load(&d_path) {
+                    Ok(emb) => {
+                        let seg = seg_model_path.and_then(|sp| match SpeakerSegmenter::load(&sp) {
+                            Ok(s) => {
+                                eprintln!("[blurb::diarize] pyannote-segmentation-3.0 ready");
+                                Some(s)
+                            }
+                            Err(e) => {
+                                eprintln!("[blurb::diarize] segmentation load failed: {e}");
+                                None
+                            }
+                        });
+                        eprintln!(
+                            "[blurb::diarize] WeSpeaker ready ({} saved profiles, seg={})",
+                            saved_speakers.len(),
+                            seg.is_some()
+                        );
+                        // Shed temporary ONNX protobuf parse scratch buffers immediately after load
+                        trim_working_set();
+                        Some((emb, seg, MeetingDiarizer::new(saved_speakers)))
+                    }
+                    Err(e) => {
+                        eprintln!("[blurb::diarize] failed to load: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             let (tx, rx) = mpsc::channel::<AudioUtterance>();
-            let capture = match AudioCaptureHandle::start(
+            let capture = match AudioCaptureHandle::start_with_diarize(
                 tx,
                 levels_bg,
                 input_device.as_deref(),
                 output_device.as_deref(),
+                diarizer_pair.is_some(),
             ) {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(diarizer_pair);
                     drop(session);
                     drop(model);
                     trim_working_set();
@@ -141,6 +200,7 @@ impl RecordingSession {
                         if utt.is_final {
                             transcribe_utterance(
                                 &mut session,
+                                diarizer_pair.as_mut(),
                                 utt,
                                 &opts,
                                 &transcribing_bg,
@@ -149,7 +209,8 @@ impl RecordingSession {
                             );
                         }
                     }
-                    // Explicitly drop session & model so VRAM and CPU RAM free immediately
+                    // Explicitly drop diarizer, session & model so VRAM and CPU RAM free immediately
+                    drop(diarizer_pair);
                     drop(session);
                     drop(model);
                     trim_working_set();
@@ -170,6 +231,7 @@ impl RecordingSession {
                         }
                         transcribe_utterance(
                             &mut session,
+                            diarizer_pair.as_mut(),
                             utt,
                             &opts,
                             &transcribing_bg,
@@ -180,6 +242,7 @@ impl RecordingSession {
                             if p.is_final || !stop_bg.load(Ordering::Relaxed) {
                                 transcribe_utterance(
                                     &mut session,
+                                    diarizer_pair.as_mut(),
                                     p,
                                     &opts,
                                     &transcribing_bg,
@@ -192,6 +255,7 @@ impl RecordingSession {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         drop(capture);
+                        drop(diarizer_pair);
                         drop(session);
                         drop(model);
                         trim_working_set();
@@ -244,6 +308,7 @@ impl Drop for RecordingSession {
 
 fn transcribe_utterance(
     session: &mut Session,
+    diarizer_pair: Option<&mut (SpeakerEmbedder, Option<SpeakerSegmenter>, MeetingDiarizer)>,
     utt: AudioUtterance,
     opts: &RunOptions,
     transcribing_ch: &AtomicU8,
@@ -254,6 +319,63 @@ fn transcribe_utterance(
         SpeakerChannel::Mic => 1,
         SpeakerChannel::Desktop => 2,
     };
+
+    // When PyAnnote Segmentation 3.0 is loaded on a finalized Desktop utterance, segment exact
+    // single-speaker turns (even with 0 ms silence) and route overlapped frames cleanly to Others.
+    if utt.is_final && utt.channel == SpeakerChannel::Desktop {
+        if let Some((embedder, Some(segmenter), diarizer)) = diarizer_pair {
+            let turns = segmenter.segment(&utt.samples);
+            for turn in turns {
+                let slice = &utt.samples[turn.start_sample..turn.end_sample];
+                if slice.len() < 3_200 {
+                    continue;
+                }
+                transcribing_ch.store(ch_code, Ordering::Relaxed);
+                let res = session.run(slice, opts);
+                transcribing_ch.store(0, Ordering::Relaxed);
+                match res {
+                    Ok(res) => {
+                        let text = res.text.trim().to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let offset_ms = (turn.start_sample as i64 * 1000) / (DIARIZE_SR as i64);
+                        let start_ms = base_offset_ms + utt.start_ms + offset_ms;
+                        // Skip WeSpeaker embedding on overlapped speech so blended voices never create phantom speakers.
+                        let (speaker_id, speaker_label, speaker_color) = if turn.is_overlap {
+                            (None, None, None)
+                        } else if let Some(a) = diarizer.identify(embedder, slice, start_ms) {
+                            if let Some(auto) = a.auto_created {
+                                push(TranscriptEvent::AutoCreatedSpeaker {
+                                    name: auto.name,
+                                    color_idx: auto.color_idx,
+                                    embeddings: auto.embeddings,
+                                    sample_count: auto.sample_count,
+                                    clips: auto.clips,
+                                });
+                            }
+                            (a.speaker_id, Some(a.label), Some(a.color_idx))
+                        } else {
+                            (None, None, None)
+                        };
+                        push(TranscriptEvent::Segment {
+                            channel: utt.channel,
+                            speaker_id,
+                            speaker_label,
+                            speaker_color,
+                            start_ms,
+                            text,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[blurb::transcribe] utterance error: {e}");
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     transcribing_ch.store(ch_code, Ordering::Relaxed);
     let res = session.run(&utt.samples, opts);
     transcribing_ch.store(0, Ordering::Relaxed);
@@ -262,9 +384,37 @@ fn transcribe_utterance(
             let text = res.text.trim().to_string();
             if !text.is_empty() {
                 if utt.is_final {
+                    let start_ms = base_offset_ms + utt.start_ms;
+                    let (speaker_id, speaker_label, speaker_color) =
+                        if utt.channel == SpeakerChannel::Desktop {
+                            if let Some((embedder, _, diarizer)) = diarizer_pair {
+                                if let Some(a) = diarizer.identify(embedder, &utt.samples, start_ms)
+                                {
+                                    if let Some(auto) = a.auto_created {
+                                        push(TranscriptEvent::AutoCreatedSpeaker {
+                                            name: auto.name,
+                                            color_idx: auto.color_idx,
+                                            embeddings: auto.embeddings,
+                                            sample_count: auto.sample_count,
+                                            clips: auto.clips,
+                                        });
+                                    }
+                                    (a.speaker_id, Some(a.label), Some(a.color_idx))
+                                } else {
+                                    (None, None, None)
+                                }
+                            } else {
+                                (None, None, None)
+                            }
+                        } else {
+                            (None, None, None)
+                        };
                     push(TranscriptEvent::Segment {
                         channel: utt.channel,
-                        start_ms: base_offset_ms + utt.start_ms,
+                        speaker_id,
+                        speaker_label,
+                        speaker_color,
+                        start_ms,
                         text,
                     });
                 } else {

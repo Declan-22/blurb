@@ -69,11 +69,24 @@ pub struct MeetingRecord {
 }
 
 #[derive(Clone, Debug)]
+pub struct SpeakerProfileRecord {
+    pub id: i64,
+    pub name: String,
+    pub color_idx: u32,
+    /// Multi-centroid L2-normalized speaker embeddings (typically 256-d each) for robust matching.
+    pub embeddings: Vec<Vec<f32>>,
+    pub sample_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
 pub struct TranscriptSegment {
     pub id: i64,
     pub meeting_id: i64,
     pub channel: SpeakerChannel,
+    pub speaker_id: Option<i64>,
     pub speaker_label: String,
+    pub speaker_color: Option<u32>,
     pub start_ms: i64,
     pub text: String,
 }
@@ -82,6 +95,7 @@ pub struct TranscriptSegment {
 pub enum TabTarget {
     Home,
     Models,
+    Speakers,
     Space(i64),
     Folder(i64),
     Meeting(i64),
@@ -92,6 +106,7 @@ impl TabTarget {
         match *self {
             Self::Home => ("home".into(), 0),
             Self::Models => ("models".into(), 0),
+            Self::Speakers => ("speakers".into(), 0),
             Self::Space(id) => ("space".into(), id),
             Self::Folder(id) => ("folder".into(), id),
             Self::Meeting(id) => ("meeting".into(), id),
@@ -102,6 +117,7 @@ impl TabTarget {
         match kind {
             "home" => Self::Home,
             "models" => Self::Models,
+            "speakers" => Self::Speakers,
             "space" => Self::Space(ref_id),
             "folder" => Self::Folder(ref_id),
             _ => Self::Meeting(ref_id),
@@ -158,11 +174,21 @@ impl Store {
                  raw_notes         TEXT NOT NULL DEFAULT '',
                  enhanced_notes    TEXT NOT NULL DEFAULT ''
              );
+             CREATE TABLE IF NOT EXISTS speaker_profiles (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name         TEXT NOT NULL,
+                 color_idx    INTEGER NOT NULL DEFAULT 0,
+                 embeddings   BLOB NOT NULL DEFAULT X'',
+                 sample_count INTEGER NOT NULL DEFAULT 0,
+                 created_at   INTEGER NOT NULL DEFAULT 0
+             );
              CREATE TABLE IF NOT EXISTS transcript_segments (
                  id            INTEGER PRIMARY KEY AUTOINCREMENT,
                  meeting_id    INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
                  channel       TEXT NOT NULL,
+                 speaker_id    INTEGER REFERENCES speaker_profiles(id) ON DELETE SET NULL,
                  speaker_label TEXT NOT NULL DEFAULT '',
+                 speaker_color INTEGER,
                  start_ms      INTEGER NOT NULL DEFAULT 0,
                  text          TEXT NOT NULL
              );
@@ -175,9 +201,17 @@ impl Store {
         )
         .expect("init blurb db");
 
-        // Idempotent migration for existing databases created before `folders.description`.
+        // Idempotent migrations for existing databases.
         let _ = conn.execute(
             "ALTER TABLE folders ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE transcript_segments ADD COLUMN speaker_id INTEGER REFERENCES speaker_profiles(id) ON DELETE SET NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE transcript_segments ADD COLUMN speaker_color INTEGER",
             [],
         );
 
@@ -529,24 +563,96 @@ impl Store {
         );
     }
 
+    // ---------- Speaker Profiles ----------
+
+    pub fn speakers(&self) -> Vec<SpeakerProfileRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, color_idx, embeddings, sample_count, created_at
+             FROM speaker_profiles ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            let blob: Vec<u8> = r.get(3)?;
+            Ok(SpeakerProfileRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color_idx: r.get::<_, i64>(2)?.max(0) as u32,
+                embeddings: decode_embeddings_blob(&blob),
+                sample_count: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn create_speaker(
+        &self,
+        name: &str,
+        color_idx: u32,
+        embeddings: &[Vec<f32>],
+        sample_count: i64,
+    ) -> i64 {
+        let blob = encode_embeddings_blob(embeddings);
+        let now = Local::now().timestamp();
+        let _ = self.conn.execute(
+            "INSERT INTO speaker_profiles (name, color_idx, embeddings, sample_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![name, color_idx as i64, blob, sample_count, now],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_speaker_name_color(&self, id: i64, name: &str, color_idx: u32) {
+        let _ = self.conn.execute(
+            "UPDATE speaker_profiles SET name = ?1, color_idx = ?2 WHERE id = ?3",
+            rusqlite::params![name, color_idx as i64, id],
+        );
+        let _ = self.conn.execute(
+            "UPDATE transcript_segments SET speaker_label = ?1, speaker_color = ?2 WHERE speaker_id = ?3",
+            rusqlite::params![name, color_idx as i64, id],
+        );
+    }
+
+    pub fn update_speaker_embeddings(&self, id: i64, embeddings: &[Vec<f32>], sample_count: i64) {
+        let blob = encode_embeddings_blob(embeddings);
+        let _ = self.conn.execute(
+            "UPDATE speaker_profiles SET embeddings = ?1, sample_count = ?2 WHERE id = ?3",
+            rusqlite::params![blob, sample_count, id],
+        );
+    }
+
+    pub fn delete_speaker(&self, id: i64) {
+        let _ = self.conn.execute(
+            "DELETE FROM speaker_profiles WHERE id = ?1",
+            rusqlite::params![id],
+        );
+    }
+
     // ---------- Transcript Segments ----------
 
     pub fn segments_for_meeting(&self, meeting_id: i64) -> Vec<TranscriptSegment> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, meeting_id, channel, speaker_label, start_ms, text
+            "SELECT id, meeting_id, channel, speaker_id, speaker_label, speaker_color, start_ms, text
              FROM transcript_segments WHERE meeting_id = ?1 ORDER BY start_ms ASC, id ASC",
         ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([meeting_id], |r| {
             let ch: String = r.get(2)?;
+            let color_opt: Option<i64> = r.get(5)?;
             Ok(TranscriptSegment {
                 id: r.get(0)?,
                 meeting_id: r.get(1)?,
                 channel: SpeakerChannel::from_str(&ch),
-                speaker_label: r.get(3)?,
-                start_ms: r.get(4)?,
-                text: r.get(5)?,
+                speaker_id: r.get(3)?,
+                speaker_label: r.get(4)?,
+                speaker_color: color_opt.map(|c| c.max(0) as u32),
+                start_ms: r.get(6)?,
+                text: r.get(7)?,
             })
         });
         match rows {
@@ -563,12 +669,68 @@ impl Store {
         start_ms: i64,
         text: &str,
     ) -> i64 {
+        self.add_segment_with_speaker(meeting_id, channel, None, speaker_label, None, start_ms, text)
+    }
+
+    pub fn add_segment_with_speaker(
+        &self,
+        meeting_id: i64,
+        channel: SpeakerChannel,
+        speaker_id: Option<i64>,
+        speaker_label: &str,
+        speaker_color: Option<u32>,
+        start_ms: i64,
+        text: &str,
+    ) -> i64 {
         let _ = self.conn.execute(
-            "INSERT INTO transcript_segments (meeting_id, channel, speaker_label, start_ms, text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![meeting_id, channel.as_str(), speaker_label, start_ms, text],
+            "INSERT INTO transcript_segments (meeting_id, channel, speaker_id, speaker_label, speaker_color, start_ms, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                meeting_id,
+                channel.as_str(),
+                speaker_id,
+                speaker_label,
+                speaker_color.map(|c| c as i64),
+                start_ms,
+                text
+            ],
         );
         self.conn.last_insert_rowid()
+    }
+
+    pub fn update_segment_speaker(
+        &self,
+        seg_id: i64,
+        speaker_id: Option<i64>,
+        speaker_label: &str,
+        speaker_color: Option<u32>,
+    ) {
+        let _ = self.conn.execute(
+            "UPDATE transcript_segments
+             SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+             WHERE id = ?4",
+            rusqlite::params![
+                speaker_id,
+                speaker_label,
+                speaker_color.map(|c| c as i64),
+                seg_id
+            ],
+        );
+    }
+
+    pub fn link_meeting_speaker_label(
+        &self,
+        meeting_id: i64,
+        label: &str,
+        speaker_id: i64,
+        color_idx: u32,
+    ) {
+        let _ = self.conn.execute(
+            "UPDATE transcript_segments
+             SET speaker_id = ?1, speaker_color = ?2
+             WHERE meeting_id = ?3 AND speaker_label = ?4 AND speaker_id IS NULL",
+            rusqlite::params![speaker_id, color_idx as i64, meeting_id, label],
+        );
     }
 
     pub fn delete_segments(&self, ids: &[i64]) {
@@ -622,4 +784,53 @@ impl Store {
             ]);
         }
     }
+}
+
+/// Compact little-endian binary serialization for multi-centroid speaker embeddings:
+/// `[u32 count][u32 dim][f32; count * dim]`.
+fn encode_embeddings_blob(embeddings: &[Vec<f32>]) -> Vec<u8> {
+    let valid: Vec<&Vec<f32>> = embeddings.iter().filter(|v| !v.is_empty()).collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let dim = valid[0].len();
+    let count = valid.iter().filter(|v| v.len() == dim).count();
+    let mut out = Vec::with_capacity(8 + count * dim * 4);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&(dim as u32).to_le_bytes());
+    for v in valid {
+        if v.len() == dim {
+            for &x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn decode_embeddings_blob(blob: &[u8]) -> Vec<Vec<f32>> {
+    if blob.len() < 8 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    let dim = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
+    if count == 0 || dim == 0 || count > 64 || dim > 2048 {
+        return Vec::new();
+    }
+    let expected = 8 + count * dim * 4;
+    if blob.len() < expected {
+        return Vec::new();
+    }
+    let mut res = Vec::with_capacity(count);
+    let mut off = 8;
+    for _ in 0..count {
+        let mut v = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            let x = f32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]);
+            v.push(x);
+            off += 4;
+        }
+        res.push(v);
+    }
+    res
 }

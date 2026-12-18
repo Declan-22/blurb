@@ -2,7 +2,7 @@ pub mod color;
 pub mod state;
 pub mod theme;
 
-pub use color::{TAG_COLOR_COUNT, TagColor};
+pub use color::{SPEAKER_ACCENT_COUNT, TAG_COLOR_COUNT, TagColor};
 pub use state::{active, init, mode, toggle};
 pub use theme::{
     FONT_MONO, FONT_SERIF, FONT_UI, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, Theme, ThemeMode,

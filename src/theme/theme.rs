@@ -1,4 +1,4 @@
-use super::color::{self, Palette, TagColor};
+use super::color::{self, Palette, SpeakerAccent, TagColor};
 use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 
 pub const FONT_UI: &str = "Geist";
@@ -66,6 +66,7 @@ pub struct Theme {
     pub shadow_subtle: u32,
 
     pub tag_colors: [TagColor; super::color::TAG_COLOR_COUNT],
+    pub speaker_accents: [SpeakerAccent; super::color::SPEAKER_ACCENT_COUNT],
 }
 
 impl Theme {
@@ -102,7 +103,13 @@ impl Theme {
             shadow_subtle: p.shadow_subtle,
 
             tag_colors: p.tag_colors,
+            speaker_accents: p.speaker_accents,
         }
+    }
+
+    /// Resolve a speaker color index (`0..5`) into the active theme's `SpeakerAccent`.
+    pub fn speaker_accent(&self, idx: u32) -> SpeakerAccent {
+        self.speaker_accents[(idx as usize) % super::color::SPEAKER_ACCENT_COUNT]
     }
 
     /// Resolve a stored Space/Folder color field (either index `0..10` or legacy hex)

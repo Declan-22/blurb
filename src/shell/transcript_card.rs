@@ -20,7 +20,8 @@ use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
-    ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_MINIMIZE, ICON_SEARCH, ICON_SLIDERS, ICON_TRASH,
+    ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_DIARIZE, ICON_MIC, ICON_MINIMIZE, ICON_SEARCH,
+    ICON_SLIDERS, ICON_TRASH,
 };
 use crate::models::{PARAKEET_V3_ID, is_model_downloaded};
 use crate::persist::{SpeakerChannel, TranscriptSegment};
@@ -488,6 +489,12 @@ pub fn render_transcript_rail(
                                             )
                                             .children(filtered.into_iter().map(|seg| {
                                                 let is_mic = seg.channel == SpeakerChannel::Mic;
+                                                let sp_acc = if !is_mic {
+                                                    seg.speaker_color
+                                                        .map(|c| t_copy.speaker_accent(c))
+                                                } else {
+                                                    None
+                                                };
                                                 let bubble_content: AnyElement =
                                                     if !search_query.is_empty() {
                                                         let ranges = find_case_insensitive_ranges(
@@ -522,6 +529,21 @@ pub fn render_transcript_rail(
                                                             .into_any_element()
                                                     };
 
+                                                let rail_bg = if is_mic {
+                                                    mic_bubble_bg
+                                                } else if let Some(acc) = sp_acc {
+                                                    acc.bg
+                                                } else {
+                                                    t_copy.bg_sunken
+                                                };
+                                                let rail_fg = if is_mic {
+                                                    t_copy.accent_text
+                                                } else if let Some(acc) = sp_acc {
+                                                    acc.text
+                                                } else {
+                                                    t_copy.text_primary
+                                                };
+
                                                 div()
                                                     .w_full()
                                                     .flex()
@@ -534,15 +556,11 @@ pub fn render_transcript_rail(
                                                             .px(rem(11.))
                                                             .py(rem(7.))
                                                             .rounded(rem(9.))
-                                                            .bg(rgba(if is_mic {
-                                                                mic_bubble_bg
-                                                            } else {
-                                                                t_copy.bg_sunken
-                                                            }))
+                                                            .bg(rgba(rail_bg))
                                                             .font_family(FONT_UI)
                                                             .text_size(rem(12.5))
                                                             .line_height(rem(17.5))
-                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .text_color(rgba(rail_fg))
                                                             .child(bubble_content),
                                                     )
                                             }))
@@ -1653,6 +1671,7 @@ pub fn render_recording_settings_modal(
 /// Inline actions rendered on the far right of the note's 3-tab row across Notes, Enhanced & Transcript:
 /// animated expanding Find box + Copy button (copies Markdown for Notes/Enhanced, formatted lines for Transcript).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_transcript_header_actions(
     t: &Theme,
     root: WeakEntity<RootView>,
@@ -1663,6 +1682,11 @@ pub fn render_transcript_header_actions(
     copy_done_fade: f32,
     find_tooltip: &'static str,
     copy_tooltip: &'static str,
+    diarize_vis_fade: f32,
+    diarize_enabled: bool,
+    diarize_active_fade: f32,
+    diarize_model_ready: bool,
+    diarize_hover_fade: f32,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
 ) -> AnyElement {
@@ -1675,16 +1699,115 @@ pub fn render_transcript_header_actions(
     let search_box_w = 28.0 + 160.0 * slide;
     let show_close_icon = search_open || sp > 0.18;
 
+    let dv = diarize_vis_fade.clamp(0.0, 1.0);
+    let dv_eased = dv * dv * (3.0 - 2.0 * dv);
+    let da = diarize_active_fade.clamp(0.0, 1.0);
+    let dh = diarize_hover_fade.clamp(0.0, 1.0);
+
     div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(rem(4.))
+        // Speaker Diarization toggle button (smoothly slides & fades in/out on Transcript tab)
+        .when(dv_eased > 0.005, |el| {
+            let root_h = root.clone();
+            let root_c = root.clone();
+            let active = diarize_enabled;
+            let inactive_bg = lerp_rgb(t.bg_canvas, t.bg_hover, dh);
+            let inner_bg = lerp_rgb(inactive_bg, t.bg_elevated, da);
+            let outer_bg = lerp_rgb(t.bg_canvas, t.bg_elevated, da);
+            let border_c = lerp_rgb(t.border_subtle, t.border_color, dh * da);
+            let icon_c = lerp_rgb(t.text_muted, t.accent, da);
+            let tt_label = if active {
+                if diarize_model_ready {
+                    "Speaker Diarization: On"
+                } else {
+                    "Speaker Diarization: On (Model Missing)"
+                }
+            } else {
+                "Enable Speaker Diarization"
+            };
+            el.child(
+                div()
+                    .w(rem(28.0 * dv_eased))
+                    .h(rem(28.))
+                    .mr(rem(4.0 * dv_eased))
+                    .opacity(dv_eased)
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(rem(28.))
+                            .h(rem(28.))
+                            .flex_shrink_0()
+                            .rounded(rem(9.))
+                            .bg(rgba(outer_bg))
+                            .border_1()
+                            .border_color(rgba(border_c))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("transcript-page-diarize-btn")
+                                    .relative()
+                                    .w(rem(26.))
+                                    .h(rem(26.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(inner_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "tr-diarize-hov",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                            if *hovered {
+                                                r.set_toolbar_tooltip_hover(Some("tr-diarize"), cx);
+                                            } else {
+                                                r.clear_toolbar_tooltip_hover("tr-diarize", cx);
+                                            }
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root_c.update(cx, |r, cx| {
+                                            r.dismiss_toolbar_tooltip("tr-diarize", cx);
+                                            r.toggle_diarization_enabled(cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(ICON_DIARIZE)
+                                            .w(rem(18.))
+                                            .h(rem(18.))
+                                            .text_color(rgba(icon_c)),
+                                    )
+                                    .when(show_tt("tr-diarize") && dv_eased > 0.9, |tt_el| {
+                                        tt_el.child(render_anchored_tooltip(
+                                            tt_label,
+                                            None,
+                                            tooltip_progress,
+                                            t,
+                                        ))
+                                    }),
+                            ),
+                    ),
+            )
+        })
         // Animated expanding Search container (exact 28x28 closed, bg_canvas, border always visible)
         .child(
             div()
                 .id("transcript-page-search-box")
+                .mr(rem(4.))
                 .w(rem(search_box_w))
                 .h(rem(28.))
                 .rounded(rem(9.))
@@ -1745,8 +1868,8 @@ pub fn render_transcript_header_actions(
                                 } else {
                                     ICON_SEARCH
                                 })
-                                .w(rem(14.))
-                                .h(rem(14.))
+                                .w(rem(18.))
+                                .h(rem(18.))
                                 .text_color(rgba(t.text_muted)),
                         )
                         .when(show_tt("tr-search"), |tt_el| {
@@ -1857,8 +1980,8 @@ pub fn render_transcript_header_actions(
                         .child(
                             div()
                                 .relative()
-                                .w(rem(14.))
-                                .h(rem(14.))
+                                .w(rem(18.))
+                                .h(rem(18.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1866,8 +1989,8 @@ pub fn render_transcript_header_actions(
                                     el.child(
                                         svg()
                                             .data(ICON_COPY)
-                                            .w(rem(14.))
-                                            .h(rem(14.))
+                                            .w(rem(18.))
+                                            .h(rem(18.))
                                             .opacity((1.0 - copy_done_fade).clamp(0.0, 1.0))
                                             .text_color(rgba(t.text_muted)),
                                     )
@@ -1883,8 +2006,8 @@ pub fn render_transcript_header_actions(
                                             .child(
                                                 svg()
                                                     .data(ICON_COPY_CHECK)
-                                                    .w(rem(14.))
-                                                    .h(rem(14.))
+                                                    .w(rem(18.))
+                                                    .h(rem(18.))
                                                     .opacity(copy_done_fade.clamp(0.0, 1.0))
                                                     .text_color(rgba(t.text_secondary)),
                                             ),
@@ -2174,8 +2297,29 @@ pub fn render_transcript_page(
         .children(
             layouts[vis_start..vis_end]
                 .iter()
-                .map(|&(seg_idx, seg, ref ts_opt, _, est_h)| {
+                .enumerate()
+                .map(|(local_i, &(seg_idx, seg, ref ts_opt, _, est_h))| {
             let is_mic = seg.channel == SpeakerChannel::Mic;
+            let sp_acc = if !is_mic {
+                seg.speaker_color.map(|c| t_copy.speaker_accent(c))
+            } else {
+                None
+            };
+            // Show subtle speaker name header when Mic starts a turn or a diarized desktop speaker changes.
+            let prev_seg = if vis_start + local_i > 0 {
+                Some(layouts[vis_start + local_i - 1].1)
+            } else {
+                None
+            };
+            let show_mic_header = is_mic && prev_seg.is_none_or(|p| p.channel != SpeakerChannel::Mic);
+            let show_speaker_header = show_mic_header
+                || (sp_acc.is_some()
+                    && !seg.speaker_label.is_empty()
+                    && prev_seg.is_none_or(|p| {
+                        p.channel != seg.channel
+                            || p.speaker_label != seg.speaker_label
+                            || p.speaker_color != seg.speaker_color
+                    }));
             let bubble_content: AnyElement = if has_query {
                 let ranges = find_case_insensitive_ranges(&seg.text, search_query);
                 if ranges.is_empty() {
@@ -2212,26 +2356,39 @@ pub fn render_transcript_page(
             let is_pinned = pinned_ts_idx == Some(seg_idx);
             let ts_color = if is_mic {
                 t_copy.accent_text_muted
+            } else if let Some(acc) = sp_acc {
+                acc.text_muted
             } else {
                 t_copy.text_faint
             };
             let bubble_bg = if is_mic {
                 mic_bubble_bg
+            } else if let Some(acc) = sp_acc {
+                acc.bg
             } else {
                 t_copy.bg_sunken
             };
             // Every bubble has a 2px border matching its own fill when unselected,
-            // transitioning to accent_border (Me) or border_color (Others) when selected (zero layout/size shift).
+            // transitioning to accent_border (Me), speaker accent border, or border_color (Others) when selected.
             let selected_border = if is_mic {
                 t_copy.accent_border
+            } else if let Some(acc) = sp_acc {
+                acc.border
             } else {
                 t_copy.border_color
+            };
+            let bubble_fg = if is_mic {
+                t_copy.accent_text
+            } else if let Some(acc) = sp_acc {
+                acc.text
+            } else {
+                t_copy.text_primary
             };
             let bubble_border = lerp_rgb(bubble_bg, selected_border, chk_val);
 
             let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, chk_hov);
-            let chk_bg = lerp_rgb(unchecked_bg, t_copy.text_primary, chk_val);
-            let chk_border = lerp_rgb(t_copy.border_strong, t_copy.text_primary, chk_val);
+            let chk_bg = lerp_rgb(unchecked_bg, selected_border, chk_val);
+            let chk_border = lerp_rgb(t_copy.border_strong, selected_border, chk_val);
 
             let root_bub_click = root.clone();
 
@@ -2240,8 +2397,8 @@ pub fn render_transcript_page(
                 .relative()
                 .w_full()
                 .flex()
-                .flex_row()
-                .justify_start()
+                .flex_col()
+                .items_start()
                 .on_hover({
                     let root = root.clone();
                     let key = hov_key.clone();
@@ -2266,13 +2423,54 @@ pub fn render_transcript_page(
                     .absolute()
                     .inset_0(),
                 )
+                .when(show_speaker_header, |el| {
+                    let lbl_color = if show_mic_header {
+                        t_copy.accent_text_muted
+                    } else {
+                        sp_acc.map(|a| a.text_muted).unwrap_or(t_copy.text_muted)
+                    };
+                    let header_text = if show_mic_header {
+                        "Me".to_string()
+                    } else {
+                        seg.speaker_label.clone()
+                    };
+                    el.child(
+                        div()
+                            .pl(rem(4.))
+                            .pb(rem(3.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(4.))
+                            .when(show_mic_header, |h| {
+                                h.child(
+                                    svg()
+                                        .data(ICON_MIC)
+                                        .w(rem(11.))
+                                        .h(rem(11.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(lbl_color)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(11.))
+                                    .line_height(rem(13.))
+                                    .text_color(rgba(lbl_color))
+                                    .child(header_text),
+                            ),
+                    )
+                })
                 .when_some(ts_opt.clone(), |el, ts_str| {
+                    let ts_top = if show_speaker_header { 27.0 } else { 11.0 };
                     el.when(!is_pinned && show_chk < 0.99, |el| {
                         el.child(
                             div()
                                 .absolute()
                                 .left(rem(-48.))
-                                .top(rem(11.))
+                                .top(rem(ts_top))
                                 .w(rem(40.))
                                 .text_right()
                                 .opacity((1.0 - show_chk).clamp(0.0, 1.0))
@@ -2291,6 +2489,7 @@ pub fn render_transcript_page(
                     let root_h = root.clone();
                     let root_c = root.clone();
                     let key = chk_hov_key.clone();
+                    let chk_top = if show_speaker_header { 24.5 } else { 8.5 };
                     div()
                         .id(format!("tr-gut-{seg_id}"))
                         .absolute()
@@ -2308,11 +2507,11 @@ pub fn render_transcript_page(
                                 div()
                                     .id(format!("tr-chk-{seg_id}"))
                                     .absolute()
-                                    .left(rem(6.))
-                                    .top(rem(10.))
-                                    .w(rem(15.))
-                                    .h(rem(15.))
-                                    .rounded(rem(4.))
+                                    .left(rem(5.))
+                                    .top(rem(chk_top))
+                                    .w(rem(18.))
+                                    .h(rem(18.))
+                                    .rounded(rem(6.))
                                     .bg(rgba(chk_bg))
                                     .border_1()
                                     .border_color(rgba(chk_border))
@@ -2340,10 +2539,10 @@ pub fn render_transcript_page(
                                         el.child(
                                             svg()
                                                 .data(TR_CHECK_SVG)
-                                                .w(rem(11.))
-                                                .h(rem(11.))
+                                                .w(rem(13.))
+                                                .h(rem(13.))
                                                 .opacity(chk_val)
-                                                .text_color(rgba(t_copy.bg_elevated)),
+                                                .text_color(rgba(bubble_fg)),
                                         )
                                     }),
                             )
@@ -2370,11 +2569,7 @@ pub fn render_transcript_page(
                         .font_family(FONT_UI)
                         .text_size(rem(13.5))
                         .line_height(rem(line_h_rem))
-                        .text_color(rgba(if is_mic {
-                            t_copy.accent_text
-                        } else {
-                            t_copy.text_primary
-                        }))
+                        .text_color(rgba(bubble_fg))
                         .child(bubble_content),
                 )
         }),

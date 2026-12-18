@@ -108,15 +108,19 @@ struct ChannelProcessor {
     session_start: Instant,
 
     rms_threshold: f32,
+    hangover_samples: usize,
+    max_utterance_samples: usize,
     tx: Sender<AudioUtterance>,
     levels: Arc<AudioLevels>,
 }
 
 const PRE_ROLL_SAMPLES: usize = 4_000; // 250 ms
 const HANGOVER_SAMPLES: usize = 32_000; // 2.0 s silence ends utterance & starts a new bubble
+const DIARIZE_DESKTOP_HANGOVER_SAMPLES: usize = 9_600; // 0.60 s silence splits fast-paced turns cleanly
 const MIN_UTTERANCE_SAMPLES: usize = 6_400; // 400 ms minimum speech
 const PARTIAL_INTERVAL_SAMPLES: usize = 35_200; // emit live partial snapshot every ~2.2 s (low CPU)
 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 16; // 16 s max single bubble length
+const DIARIZE_MAX_UTTERANCE_SAMPLES: usize = 16_000 * 6; // 6 s max bubble when diarizing (snappy speaker turns)
 
 impl ChannelProcessor {
     fn new(
@@ -124,6 +128,8 @@ impl ChannelProcessor {
         src_rate: u32,
         channels: usize,
         session_start: Instant,
+        hangover_samples: usize,
+        max_utterance_samples: usize,
         tx: Sender<AudioUtterance>,
         levels: Arc<AudioLevels>,
     ) -> Self {
@@ -146,6 +152,8 @@ impl ChannelProcessor {
             utterance_start_ms: 0,
             session_start,
             rms_threshold,
+            hangover_samples,
+            max_utterance_samples,
             tx,
             levels,
         }
@@ -257,8 +265,8 @@ impl ChannelProcessor {
                 self.silence_samples += out_16k.len();
             }
 
-            if self.silence_samples >= HANGOVER_SAMPLES
-                || self.active_buf.len() >= MAX_UTTERANCE_SAMPLES
+            if self.silence_samples >= self.hangover_samples
+                || self.active_buf.len() >= self.max_utterance_samples
             {
                 self.emit_active();
             } else if self.samples_since_partial >= PARTIAL_INTERVAL_SAMPLES
@@ -345,6 +353,16 @@ impl AudioCaptureHandle {
         preferred_input: Option<&str>,
         preferred_output: Option<&str>,
     ) -> Result<Self, String> {
+        Self::start_with_diarize(tx, levels, preferred_input, preferred_output, false)
+    }
+
+    pub fn start_with_diarize(
+        tx: Sender<AudioUtterance>,
+        levels: Arc<AudioLevels>,
+        preferred_input: Option<&str>,
+        preferred_output: Option<&str>,
+        desktop_diarize: bool,
+    ) -> Result<Self, String> {
         let host = cpal::default_host();
         let session_start = Instant::now();
 
@@ -375,6 +393,8 @@ impl AudioCaptureHandle {
                         rate,
                         ch,
                         session_start,
+                        HANGOVER_SAMPLES,
+                        MAX_UTTERANCE_SAMPLES,
                         tx.clone(),
                         levels.clone(),
                     )));
@@ -413,11 +433,18 @@ impl AudioCaptureHandle {
                     let rate = cfg.sample_rate();
                     let ch = cfg.channels() as usize;
                     let stream_cfg: StreamConfig = cfg.into();
+                    let (desktop_hangover, desktop_max_utt) = if desktop_diarize {
+                        (DIARIZE_DESKTOP_HANGOVER_SAMPLES, DIARIZE_MAX_UTTERANCE_SAMPLES)
+                    } else {
+                        (HANGOVER_SAMPLES, MAX_UTTERANCE_SAMPLES)
+                    };
                     let proc = Arc::new(Mutex::new(ChannelProcessor::new(
                         SpeakerChannel::Desktop,
                         rate,
                         ch,
                         session_start,
+                        desktop_hangover,
+                        desktop_max_utt,
                         tx,
                         levels.clone(),
                     )));

@@ -27,7 +27,10 @@ use super::note_editor::{
     NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
     render_enhanced_view, shape_text_line,
 };
-use super::pages::{CollectionKind, render_collection_page, render_models_page};
+use super::pages::{
+    CollectionKind, SpeakerEnrollUi, render_collection_page, render_models_page,
+    render_speakers_page,
+};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
@@ -37,15 +40,19 @@ use super::transcript_card::{
     render_transcript_page, render_transcript_selection_pill,
 };
 use super::tooltip::render_anchored_tooltip;
+use crate::diarize::{
+    EnrollEvent, SamplePlayer, VoiceEnrollSession, delete_all_speaker_samples,
+    delete_speaker_sample_wav, merge_speaker_embedding, save_speaker_sample_wav,
+};
 use crate::enhance::{EnhanceEvent, EnhanceSession};
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE, ICON_SPARK, ICON_STOP,
     ICON_TRANSCRIPT, icon_by_name,
 };
-use crate::models::{self, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID};
+use crate::models::{self, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID, WESPEAKER_RESNET34_ID};
 use crate::persist::{
-    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, Store, TabRecord, TabTarget,
-    TranscriptSegment,
+    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, Store,
+    TabRecord, TabTarget, TranscriptSegment,
 };
 use crate::theme::{
     self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
@@ -81,6 +88,7 @@ pub enum FocusTarget {
     Title,
     Notes,
     TranscriptSearch,
+    SpeakerName,
 }
 
 pub struct RootView {
@@ -220,6 +228,17 @@ pub struct RootView {
     model_download: Option<Arc<Mutex<DownloadProgress>>>,
     model_download_snapshot: Option<DownloadProgress>,
 
+    // Speaker diarization & voiceprint profile state
+    speakers: Vec<SpeakerProfileRecord>,
+    diarize_enabled: bool,
+    expanded_speakers: HashSet<i64>,
+    sample_player: Option<SamplePlayer>,
+    editing_speaker_id: Option<i64>,
+    editing_speaker_name: String,
+    enroll_session: Option<VoiceEnrollSession>,
+    enroll_ui: Option<SpeakerEnrollUi>,
+    enroll_status: Option<String>,
+
     // On-demand local AI note enhancement session (dropped immediately on completion)
     enhance_session: Option<EnhanceSession>,
     enhance_status: Option<String>,
@@ -236,6 +255,8 @@ impl RootView {
         let spaces = store.spaces();
         let folders = store.folders();
         let meetings = store.meetings();
+        let speakers = store.speakers();
+        let diarize_enabled = store.get("diarize.enabled").as_deref() == Some("true");
 
         let tabs: Vec<NoteTab> = store
             .tabs()
@@ -391,6 +412,15 @@ impl RootView {
             selected_llm,
             model_download: None,
             model_download_snapshot: None,
+            speakers,
+            diarize_enabled,
+            expanded_speakers: HashSet::new(),
+            sample_player: None,
+            editing_speaker_id: None,
+            editing_speaker_name: String::new(),
+            enroll_session: None,
+            enroll_ui: None,
+            enroll_status: None,
             enhance_session: None,
             enhance_status: None,
             hovered_enhanced_bullet: None,
@@ -400,6 +430,10 @@ impl RootView {
             enhanced_selecting: false,
             enhanced_text_bounds: Rc::new(RefCell::new(HashMap::new())),
         };
+        view.fades.insert(
+            "tr-diarize-act".to_string(),
+            if diarize_enabled { 1.0 } else { 0.0 },
+        );
         view.sync_active_meeting();
         view
     }
@@ -2986,9 +3020,20 @@ impl RootView {
             .max()
             .map(|m| m + 2_000)
             .unwrap_or(0);
+        let (diarize_model_path, seg_model_path) = if self.diarize_enabled {
+            (
+                models::diarize_onnx_path(WESPEAKER_RESNET34_ID),
+                models::diarize_segmentation_onnx_path(WESPEAKER_RESNET34_ID),
+            )
+        } else {
+            (None, None)
+        };
         let session = RecordingSession::start(
             mid,
             model_path,
+            diarize_model_path,
+            seg_model_path,
+            self.speakers.clone(),
             self.selected_input_device.clone(),
             self.selected_output_device.clone(),
             base_offset_ms,
@@ -3059,8 +3104,51 @@ impl RootView {
                                         }
                                     }
                                 }
+                                TranscriptEvent::AutoCreatedSpeaker {
+                                    name,
+                                    color_idx,
+                                    embeddings,
+                                    sample_count,
+                                    clips,
+                                } => {
+                                    let existing_id = root
+                                        .speakers
+                                        .iter()
+                                        .find(|s| s.name.eq_ignore_ascii_case(&name))
+                                        .map(|s| s.id);
+                                    let new_id = if let Some(eid) = existing_id {
+                                        eid
+                                    } else {
+                                        root.store.create_speaker(
+                                            &name,
+                                            color_idx,
+                                            &embeddings,
+                                            sample_count,
+                                        )
+                                    };
+                                    for clip in &clips {
+                                        let _ = save_speaker_sample_wav(new_id, clip);
+                                    }
+                                    root.store.link_meeting_speaker_label(
+                                        rec_mid, &name, new_id, color_idx,
+                                    );
+                                    root.speakers = root.store.speakers();
+                                    if root.active_meeting_id == Some(rec_mid) {
+                                        for seg in &mut root.segments {
+                                            if seg.speaker_id.is_none()
+                                                && seg.speaker_label == name
+                                            {
+                                                seg.speaker_id = Some(new_id);
+                                                seg.speaker_color = Some(color_idx);
+                                            }
+                                        }
+                                    }
+                                }
                                 TranscriptEvent::Segment {
                                     channel,
+                                    speaker_id,
+                                    speaker_label,
+                                    speaker_color,
                                     start_ms,
                                     text,
                                 } => {
@@ -3073,12 +3161,29 @@ impl RootView {
                                     }
                                     root.live_bubble_size = (48.0, 35.5);
                                     root.live_bubble_target.set((48.0, 35.5));
-                                    let speaker = match channel {
-                                        SpeakerChannel::Mic => "Me",
-                                        SpeakerChannel::Desktop => "Others",
-                                    };
-                                    let seg_id = root.store.add_segment(
-                                        rec_mid, channel, speaker, start_ms, &text,
+                                    let speaker = speaker_label.unwrap_or_else(|| match channel {
+                                        SpeakerChannel::Mic => "Me".to_string(),
+                                        SpeakerChannel::Desktop => "Others".to_string(),
+                                    });
+                                    // If this speaker was auto-created earlier in the same call, link its DB id.
+                                    let resolved_speaker_id = speaker_id.or_else(|| {
+                                        if channel == SpeakerChannel::Desktop {
+                                            root.speakers
+                                                .iter()
+                                                .find(|s| s.name.eq_ignore_ascii_case(&speaker))
+                                                .map(|s| s.id)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let seg_id = root.store.add_segment_with_speaker(
+                                        rec_mid,
+                                        channel,
+                                        resolved_speaker_id,
+                                        &speaker,
+                                        speaker_color,
+                                        start_ms,
+                                        &text,
                                     );
                                     if root.active_meeting_id == Some(rec_mid) {
                                         let cur_y =
@@ -3091,7 +3196,9 @@ impl RootView {
                                             id: seg_id,
                                             meeting_id: rec_mid,
                                             channel,
-                                            speaker_label: speaker.to_string(),
+                                            speaker_id: resolved_speaker_id,
+                                            speaker_label: speaker,
+                                            speaker_color,
                                             start_ms,
                                             text,
                                         });
@@ -3147,6 +3254,308 @@ impl RootView {
             }
         })
         .detach();
+    }
+
+    pub fn toggle_diarization_enabled(&mut self, cx: &mut Context<Self>) {
+        self.diarize_enabled = !self.diarize_enabled;
+        self.store.set(
+            "diarize.enabled",
+            if self.diarize_enabled { "true" } else { "false" },
+        );
+        self.animate_fade(
+            "tr-diarize-act",
+            if self.diarize_enabled { 1.0 } else { 0.0 },
+            cx,
+        );
+        if self.diarize_enabled && !models::is_model_downloaded(WESPEAKER_RESNET34_ID) {
+            if self.model_download.is_none() {
+                self.start_model_download(WESPEAKER_RESNET34_ID, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn create_new_speaker(&mut self, cx: &mut Context<Self>) {
+        self.commit_rename_speaker(cx);
+        let used: Vec<u32> = self.speakers.iter().map(|s| s.color_idx).collect();
+        let color_idx = (0..(theme::SPEAKER_ACCENT_COUNT as u32))
+            .find(|c| !used.contains(c))
+            .unwrap_or((self.speakers.len() % theme::SPEAKER_ACCENT_COUNT) as u32);
+        let default_name = format!("Speaker {}", self.speakers.len() + 1);
+        let id = self.store.create_speaker(&default_name, color_idx, &[], 0);
+        self.speakers = self.store.speakers();
+        self.editing_speaker_id = Some(id);
+        self.editing_speaker_name = default_name;
+        self.focus_target = FocusTarget::SpeakerName;
+        self.reset_caret_blink();
+        self.enroll_status = None;
+        cx.notify();
+    }
+
+    pub fn begin_rename_speaker(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        if self.editing_speaker_id == Some(speaker_id) {
+            return;
+        }
+        self.commit_rename_speaker(cx);
+        if let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id) {
+            self.editing_speaker_id = Some(speaker_id);
+            self.editing_speaker_name = sp.name.clone();
+            self.focus_target = FocusTarget::SpeakerName;
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn commit_rename_speaker(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_speaker_id.take() else {
+            return;
+        };
+        let trimmed = self.editing_speaker_name.trim().to_string();
+        self.editing_speaker_name.clear();
+        if self.focus_target == FocusTarget::SpeakerName {
+            self.focus_target = FocusTarget::Notes;
+        }
+        if !trimmed.is_empty() {
+            if let Some(sp) = self.speakers.iter().find(|s| s.id == id) {
+                let color_idx = sp.color_idx;
+                self.store.update_speaker_name_color(id, &trimmed, color_idx);
+                self.speakers = self.store.speakers();
+                if let Some(mid) = self.active_meeting_id {
+                    self.segments = self.store.segments_for_meeting(mid);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_speaker_color(&mut self, speaker_id: i64, color_idx: u32, cx: &mut Context<Self>) {
+        if let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id) {
+            let name = sp.name.clone();
+            self.store.update_speaker_name_color(speaker_id, &name, color_idx);
+            self.speakers = self.store.speakers();
+            if let Some(mid) = self.active_meeting_id {
+                self.segments = self.store.segments_for_meeting(mid);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn delete_speaker_profile(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        if self.enroll_session.as_ref().is_some_and(|s| s.speaker_id == speaker_id) {
+            self.cancel_speaker_enroll(cx);
+        }
+        if self.editing_speaker_id == Some(speaker_id) {
+            self.editing_speaker_id = None;
+            self.editing_speaker_name.clear();
+        }
+        self.expanded_speakers.remove(&speaker_id);
+        delete_all_speaker_samples(speaker_id);
+        self.store.delete_speaker(speaker_id);
+        self.speakers = self.store.speakers();
+        if let Some(mid) = self.active_meeting_id {
+            self.segments = self.store.segments_for_meeting(mid);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_speaker_expanded(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        if !self.expanded_speakers.remove(&speaker_id) {
+            self.expanded_speakers.insert(speaker_id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_play_speaker_sample(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self
+            .sample_player
+            .as_ref()
+            .is_some_and(|p| p.playing_path == path && !p.is_finished());
+        if let Some(prev) = self.sample_player.take() {
+            prev.stop();
+        }
+        if same {
+            cx.notify();
+            return;
+        }
+        if let Some(player) = SamplePlayer::play(path) {
+            self.sample_player = Some(player);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let keep = this
+                        .update(cx, |root, cx| {
+                            if root
+                                .sample_player
+                                .as_ref()
+                                .is_none_or(|p| p.is_finished())
+                            {
+                                root.sample_player = None;
+                                cx.notify();
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn delete_speaker_sample(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self
+            .sample_player
+            .as_ref()
+            .is_some_and(|p| p.playing_path == path)
+        {
+            if let Some(prev) = self.sample_player.take() {
+                prev.stop();
+            }
+        }
+        delete_speaker_sample_wav(&path);
+        cx.notify();
+    }
+
+    pub fn start_speaker_enroll(
+        &mut self,
+        speaker_id: i64,
+        source: SpeakerChannel,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename_speaker(cx);
+        if self.enroll_session.is_some() {
+            return;
+        }
+        let Some(model_path) = models::diarize_onnx_path(WESPEAKER_RESNET34_ID) else {
+            if self.model_download.is_none() {
+                self.start_model_download(WESPEAKER_RESNET34_ID, cx);
+            }
+            self.enroll_status =
+                Some("Downloading WeSpeaker ResNet34-LM (~26 MB) — try again once ready.".into());
+            cx.notify();
+            return;
+        };
+
+        let session = VoiceEnrollSession::start(
+            speaker_id,
+            source,
+            model_path,
+            self.selected_input_device.clone(),
+            self.selected_output_device.clone(),
+        );
+        self.enroll_session = Some(session);
+        self.enroll_ui = Some(SpeakerEnrollUi {
+            speaker_id,
+            source,
+            elapsed_secs: 0.0,
+            level: 0.0,
+            processing: false,
+        });
+        self.enroll_status = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(65))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(session) = root.enroll_session.as_ref() else {
+                            root.enroll_ui = None;
+                            cx.notify();
+                            return false;
+                        };
+                        let sp_id = session.speaker_id;
+                        let src = session.source;
+                        match session.poll() {
+                            EnrollEvent::Recording {
+                                elapsed_secs,
+                                level,
+                            } => {
+                                root.enroll_ui = Some(SpeakerEnrollUi {
+                                    speaker_id: sp_id,
+                                    source: src,
+                                    elapsed_secs,
+                                    level,
+                                    processing: false,
+                                });
+                                cx.notify();
+                                true
+                            }
+                            EnrollEvent::Processing => {
+                                root.enroll_ui = Some(SpeakerEnrollUi {
+                                    speaker_id: sp_id,
+                                    source: src,
+                                    elapsed_secs: 0.0,
+                                    level: 0.0,
+                                    processing: true,
+                                });
+                                cx.notify();
+                                true
+                            }
+                            EnrollEvent::Done {
+                                embedding,
+                                audio_clip,
+                            } => {
+                                root.enroll_session = None;
+                                root.enroll_ui = None;
+                                if let Some(sp) = root.speakers.iter().find(|s| s.id == sp_id) {
+                                    let mut embs = sp.embeddings.clone();
+                                    let name = sp.name.clone();
+                                    let new_count = sp.sample_count + 1;
+                                    merge_speaker_embedding(&mut embs, embedding);
+                                    root.store.update_speaker_embeddings(sp_id, &embs, new_count);
+                                    let _ = save_speaker_sample_wav(sp_id, &audio_clip);
+                                    root.speakers = root.store.speakers();
+                                    root.enroll_status =
+                                        Some(format!("Voiceprint saved for {name}."));
+                                }
+                                cx.notify();
+                                false
+                            }
+                            EnrollEvent::Error(err) => {
+                                root.enroll_session = None;
+                                root.enroll_ui = None;
+                                root.enroll_status = Some(err);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn finish_speaker_enroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.enroll_session {
+            session.finish();
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_speaker_enroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.enroll_session.take() {
+            session.cancel();
+        }
+        self.enroll_ui = None;
+        cx.notify();
     }
 
     pub fn toggle_transcript_search(&mut self, cx: &mut Context<Self>) {
@@ -3691,6 +4100,31 @@ impl RootView {
                     cx.notify();
                 }
             }
+            FocusTarget::SpeakerName => match key {
+                "backspace" => {
+                    self.editing_speaker_name.pop();
+                    cx.notify();
+                }
+                "enter" => {
+                    self.commit_rename_speaker(cx);
+                }
+                "escape" => {
+                    self.editing_speaker_id = None;
+                    self.editing_speaker_name.clear();
+                    self.focus_target = FocusTarget::Notes;
+                    cx.notify();
+                }
+                "space" => {
+                    self.editing_speaker_name.push(' ');
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
+                        self.editing_speaker_name.push_str(ch);
+                        cx.notify();
+                    }
+                }
+            },
             FocusTarget::TranscriptSearch => match key {
                 "backspace" => {
                     self.transcript_search_query.pop();
@@ -4406,6 +4840,11 @@ impl RootView {
                             self.fade("tr-copy-done"),
                             find_tt,
                             copy_tt,
+                            self.fade("tr-diarize-vis"),
+                            self.diarize_enabled,
+                            self.fade("tr-diarize-act"),
+                            models::is_model_downloaded(WESPEAKER_RESNET34_ID),
+                            self.fade("tr-diarize-hov"),
                             self.toolbar_tooltip_display.as_deref(),
                             self.toolbar_tooltip_progress,
                         )
@@ -5503,6 +5942,21 @@ impl Render for RootView {
         if (cur_tr_sel_target - tr_sel_target).abs() > 0.001 {
             self.animate_fade("tr-sel-pill", tr_sel_target, cx);
         }
+        let diarize_vis_target = if active_target.is_some_and(|t| matches!(t, TabTarget::Meeting(_)))
+            && self.view_mode == NoteViewMode::Transcript
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let cur_diarize_vis_target = self
+            .fade_targets
+            .get("tr-diarize-vis")
+            .copied()
+            .unwrap_or_else(|| self.fade("tr-diarize-vis"));
+        if (cur_diarize_vis_target - diarize_vis_target).abs() > 0.001 {
+            self.animate_fade("tr-diarize-vis", diarize_vis_target, cx);
+        }
 
         let main_content: AnyElement = match active_target {
             Some(TabTarget::Home) | None => render_collection_page(
@@ -5518,6 +5972,23 @@ impl Render for RootView {
                 root.clone(),
                 &self.selected_asr,
                 &self.selected_llm,
+                self.model_download_snapshot.as_ref(),
+                &self.fades,
+            ),
+            Some(TabTarget::Speakers) => render_speakers_page(
+                &t,
+                root.clone(),
+                &self.speakers,
+                &self.expanded_speakers,
+                self.sample_player
+                    .as_ref()
+                    .filter(|p| !p.is_finished())
+                    .map(|p| p.playing_path.as_path()),
+                self.editing_speaker_id,
+                &self.editing_speaker_name,
+                self.focus_target == FocusTarget::SpeakerName && self.caret_visible(),
+                self.enroll_ui.as_ref(),
+                self.enroll_status.as_deref(),
                 self.model_download_snapshot.as_ref(),
                 &self.fades,
             ),

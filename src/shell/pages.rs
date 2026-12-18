@@ -3,7 +3,8 @@
 //! - Folder: Granola-style left-aligned icon + serif title, description, [Notes] + [+ Add notes] bar, compact note list.
 //! - Space: centered icon + serif title + subtitle, [Notes] + [+ Add notes] bar, compact note list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{Datelike, Duration, Local, TimeZone};
 use gpui::{
@@ -11,18 +12,22 @@ use gpui::{
 };
 
 use super::root::RootView;
+use crate::diarize::list_speaker_samples;
 use crate::icons::{
-    FILLED_ICONS, ICON_CHECK, ICON_MODEL_FOLDER, ICON_NOTE, ICON_PLUS, ICON_TRASH, icon_by_name,
+    FILLED_ICONS, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_MODEL_FOLDER, ICON_NOTE, ICON_PLAY,
+    ICON_PLUS, ICON_SPEAKERS, ICON_STOP, ICON_TRASH, icon_by_name,
 };
 use crate::models::{
     BLURB_BRIEF_1_7B_ID, BLURB_JOT_0_6B_ID, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID,
-    QWEN3_1_7B_ID, QWEN3_4B_ID, files_for_model,
-    is_model_downloaded, open_models_folder,
+    QWEN3_1_7B_ID, QWEN3_4B_ID, WESPEAKER_RESNET34_ID, files_for_model, is_model_downloaded,
+    open_models_folder,
 };
-use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
+use crate::persist::{
+    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, TabTarget,
+};
 use crate::theme::{
-    FONT_SERIF, FONT_UI, TAG_COLOR_COUNT, Theme, color_index_from_stored, lerp_rgb, rem,
-    with_alpha,
+    FONT_MONO, FONT_SERIF, FONT_UI, SPEAKER_ACCENT_COUNT, TAG_COLOR_COUNT, Theme,
+    color_index_from_stored, lerp_rgb, rem, with_alpha,
 };
 
 const PICKER_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -534,6 +539,9 @@ fn render_notes_action_bar(
 ) -> AnyElement {
     let add_fade = fades.get("col-add-notes").copied().unwrap_or(0.0);
     let root_h = root.clone();
+    let btn_bg = lerp_rgb(t.bg_elevated, t.bg_hover, add_fade);
+    let btn_border = lerp_rgb(t.border_color, t.border_strong, add_fade);
+    let icon_fg = lerp_rgb(t.text_secondary, t.text_primary, add_fade);
 
     div()
         .mt(rem(14.))
@@ -549,9 +557,9 @@ fn render_notes_action_bar(
                 .w(rem(30.))
                 .h(rem(30.))
                 .rounded(rem(9.))
-                .bg(rgba(t.accent_bg))
+                .bg(rgba(btn_bg))
                 .border_1()
-                .border_color(rgba(t.accent_border))
+                .border_color(rgba(btn_border))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -565,21 +573,12 @@ fn render_notes_action_bar(
                     let _ = root.update(cx, |r, cx| r.create_and_open_meeting(cx));
                     cx.stop_propagation();
                 })
-                .when(add_fade > 0.005, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(rem(8.))
-                            .bg(rgba(with_alpha(t.text_primary, 0.08 * add_fade))),
-                    )
-                })
                 .child(
                     svg()
                         .data(ICON_PLUS)
-                        .w(rem(18.))
-                        .h(rem(18.))
-                        .text_color(rgba(t.accent_text)),
+                        .w(rem(16.))
+                        .h(rem(16.))
+                        .text_color(rgba(icon_fg)),
                 ),
         )
         .into_any_element()
@@ -798,6 +797,13 @@ pub fn render_models_page(
         ),
     ];
 
+    let diarize_options = [(
+        WESPEAKER_RESNET34_ID,
+        "PyAnnote Seg 3.0 + WeSpeaker ResNet34-LM",
+        "~32 MB · Pure Rust ONNX · CPU · Apache 2.0",
+        "Zero-silence speaker turn segmentation + overlap filtering + 256-dim voiceprints. Unloads when idle.",
+    )];
+
     let llm_options = [
         (
             BLURB_BRIEF_1_7B_ID,
@@ -933,16 +939,25 @@ pub fn render_models_page(
                     t,
                     root.clone(),
                     "Transcription",
-                    true,
+                    ModelSectionKind::Asr,
                     &asr_options,
                     selected_asr,
                     download,
                 ))
                 .child(render_model_section(
                     t,
+                    root.clone(),
+                    "Speaker Diarization",
+                    ModelSectionKind::Diarize,
+                    &diarize_options,
+                    WESPEAKER_RESNET34_ID,
+                    download,
+                ))
+                .child(render_model_section(
+                    t,
                     root,
                     "Note Enhancement",
-                    false,
+                    ModelSectionKind::Llm,
                     &llm_options,
                     selected_llm,
                     download,
@@ -951,11 +966,18 @@ pub fn render_models_page(
         .into_any_element()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelSectionKind {
+    Asr,
+    Diarize,
+    Llm,
+}
+
 fn render_model_section(
     t: &Theme,
     root: WeakEntity<RootView>,
     title: &'static str,
-    is_asr: bool,
+    kind: ModelSectionKind,
     options: &[(&'static str, &'static str, &'static str, &'static str)],
     selected_id: &str,
     download: Option<&DownloadProgress>,
@@ -1021,12 +1043,10 @@ fn render_model_section(
                         .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let _ = root_row.update(cx, |r, cx| {
-                                if is_asr {
-                                    r.set_selected_asr(id_str, cx);
-                                } else {
-                                    r.set_selected_llm(id_str, cx);
-                                }
+                            let _ = root_row.update(cx, |r, cx| match kind {
+                                ModelSectionKind::Asr => r.set_selected_asr(id_str, cx),
+                                ModelSectionKind::Llm => r.set_selected_llm(id_str, cx),
+                                ModelSectionKind::Diarize => {}
                             });
                             cx.stop_propagation();
                         })
@@ -1182,6 +1202,1073 @@ fn render_model_section(
                             )
                         })
                 })),
+        )
+        .into_any_element()
+}
+
+/// Active voice-sample enrollment UI state passed into `render_speakers_page`.
+#[derive(Clone, Debug)]
+pub struct SpeakerEnrollUi {
+    pub speaker_id: i64,
+    pub source: SpeakerChannel,
+    pub elapsed_secs: f32,
+    pub level: f32,
+    pub processing: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_speakers_page(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    speakers: &[SpeakerProfileRecord],
+    expanded_speakers: &HashSet<i64>,
+    playing_sample_path: Option<&Path>,
+    editing_speaker_id: Option<i64>,
+    editing_name_buf: &str,
+    caret_visible: bool,
+    enroll_ui: Option<&SpeakerEnrollUi>,
+    enroll_status: Option<&str>,
+    download: Option<&DownloadProgress>,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let model_ready = is_model_downloaded(WESPEAKER_RESNET34_ID);
+    let dl_state = download.filter(|d| d.model_id == WESPEAKER_RESNET34_ID);
+    let is_downloading = dl_state.is_some_and(|d| !d.done);
+    let dl_frac = dl_state.map(|d| d.fraction()).unwrap_or(0.0);
+    let dl_label = dl_state.map(|d| {
+        let mb_done = d.bytes_downloaded as f64 / (1024.0 * 1024.0);
+        let mb_tot = d.total_bytes as f64 / (1024.0 * 1024.0);
+        format!("{:.0}% · {:.0} / {:.0} MB", d.fraction() * 100.0, mb_done, mb_tot)
+    });
+    let add_fade = fades.get("speakers-add-btn").copied().unwrap_or(0.0);
+
+    div()
+        .id("speakers-page")
+        .flex_1()
+        .h_full()
+        .overflow_y_scroll()
+        .bg(rgba(t.bg_canvas))
+        .flex()
+        .flex_col()
+        .items_center()
+        .px(rem(32.))
+        .py(rem(32.))
+        .child(
+            div()
+                .w_full()
+                .max_w(rem(640.))
+                .flex()
+                .flex_col()
+                .gap(rem(20.))
+                // Page header
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rem(4.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(rem(12.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_SERIF)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(rem(26.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child("Speakers"),
+                                )
+                                .child({
+                                    let root_add = root.clone();
+                                    let root_hov = root.clone();
+                                    let bg = lerp_rgb(t.bg_elevated, t.bg_hover, add_fade);
+                                    let bd = lerp_rgb(t.border_color, t.border_strong, add_fade);
+                                    div()
+                                        .id("add-speaker-btn")
+                                        .h(rem(30.))
+                                        .px(rem(11.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(bg))
+                                        .border_1()
+                                        .border_color(rgba(bd))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(6.))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_hov.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "speakers-add-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_add.update(cx, |r, cx| {
+                                                r.create_new_speaker(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_PLUS)
+                                                .w(rem(13.))
+                                                .h(rem(13.))
+                                                .text_color(rgba(t.text_primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(12.5))
+                                                .text_color(rgba(t.text_primary))
+                                                .child("Add Speaker"),
+                                        )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(13.))
+                                .text_color(rgba(t.text_muted))
+                                .child("Memorize speakers via short local voiceprints so transcripts automatically color-code and label them."),
+                        ),
+                )
+                // Model download callout if WeSpeaker isn't downloaded yet
+                .when(!model_ready, |el| {
+                    let root_dl = root.clone();
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(rem(14.))
+                            .py(rem(12.))
+                            .rounded(rem(12.))
+                            .bg(rgba(t.bg_elevated))
+                            .border_1()
+                            .border_color(rgba(t.border_color))
+                            .flex()
+                            .flex_col()
+                            .gap(rem(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(rem(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rem(2.))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(rem(13.))
+                                                    .text_color(rgba(t.text_primary))
+                                                    .child("WeSpeaker ResNet34-LM required"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(12.))
+                                                    .text_color(rgba(t.text_muted))
+                                                    .child("~26 MB · Pure Rust ONNX · 0 MB idle RAM"),
+                                            ),
+                                    )
+                                    .when(!is_downloading, |b| {
+                                        b.child(
+                                            div()
+                                                .id("speakers-dl-model-btn")
+                                                .h(rem(28.))
+                                                .px(rem(11.))
+                                                .rounded(rem(7.))
+                                                .bg(rgba(t.accent_bg))
+                                                .border_1()
+                                                .border_color(rgba(t.accent_border))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .font_family(FONT_UI)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(rem(12.))
+                                                .text_color(rgba(t.accent_text))
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    let _ = root_dl.update(cx, |r, cx| {
+                                                        r.start_model_download(
+                                                            WESPEAKER_RESNET34_ID,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child("Download Model"),
+                                        )
+                                    }),
+                            )
+                            .when(is_downloading, |b| {
+                                b.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rem(4.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(rem(5.))
+                                                .rounded(rem(99.))
+                                                .bg(rgba(t.bg_active))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(dl_frac))
+                                                        .rounded(rem(99.))
+                                                        .bg(rgba(t.accent)),
+                                                ),
+                                        )
+                                        .when_some(dl_label.clone(), |el2, lbl| {
+                                            el2.child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(t.text_muted))
+                                                    .child(lbl),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                })
+                // Optional status toast
+                .when_some(enroll_status, |el, msg| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(rem(12.))
+                            .py(rem(8.))
+                            .rounded(rem(9.))
+                            .bg(rgba(t.bg_sunken))
+                            .border_1()
+                            .border_color(rgba(t.border_subtle))
+                            .font_family(FONT_UI)
+                            .text_size(rem(12.))
+                            .text_color(rgba(t.text_secondary))
+                            .child(msg.to_string()),
+                    )
+                })
+                // Empty state
+                .when(speakers.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .py(rem(40.))
+                            .px(rem(20.))
+                            .rounded(rem(12.))
+                            .bg(rgba(t.bg_elevated))
+                            .border_1()
+                            .border_color(rgba(t.border_color))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(rem(8.))
+                            .child(
+                                svg()
+                                    .data(ICON_SPEAKERS)
+                                    .w(rem(24.))
+                                    .h(rem(24.))
+                                    .text_color(rgba(t.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(13.5))
+                                    .text_color(rgba(t.text_primary))
+                                    .child("No saved speakers yet"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t.text_muted))
+                                    .text_center()
+                                    .child("Add a speaker and record a 3–5 second voice note from your mic or desktop audio. Even without saved profiles, diarization still separates speakers automatically per meeting."),
+                            ),
+                    )
+                })
+                // Saved speakers list
+                .when(!speakers.is_empty(), |el| {
+                    let count = speakers.len();
+                    el.child(
+                        div()
+                            .w_full()
+                            .rounded(rem(12.))
+                            .bg(rgba(t.bg_elevated))
+                            .border_1()
+                            .border_color(rgba(t.border_color))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(speakers.iter().enumerate().map(|(i, sp)| {
+                                let sp_id = sp.id;
+                                let is_last = i + 1 == count;
+                                let acc = t_copy.speaker_accent(sp.color_idx);
+                                let initial = sp
+                                    .name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('S')
+                                    .to_uppercase()
+                                    .to_string();
+                                let is_editing = editing_speaker_id == Some(sp_id);
+                                let is_expanded = expanded_speakers.contains(&sp_id);
+                                let active_enroll = enroll_ui.filter(|e| e.speaker_id == sp_id);
+                                let any_enrolling = enroll_ui.is_some();
+                                let wav_samples = if is_expanded {
+                                    list_speaker_samples(sp_id)
+                                } else {
+                                    Vec::new()
+                                };
+
+                                let subtitle = if sp.sample_count <= 0 {
+                                    "No voiceprint saved yet — record 3–5s of speech".to_string()
+                                } else if sp.sample_count == 1 {
+                                    "1 voiceprint saved".to_string()
+                                } else {
+                                    format!(
+                                        "{} samples · {} voiceprints",
+                                        sp.sample_count,
+                                        sp.embeddings.len()
+                                    )
+                                };
+
+                                let root_name = root.clone();
+                                let root_expand = root.clone();
+                                let root_del = root.clone();
+                                let root_mic = root.clone();
+                                let root_desk = root.clone();
+                                let root_done = root.clone();
+                                let root_cancel = root.clone();
+
+                                div()
+                                    .id(format!("speaker-row-{sp_id}"))
+                                    .px(rem(14.))
+                                    .py(rem(12.))
+                                    .when(!is_last, |r| {
+                                        r.border_b_1().border_color(rgba(t_copy.border_color))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rem(10.))
+                                    // Top row: avatar + name + color swatches + delete
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(rem(10.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(10.))
+                                                    .child(
+                                                        div()
+                                                            .w(rem(32.))
+                                                            .h(rem(32.))
+                                                            .rounded(rem(9.))
+                                                            .bg(rgba(acc.bg))
+                                                            .border_1()
+                                                            .border_color(rgba(acc.border))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .font_family(FONT_SERIF)
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_size(rem(13.))
+                                                            .text_color(rgba(acc.text))
+                                                            .child(initial),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(rem(1.))
+                                                            .child(if is_editing {
+                                                                div()
+                                                                    .h(rem(24.))
+                                                                    .px(rem(7.))
+                                                                    .rounded(rem(6.))
+                                                                    .bg(rgba(t_copy.bg_canvas))
+                                                                    .border_1()
+                                                                    .border_color(rgba(acc.border))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(13.))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_primary,
+                                                                    ))
+                                                                    .child(
+                                                                        editing_name_buf
+                                                                            .to_string(),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .ml(px(1.))
+                                                                            .w(px(1.2))
+                                                                            .h(rem(13.))
+                                                                            .bg(rgba(
+                                                                                t_copy.text_primary,
+                                                                            ))
+                                                                            .opacity(
+                                                                                if caret_visible {
+                                                                                    1.0
+                                                                                } else {
+                                                                                    0.0
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .id(format!(
+                                                                        "speaker-name-{sp_id}"
+                                                                    ))
+                                                                    .cursor_text()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(13.5))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_primary,
+                                                                    ))
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        move |_, _, cx| {
+                                                                            let _ = root_name
+                                                                                .update(cx, |r, cx| {
+                                                                                    r.begin_rename_speaker(sp_id, cx);
+                                                                                });
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
+                                                                    .child(sp.name.clone())
+                                                                    .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .font_family(FONT_UI)
+                                                                    .text_size(rem(11.5))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_muted,
+                                                                    ))
+                                                                    .child(subtitle),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Color palette swatches (11 botanical speaker accents) + dropdown + delete
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(4.))
+                                                    .flex_shrink_0()
+                                                    .children((0..SPEAKER_ACCENT_COUNT).map(
+                                                        |c_idx| {
+                                                            let c_acc =
+                                                                t_copy.speaker_accent(c_idx as u32);
+                                                            let is_cur =
+                                                                (sp.color_idx as usize
+                                                                    % SPEAKER_ACCENT_COUNT)
+                                                                    == c_idx;
+                                                            let root_c = root.clone();
+                                                            div()
+                                                                .id(format!(
+                                                                    "sp-clr-{sp_id}-{c_idx}"
+                                                                ))
+                                                                .w(rem(14.))
+                                                                .h(rem(14.))
+                                                                .rounded(rem(99.))
+                                                                .bg(rgba(c_acc.bg))
+                                                                .border_1()
+                                                                .border_color(rgba(if is_cur {
+                                                                    c_acc.text
+                                                                } else {
+                                                                    c_acc.border
+                                                                }))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    move |_, _, cx| {
+                                                                        let _ = root_c.update(
+                                                                            cx,
+                                                                            |r, cx| {
+                                                                                r.set_speaker_color(
+                                                                                    sp_id,
+                                                                                    c_idx as u32,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .when(is_cur, |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .w(rem(5.))
+                                                                            .h(rem(5.))
+                                                                            .rounded(rem(99.))
+                                                                            .bg(rgba(c_acc.text)),
+                                                                    )
+                                                                })
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .id(format!("sp-exp-{sp_id}"))
+                                                            .ml(rem(4.))
+                                                            .w(rem(24.))
+                                                            .h(rem(24.))
+                                                            .rounded(rem(7.))
+                                                            .bg(rgba(if is_expanded {
+                                                                t_copy.bg_hover
+                                                            } else {
+                                                                t_copy.bg_elevated
+                                                            }))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ = root_expand.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.toggle_speaker_expanded(
+                                                                                sp_id, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                svg()
+                                                                    .data(ICON_CHEVRON_DOWN)
+                                                                    .w(rem(13.))
+                                                                    .h(rem(13.))
+                                                                    .text_color(rgba(
+                                                                        if is_expanded {
+                                                                            t_copy.text_primary
+                                                                        } else {
+                                                                            t_copy.text_muted
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(format!("sp-del-{sp_id}"))
+                                                            .w(rem(24.))
+                                                            .h(rem(24.))
+                                                            .rounded(rem(7.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(rgba(t_copy.bg_hover))
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ = root_del.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.delete_speaker_profile(
+                                                                                sp_id, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                svg()
+                                                                    .data(ICON_TRASH)
+                                                                    .w(rem(13.))
+                                                                    .h(rem(13.))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_muted,
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    // Bottom action bar: voiceprint recording controls
+                                    .child(if let Some(en) = active_enroll {
+                                        div()
+                                            .pl(rem(42.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(rem(10.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(8.))
+                                                    .child(
+                                                        div()
+                                                            .w(rem(8.))
+                                                            .h(rem(8.))
+                                                            .rounded(rem(99.))
+                                                            .bg(rgba(if en.processing {
+                                                                t_copy.accent
+                                                            } else {
+                                                                t_copy.error
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(rem(12.))
+                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .child(if en.processing {
+                                                                "Extracting voiceprint…".to_string()
+                                                            } else {
+                                                                let src = match en.source {
+                                                                    SpeakerChannel::Mic => "Mic",
+                                                                    SpeakerChannel::Desktop => {
+                                                                        "Desktop Audio"
+                                                                    }
+                                                                };
+                                                                format!(
+                                                                    "Listening ({src}) · {:.1}s",
+                                                                    en.elapsed_secs
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when(!en.processing, |el_lv| {
+                                                        let bar_w =
+                                                            (en.level * 64.0).clamp(4.0, 64.0);
+                                                        el_lv.child(
+                                                            div()
+                                                                .w(rem(64.))
+                                                                .h(rem(5.))
+                                                                .rounded(rem(99.))
+                                                                .bg(rgba(t_copy.bg_sunken))
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(rem(bar_w))
+                                                                        .rounded(rem(99.))
+                                                                        .bg(rgba(acc.text)),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(!en.processing, |el_btns| {
+                                                el_btns.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(rem(6.))
+                                                        .child(
+                                                            div()
+                                                                .id(format!(
+                                                                    "sp-en-cancel-{sp_id}"
+                                                                ))
+                                                                .h(rem(24.))
+                                                                .px(rem(9.))
+                                                                .rounded(rem(6.))
+                                                                .bg(rgba(t_copy.bg_sunken))
+                                                                .border_1()
+                                                                .border_color(rgba(
+                                                                    t_copy.border_color,
+                                                                ))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .font_family(FONT_UI)
+                                                                .text_size(rem(11.5))
+                                                                .text_color(rgba(
+                                                                    t_copy.text_secondary,
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    move |_, _, cx| {
+                                                                        let _ = root_cancel.update(
+                                                                            cx,
+                                                                            |r, cx| {
+                                                                                r.cancel_speaker_enroll(cx);
+                                                                            },
+                                                                        );
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .child("Cancel"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(format!("sp-en-done-{sp_id}"))
+                                                                .h(rem(24.))
+                                                                .px(rem(9.))
+                                                                .rounded(rem(6.))
+                                                                .bg(rgba(acc.bg))
+                                                                .border_1()
+                                                                .border_color(rgba(acc.border))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(rem(4.))
+                                                                .font_family(FONT_UI)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(rem(11.5))
+                                                                .text_color(rgba(acc.text))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    move |_, _, cx| {
+                                                                        let _ = root_done.update(
+                                                                            cx,
+                                                                            |r, cx| {
+                                                                                r.finish_speaker_enroll(cx);
+                                                                            },
+                                                                        );
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    svg()
+                                                                        .data(ICON_STOP)
+                                                                        .w(rem(9.))
+                                                                        .h(rem(9.))
+                                                                        .text_color(rgba(acc.text)),
+                                                                )
+                                                                .child("Save Sample"),
+                                                        ),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .pl(rem(42.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(rem(6.))
+                                            .child(
+                                                div()
+                                                    .id(format!("sp-rec-mic-{sp_id}"))
+                                                    .h(rem(24.))
+                                                    .px(rem(9.))
+                                                    .rounded(rem(6.))
+                                                    .bg(rgba(t_copy.bg_sunken))
+                                                    .border_1()
+                                                    .border_color(rgba(t_copy.border_subtle))
+                                                    .when(!any_enrolling, |b| {
+                                                        b.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ = root_mic.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.start_speaker_enroll(
+                                                                                sp_id,
+                                                                                SpeakerChannel::Mic,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(5.))
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(t_copy.text_secondary))
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_PLAY)
+                                                            .w(rem(9.))
+                                                            .h(rem(9.))
+                                                            .text_color(rgba(acc.text)),
+                                                    )
+                                                    .child("Record Voice Note"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(format!("sp-rec-desk-{sp_id}"))
+                                                    .h(rem(24.))
+                                                    .px(rem(9.))
+                                                    .rounded(rem(6.))
+                                                    .bg(rgba(t_copy.bg_sunken))
+                                                    .border_1()
+                                                    .border_color(rgba(t_copy.border_subtle))
+                                                    .when(!any_enrolling, |b| {
+                                                        b.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ = root_desk.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.start_speaker_enroll(
+                                                                                sp_id,
+                                                                                SpeakerChannel::Desktop,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(5.))
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(t_copy.text_secondary))
+                                                    .child(
+                                                        svg()
+                                                            .data(ICON_PLAY)
+                                                            .w(rem(9.))
+                                                            .h(rem(9.))
+                                                            .text_color(rgba(t_copy.text_muted)),
+                                                    )
+                                                    .child("Sample from Audio"),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    // Expandable voice-sample playback dropdown
+                                    .when(is_expanded, |row_el| {
+                                        row_el.child(
+                                            div()
+                                                .ml(rem(42.))
+                                                .mt(rem(2.))
+                                                .p(rem(8.))
+                                                .rounded(rem(8.))
+                                                .bg(rgba(t_copy.bg_sunken))
+                                                .border_1()
+                                                .border_color(rgba(t_copy.border_subtle))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(rem(5.))
+                                                .when(wav_samples.is_empty(), |el_empty| {
+                                                    el_empty.child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .text_size(rem(11.5))
+                                                            .text_color(rgba(t_copy.text_muted))
+                                                            .child("No playable audio clips saved yet — record a voice note or sample from audio."),
+                                                    )
+                                                })
+                                                .children(wav_samples.into_iter().enumerate().map(
+                                                    |(idx, sample)| {
+                                                        let is_playing = playing_sample_path
+                                                            .is_some_and(|p| p == sample.path);
+                                                        let play_path = sample.path.clone();
+                                                        let del_path = sample.path.clone();
+                                                        let root_play = root.clone();
+                                                        let root_sdel = root.clone();
+                                                        div()
+                                                            .id(format!("sp-wav-{sp_id}-{idx}"))
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(rem(8.))
+                                                            .px(rem(6.))
+                                                            .py(rem(4.))
+                                                            .rounded(rem(6.))
+                                                            .bg(rgba(if is_playing {
+                                                                acc.bg
+                                                            } else {
+                                                                t_copy.bg_elevated
+                                                            }))
+                                                            .border_1()
+                                                            .border_color(rgba(if is_playing {
+                                                                acc.border
+                                                            } else {
+                                                                t_copy.border_subtle
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(rem(7.))
+                                                                    .cursor_pointer()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        move |_, _, cx| {
+                                                                            let p = play_path.clone();
+                                                                            let _ = root_play.update(
+                                                                                cx,
+                                                                                |r, cx| {
+                                                                                    r.toggle_play_speaker_sample(
+                                                                                        p, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w(rem(20.))
+                                                                            .h(rem(20.))
+                                                                            .rounded(rem(99.))
+                                                                            .bg(rgba(acc.bg))
+                                                                            .border_1()
+                                                                            .border_color(rgba(
+                                                                                acc.border,
+                                                                            ))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(
+                                                                                svg()
+                                                                                    .data(
+                                                                                        if is_playing
+                                                                                        {
+                                                                                            ICON_STOP
+                                                                                        } else {
+                                                                                            ICON_PLAY
+                                                                                        },
+                                                                                    )
+                                                                                    .w(rem(8.5))
+                                                                                    .h(rem(8.5))
+                                                                                    .text_color(
+                                                                                        rgba(
+                                                                                            acc.text,
+                                                                                        ),
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(FONT_UI)
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_size(rem(12.))
+                                                                            .text_color(rgba(
+                                                                                if is_playing {
+                                                                                    acc.text
+                                                                                } else {
+                                                                                    t_copy.text_primary
+                                                                                },
+                                                                            ))
+                                                                            .child(format!(
+                                                                                "Voice Sample {}",
+                                                                                idx + 1
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(FONT_MONO)
+                                                                            .text_size(rem(11.))
+                                                                            .text_color(rgba(
+                                                                                if is_playing {
+                                                                                    acc.text_muted
+                                                                                } else {
+                                                                                    t_copy.text_muted
+                                                                                },
+                                                                            ))
+                                                                            .child(format!(
+                                                                                "{:.1}s",
+                                                                                sample.duration_secs
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(format!(
+                                                                        "sp-wav-del-{sp_id}-{idx}"
+                                                                    ))
+                                                                    .w(rem(20.))
+                                                                    .h(rem(20.))
+                                                                    .rounded(rem(5.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(rgba(t_copy.bg_hover))
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        move |_, _, cx| {
+                                                                            let p = del_path.clone();
+                                                                            let _ = root_sdel.update(
+                                                                                cx,
+                                                                                |r, cx| {
+                                                                                    r.delete_speaker_sample(
+                                                                                        p, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
+                                                                    .child(
+                                                                        svg()
+                                                                            .data(ICON_TRASH)
+                                                                            .w(rem(11.))
+                                                                            .h(rem(11.))
+                                                                            .text_color(rgba(
+                                                                                t_copy.text_muted,
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    })
+                            })),
+                    )
+                }),
         )
         .into_any_element()
 }

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
+pub const WESPEAKER_RESNET34_ID: &str = "wespeaker-resnet34-lm";
 pub const BLURB_JOT_0_6B_ID: &str = "blurb-jot-0.6b-q4";
 pub const BLURB_BRIEF_1_7B_ID: &str = "blurb-brief-0.6b-q8";
 pub const QWEN3_0_6B_ID: &str = "qwen3-0.6b-q4";
@@ -25,6 +26,19 @@ const PARAKEET_V3_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
     approx_bytes: 711_000_000,
 }];
+
+const WESPEAKER_RESNET34_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "voxceleb_resnet34_LM.onnx",
+        url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx",
+        approx_bytes: 26_600_000,
+    },
+    ModelFileSpec {
+        filename: "pyannote_segmentation_3_0.onnx",
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx",
+        approx_bytes: 5_990_000,
+    },
+];
 
 const QWEN3_0_6B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "Qwen3-0.6B-Q4_K_M.gguf",
@@ -47,6 +61,7 @@ const QWEN3_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
 pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
     match model_id {
         PARAKEET_V3_ID => PARAKEET_V3_FILES,
+        WESPEAKER_RESNET34_ID => WESPEAKER_RESNET34_FILES,
         QWEN3_0_6B_ID => QWEN3_0_6B_FILES,
         QWEN3_1_7B_ID => QWEN3_1_7B_FILES,
         QWEN3_4B_ID => QWEN3_4B_FILES,
@@ -57,6 +72,26 @@ pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
 pub fn asr_gguf_path(model_id: &str) -> Option<PathBuf> {
     let spec = files_for_model(model_id).first()?;
     Some(model_dir(model_id).join(spec.filename))
+}
+
+pub fn diarize_onnx_path(model_id: &str) -> Option<PathBuf> {
+    let spec = files_for_model(model_id).first()?;
+    let path = model_dir(model_id).join(spec.filename);
+    if fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+pub fn diarize_segmentation_onnx_path(model_id: &str) -> Option<PathBuf> {
+    let spec = files_for_model(model_id).get(1)?;
+    let path = model_dir(model_id).join(spec.filename);
+    if fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn find_first_gguf_in_dir(dir: &std::path::Path) -> Option<PathBuf> {

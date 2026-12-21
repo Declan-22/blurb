@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Bounds, Font, FontFeatures, FontStyle, FontWeight, HighlightStyle, Hsla,
-    MouseButton, ShapedLine, StyledText, TextRun, WeakEntity, Window, canvas, deferred, div, fill,
-    point, prelude::*, px, rgba, size as gpui_size, svg,
+    MouseButton, ScrollHandle, ShapedLine, StyledText, TextRun, WeakEntity, Window, canvas,
+    deferred, div, fill, point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
@@ -1447,8 +1447,67 @@ pub fn is_from_user_notes(text: &str, user_doc: &NoteDoc) -> bool {
 
 /// Renders the Enhanced Notes view with live streaming, checklists,
 /// identical click-drag `ShapedLine` text selection (`Ctrl+A` / `Ctrl+C`),
+fn estimate_enhanced_block_height_rem(b: &NoteBlock, col_w_rem: f32, vis_idx: usize) -> f32 {
+    if b.kind == BlockKind::Paragraph && super::math_render::extract_pure_display_math(&b.text).is_some() {
+        return 56.0;
+    }
+    let indent_rem = match b.kind {
+        BlockKind::Bullet | BlockKind::Checklist { .. } => 26.0 + b.indent as f32 * 20.0,
+        _ => 8.0,
+    };
+    let inner_w = (col_w_rem - indent_rem).max(160.0);
+    let (avg_char_w, line_h, extra) = match b.kind {
+        BlockKind::Heading => (9.4, 24.0, if vis_idx > 0 { 16.0 } else { 2.0 }),
+        BlockKind::Heading2 => (8.0, 21.0, if vis_idx > 0 { 10.0 } else { 1.0 }),
+        _ => (7.3, 21.5, 3.0),
+    };
+    let chars_per_line = (inner_w / avg_char_w).max(14.0);
+    let has_math = b.text.contains('$') || b.text.contains("\\(") || b.text.contains("\\[");
+    let eff_len = b.text.chars().count() as f32 * if has_math { 1.12 } else { 1.0 };
+    let lines = (eff_len / chars_per_line).ceil().max(1.0);
+    let math_line_bump = if has_math { 4.0 } else { 0.0 };
+    lines * (line_h + math_line_bump) + extra
+}
+
+fn render_shimmer_text(
+    text: &str,
+    anim_secs: f32,
+    base_color: u32,
+    highlight_color: u32,
+    opacity: f32,
+) -> AnyElement {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len().max(1) as f32;
+    let cycle = 1.75_f32;
+    let phase = (anim_secs % cycle) / cycle;
+    let sweep_pos = -5.0 + phase * (n + 10.0);
+    let alpha = opacity.clamp(0.0, 1.0);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .children(chars.into_iter().enumerate().map(|(i, ch)| {
+            let d = i as f32 - sweep_pos;
+            let glow = (-d * d / 11.0).exp().clamp(0.0, 1.0);
+            let col = with_alpha(lerp_rgb(base_color, highlight_color, glow), alpha);
+            div()
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(rem(12.5))
+                .text_color(rgba(col))
+                .child(ch.to_string())
+        }))
+        .into_any_element()
+}
+
+pub const ENHANCE_BANNER_FADE_SECS: f32 = 0.18;
+pub const ENHANCE_BANNER_SLIDE_SECS: f32 = 0.22;
+pub const ENHANCE_BANNER_EXIT_TOTAL_SECS: f32 =
+    ENHANCE_BANNER_FADE_SECS + ENHANCE_BANNER_SLIDE_SECS;
+
 /// AI-generated text in `text_muted` while reused user notes stay `text_primary`,
 /// and 100% verbatim transcript quote hover cards powered by `crate::enhance::ground_bullet`.
+/// Virtualized: only builds GPUI elements (and math trees) for blocks overlapping the viewport (+overscan).
 #[allow(clippy::too_many_arguments)]
 pub fn render_enhanced_view(
     t: &Theme,
@@ -1458,78 +1517,103 @@ pub fn render_enhanced_view(
     enhanced_from_user: &[bool],
     enhanced_grounded: &[Option<crate::enhance::GroundedQuote>],
     enhanced_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    enhanced_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
+    scroll_handle: &ScrollHandle,
+    col_w_rem: f32,
     is_enhancing: bool,
+    enhance_anim_secs: f32,
+    banner_exit: Option<(&str, f32, f32)>,
     status_text: Option<&str>,
     hovered_bullet: Option<usize>,
     search_query: &str,
+    _fades: &HashMap<String, f32>,
+    window: &Window,
 ) -> AnyElement {
     let t_copy = *t;
 
-    if enhanced_markdown.trim().is_empty() && !is_enhancing {
+    if enhanced_markdown.trim().is_empty() && !is_enhancing && banner_exit.is_none() {
         return div()
             .w_full()
-            .p(rem(18.))
-            .rounded(rem(12.))
-            .bg(rgba(t.bg_sunken))
-            .border_1()
-            .border_color(rgba(t.border_color))
+            .py(rem(8.))
             .flex()
             .flex_col()
             .items_start()
-            .gap(rem(8.))
-            .child(
-                div()
-                    .font_family(FONT_UI)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(rem(14.))
-                    .text_color(rgba(t.text_primary))
-                    .child("Not enhanced yet"),
-            )
+            .gap(rem(6.))
             .child(
                 div()
                     .font_family(FONT_UI)
                     .text_size(rem(13.))
                     .text_color(rgba(t.text_muted))
-                    .child("Blurb preserves your `# Headers` and expands your rough jottings locally using the transcript."),
+                    .child("No enhanced notes yet"),
             )
-            .when_some(status_text, |el, st| {
+            .when_some(status_text.filter(|s| !s.is_empty()), |el, st| {
                 el.child(
                     div()
                         .font_family(FONT_UI)
                         .text_size(rem(12.))
-                        .text_color(rgba(t.text_secondary))
+                        .text_color(rgba(t.text_muted))
                         .child(st.to_string()),
                 )
             })
-            .child(
-                div()
-                    .id("enhance-now-btn")
-                    .mt(rem(4.))
-                    .h(rem(30.))
-                    .px(rem(14.))
-                    .rounded(rem(8.))
-                    .bg(rgba(t.text_primary))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(rem(12.5))
-                    .text_color(rgba(t.bg_canvas))
-                    .on_mouse_down(MouseButton::Left, {
-                        let root = root.clone();
-                        move |_, _, cx| {
-                            let _ = root.update(cx, |r, cx| r.start_enhancement(cx));
-                            cx.stop_propagation();
-                        }
-                    })
-                    .child("Enhance notes"),
-            )
             .into_any_element();
     }
 
     let active_status = status_text.filter(|s| !s.is_empty());
+
+    // Virtualize enhanced blocks so off-screen math & prose blocks cost 0 GPUI nodes per frame.
+    let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+    let row_gap_rem = 3.0_f32;
+    let visible_blocks: Vec<(usize, &NoteBlock)> = enhanced_doc
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !(b.kind == BlockKind::Paragraph && b.text.trim().is_empty()))
+        .collect();
+
+    let mut cum_y_rem = 0.0_f32;
+    let mut layouts: Vec<(usize, usize, &NoteBlock, f32, f32)> =
+        Vec::with_capacity(visible_blocks.len());
+    {
+        let heights_map = enhanced_row_heights.borrow();
+        for (vis_idx, (idx, b)) in visible_blocks.into_iter().enumerate() {
+            let h = heights_map
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| estimate_enhanced_block_height_rem(b, col_w_rem, vis_idx));
+            layouts.push((vis_idx, idx, b, cum_y_rem, h));
+            cum_y_rem += h + row_gap_rem;
+        }
+    }
+    let total_list_h = (cum_y_rem - row_gap_rem).max(0.0);
+    let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
+    let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
+    let overscan_rem = 450.0_f32;
+    let min_vis_y = (scroll_y_rem - overscan_rem).max(0.0);
+    let max_vis_y = scroll_y_rem + vp_h_rem + overscan_rem;
+
+    let vis_start = layouts
+        .partition_point(|(_, _, _, top, h)| top + h < min_vis_y)
+        .min(layouts.len());
+    let vis_end = layouts
+        .partition_point(|(_, _, _, top, _)| *top <= max_vis_y)
+        .max(vis_start)
+        .min(layouts.len());
+
+    let top_spacer_rem = if vis_start > 0 {
+        (layouts[vis_start].3 - row_gap_rem).max(0.0)
+    } else {
+        0.0
+    };
+    let bottom_spacer_rem = if vis_end < layouts.len() {
+        let rendered_end_y = if vis_end > 0 {
+            layouts[vis_end - 1].3 + layouts[vis_end - 1].4
+        } else {
+            0.0
+        };
+        (total_list_h - rendered_end_y - row_gap_rem).max(0.0)
+    } else {
+        0.0
+    };
 
     div()
         .w_full()
@@ -1537,69 +1621,87 @@ pub fn render_enhanced_view(
         .flex()
         .flex_col()
         .gap(rem(3.))
-        // Only show a subtle status row while actively enhancing or displaying a status message
-        .when(is_enhancing || active_status.is_some(), |el| {
+        // Live status bar with light-sweep shimmer text (text_faint -> text_secondary),
+        // elapsed timer, and two-phase exit animation (fade out first, then slide content up)
+        .when(is_enhancing || banner_exit.is_some() || active_status.is_some(), |el| {
+            let (status_msg, display_secs, use_shimmer, banner_opacity, height_frac) =
+                if is_enhancing {
+                    (
+                        active_status.unwrap_or("Enhancing locally…"),
+                        enhance_anim_secs,
+                        true,
+                        1.0_f32,
+                        1.0_f32,
+                    )
+                } else if let Some((exit_status, frozen_secs, exit_t)) = banner_exit {
+                    let ease_out = |p: f32| {
+                        let inv = 1.0 - p.clamp(0.0, 1.0);
+                        1.0 - inv * inv * inv
+                    };
+                    if exit_t < ENHANCE_BANNER_FADE_SECS {
+                        let fade_p = (exit_t / ENHANCE_BANNER_FADE_SECS).clamp(0.0, 1.0);
+                        (exit_status, frozen_secs, true, 1.0 - ease_out(fade_p), 1.0)
+                    } else {
+                        let slide_p = ((exit_t - ENHANCE_BANNER_FADE_SECS)
+                            / ENHANCE_BANNER_SLIDE_SECS)
+                            .clamp(0.0, 1.0);
+                        (exit_status, frozen_secs, true, 0.0, 1.0 - ease_out(slide_p))
+                    }
+                } else {
+                    (active_status.unwrap_or(""), 0.0, false, 1.0, 1.0)
+                };
+
+            let banner_h_rem = 28.0 * height_frac;
+
             el.child(
                 div()
-                    .mb(rem(4.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(rem(8.))
+                    .w_full()
+                    .h(rem(banner_h_rem))
+                    .overflow_hidden()
+                    .flex_shrink_0()
                     .child(
                         div()
-                            .font_family(FONT_UI)
-                            .text_size(rem(12.))
-                            .text_color(rgba(t.text_muted))
-                            .child(if let Some(st) = active_status {
-                                st.to_string()
+                            .h(rem(22.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(if use_shimmer {
+                                render_shimmer_text(
+                                    status_msg,
+                                    display_secs,
+                                    t.text_faint,
+                                    t.text_secondary,
+                                    banner_opacity,
+                                )
                             } else {
-                                "Enhancing locally…".to_string()
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(with_alpha(t.text_muted, banner_opacity)))
+                                    .child(status_msg.to_string())
+                                    .into_any_element()
                             }),
-                    )
-                    .when(is_enhancing, |row| {
-                        row.child(
-                            div()
-                                .id("enhance-stop-btn")
-                                .h(rem(24.))
-                                .px(rem(10.))
-                                .rounded(rem(7.))
-                                .bg(rgba(t.bg_sunken))
-                                .border_1()
-                                .border_color(rgba(t.border_color))
-                                .hover(|s| s.bg(rgba(t.bg_hover)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .font_family(FONT_UI)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(rem(11.5))
-                                .text_color(rgba(t.text_secondary))
-                                .on_mouse_down(MouseButton::Left, {
-                                    let root = root.clone();
-                                    move |_, _, cx| {
-                                        let _ = root.update(cx, |r, cx| r.cancel_enhancement(cx));
-                                        cx.stop_propagation();
-                                    }
-                                })
-                                .child("Stop"),
-                        )
-                    }),
+                    ),
             )
         })
+        .when(top_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())
+        })
         .children(
-            enhanced_doc
-                .blocks
+            layouts[vis_start..vis_end]
                 .iter()
-                .enumerate()
-                .filter(|(_, b)| !(b.kind == BlockKind::Paragraph && b.text.trim().is_empty()))
-                .enumerate()
-                .map(|(vis_idx, (idx, b))| {
+                .map(|&(vis_idx, idx, b, _, est_h)| {
                     let sel_cols = enhanced_doc.block_selection_cols(idx);
                     let heading_level = b.kind.heading_level();
                     let is_checked = matches!(b.kind, BlockKind::Checklist { checked: true });
                     let bounds_ref = enhanced_bounds.clone();
+                    let heights_ref = enhanced_row_heights.clone();
+                    let extra_margin_rem = match b.kind {
+                        BlockKind::Heading => if vis_idx > 0 { 16.0 } else { 2.0 },
+                        BlockKind::Heading2 => if vis_idx > 0 { 10.0 } else { 1.0 },
+                        _ => 3.0,
+                    };
 
                     let is_ai_muted = !enhanced_from_user.get(idx).copied().unwrap_or(false);
                     let math_text_color = if is_checked {
@@ -1668,7 +1770,7 @@ pub fn render_enhanced_view(
                         .child(
                             canvas(
                                 |_, _, _| {},
-                                move |bounds, _, _, _| {
+                                move |bounds, _, window, _| {
                                     bounds_ref.borrow_mut().insert(
                                         idx,
                                         (
@@ -1678,6 +1780,12 @@ pub fn render_enhanced_view(
                                             (bounds.origin.y + bounds.size.height).as_f32(),
                                         ),
                                     );
+                                    let s = (window.rem_size().as_f32() / 16.0).max(0.5);
+                                    let actual_h =
+                                        bounds.size.height.as_f32() / s + extra_margin_rem;
+                                    if actual_h > 8.0 && (actual_h - est_h).abs() > 0.5 {
+                                        heights_ref.borrow_mut().insert(idx, actual_h);
+                                    }
                                 },
                             )
                             .absolute()
@@ -1915,6 +2023,9 @@ pub fn render_enhanced_view(
                     }
                 }),
         )
+        .when(bottom_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(bottom_spacer_rem)).flex_shrink_0())
+        })
         .into_any_element()
 }
 

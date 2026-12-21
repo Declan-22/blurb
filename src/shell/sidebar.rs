@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, PathBuilder, WeakEntity, Window, canvas, deferred, div,
-    point, prelude::*, px, rgba, svg,
+    AnyElement, FontWeight, MouseButton, PathBuilder, ScrollHandle, WeakEntity, Window, canvas,
+    deferred, div, point, prelude::*, px, rgba, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
@@ -37,6 +37,7 @@ pub struct SidebarItemMenu {
 pub fn render_sidebar(
     t: &Theme,
     root: WeakEntity<RootView>,
+    scroll_handle: &ScrollHandle,
     active_target: Option<TabTarget>,
     open_menu_target: Option<SidebarMenuTarget>,
     spaces: &[SpaceRecord],
@@ -209,6 +210,17 @@ pub fn render_sidebar(
         .child(
             div()
                 .id("sidebar-spaces-scroll")
+                .track_scroll(scroll_handle)
+                .on_mouse_down(MouseButton::Middle, {
+                    let root_as = root.clone();
+                    let scroll_as = scroll_handle.clone();
+                    move |ev, _, cx| {
+                        let _ = root_as.update(cx, |r, cx| {
+                            r.start_autoscroll(scroll_as.clone(), ev.position, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()

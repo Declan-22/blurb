@@ -20,20 +20,19 @@ use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::modals::{
-    CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState,
-    render_create_modal, render_delete_confirm_modal,
+    CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState, DeleteTarget,
+    SpeakerMergeModalState, SpeakerMergeScope, SpeakerMergeTarget, render_create_modal,
+    render_delete_confirm_modal, render_speaker_merge_modal,
 };
 use super::note_editor::{
-    NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block, render_block_editor,
-    render_enhanced_view, shape_text_line,
+    ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block,
+    render_block_editor, render_enhanced_view, shape_text_line,
 };
-use super::pages::{
-    CollectionKind, SpeakerEnrollUi, render_collection_page, render_models_page,
-    render_speakers_page,
-};
+use super::pages::{CollectionKind, render_collection_page, render_models_page};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
+use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
     render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
@@ -41,15 +40,19 @@ use super::transcript_card::{
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
-    EnrollEvent, SamplePlayer, VoiceEnrollSession, delete_all_speaker_samples,
-    delete_speaker_sample_wav, merge_speaker_embedding, save_speaker_sample_wav,
+    DiarizerSync, EnrollEvent, SamplePlayer, VoiceEnrollSession, delete_all_speaker_samples,
+    delete_speaker_sample_wav, merge_speaker_embedding, move_speaker_samples,
+    save_speaker_sample_wav,
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession};
 use crate::icons::{
-    ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE, ICON_SPARK, ICON_STOP,
-    ICON_TRANSCRIPT, icon_by_name,
+    ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
+    ICON_SPARK, ICON_STOP, ICON_TRANSCRIPT, icon_by_name,
 };
-use crate::models::{self, DownloadProgress, PARAKEET_V3_ID, QWEN3_0_6B_ID, WESPEAKER_RESNET34_ID};
+use crate::models::{
+    self, DownloadProgress, KOMMA_BRIEF_1_7B_ID, KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID,
+    WESPEAKER_RESNET34_ID,
+};
 use crate::persist::{
     FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, Store,
     TabRecord, TabTarget, TranscriptSegment,
@@ -89,6 +92,21 @@ pub enum FocusTarget {
     Notes,
     TranscriptSearch,
     SpeakerName,
+}
+
+struct EnhanceBannerExit {
+    meeting_id: i64,
+    last_status: String,
+    frozen_elapsed_secs: f32,
+    started_at: Instant,
+}
+
+struct AutoScrollState {
+    handle: ScrollHandle,
+    origin: Point<gpui::Pixels>,
+    cursor: Point<gpui::Pixels>,
+    started_at: Instant,
+    dragged: bool,
 }
 
 pub struct RootView {
@@ -142,6 +160,7 @@ pub struct RootView {
     icon_picker_open: bool,
     create_modal: Option<CreateModalState>,
     delete_modal: Option<DeleteConfirmModalState>,
+    speaker_merge_modal: Option<SpeakerMergeModalState>,
     sidebar_item_menu: Option<SidebarItemMenu>,
     sidebar_item_menu_progress: f32,
 
@@ -204,6 +223,9 @@ pub struct RootView {
     transcript_search_animating: bool,
     transcript_search_query: String,
     meeting_scroll: ScrollHandle,
+    page_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
+    autoscroll: Option<AutoScrollState>,
     transcript_scroll_pending: bool,
     transcript_ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
     transcript_row_heights: Rc<RefCell<HashMap<i64, f32>>>,
@@ -214,6 +236,7 @@ pub struct RootView {
     transcript_scroll: ScrollHandle,
     /// `(origin_mouse_y, origin_scroll_y, track_travel, max_scroll_y)` while dragging the transcript scrollbar thumb.
     transcript_scrollbar_drag: Option<(f32, f32, f32, f32)>,
+    speaker_merge_scrollbar_drag: Option<(f32, f32, f32, f32)>,
     audio_settings_open: bool,
     model_picker_open: bool,
     transcript_popover_progress: f32,
@@ -231,7 +254,8 @@ pub struct RootView {
     // Speaker diarization & voiceprint profile state
     speakers: Vec<SpeakerProfileRecord>,
     diarize_enabled: bool,
-    expanded_speakers: HashSet<i64>,
+    open_speaker_clips_id: Option<i64>,
+    last_speaker_clips_id: Option<i64>,
     sample_player: Option<SamplePlayer>,
     editing_speaker_id: Option<i64>,
     editing_speaker_name: String,
@@ -241,6 +265,8 @@ pub struct RootView {
 
     // On-demand local AI note enhancement session (dropped immediately on completion)
     enhance_session: Option<EnhanceSession>,
+    enhance_started_at: Instant,
+    enhance_banner_exit: Option<EnhanceBannerExit>,
     enhance_status: Option<String>,
     hovered_enhanced_bullet: Option<usize>,
     enhanced_doc: NoteDoc,
@@ -248,6 +274,7 @@ pub struct RootView {
     enhanced_grounded: Vec<Option<crate::enhance::GroundedQuote>>,
     enhanced_selecting: bool,
     enhanced_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    enhanced_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
 }
 
 impl RootView {
@@ -286,8 +313,22 @@ impl RootView {
             .unwrap_or_else(|| PARAKEET_V3_ID.to_string());
         let selected_llm = store
             .get("model.llm")
-            .filter(|id| !models::files_for_model(id).is_empty())
-            .unwrap_or_else(|| QWEN3_0_6B_ID.to_string());
+            .map(|id| match id.as_str() {
+                "blurb-jot-0.6b-q4" => KOMMA_JOT_0_6B_ID.to_string(),
+                "blurb-brief-0.6b-q8" | "komma-brief-0.6b-q8" => KOMMA_BRIEF_1_7B_ID.to_string(),
+                _ => id,
+            })
+            .filter(|id| {
+                matches!(id.as_str(), KOMMA_JOT_0_6B_ID | KOMMA_BRIEF_1_7B_ID)
+                    || !models::files_for_model(id).is_empty()
+            })
+            .unwrap_or_else(|| {
+                if models::is_model_downloaded(KOMMA_BRIEF_1_7B_ID) {
+                    KOMMA_BRIEF_1_7B_ID.to_string()
+                } else {
+                    KOMMA_JOT_0_6B_ID.to_string()
+                }
+            });
         let selected_input_device = store
             .get("audio.input_device")
             .filter(|s| !s.trim().is_empty());
@@ -336,6 +377,7 @@ impl RootView {
             icon_picker_open: false,
             create_modal: None,
             delete_modal: None,
+            speaker_merge_modal: None,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
             toolbar_tooltip_hover: None,
@@ -392,6 +434,9 @@ impl RootView {
             transcript_search_animating: false,
             transcript_search_query: String::new(),
             meeting_scroll: ScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            autoscroll: None,
             transcript_scroll_pending: false,
             transcript_ts_marks: Rc::new(RefCell::new(HashMap::new())),
             transcript_row_heights: Rc::new(RefCell::new(HashMap::new())),
@@ -401,6 +446,7 @@ impl RootView {
             sticky_ts_animating: false,
             transcript_scroll: ScrollHandle::new(),
             transcript_scrollbar_drag: None,
+            speaker_merge_scrollbar_drag: None,
             audio_settings_open: false,
             model_picker_open: false,
             transcript_popover_progress: 0.0,
@@ -414,7 +460,8 @@ impl RootView {
             model_download_snapshot: None,
             speakers,
             diarize_enabled,
-            expanded_speakers: HashSet::new(),
+            open_speaker_clips_id: None,
+            last_speaker_clips_id: None,
             sample_player: None,
             editing_speaker_id: None,
             editing_speaker_name: String::new(),
@@ -422,6 +469,8 @@ impl RootView {
             enroll_ui: None,
             enroll_status: None,
             enhance_session: None,
+            enhance_started_at: Instant::now(),
+            enhance_banner_exit: None,
             enhance_status: None,
             hovered_enhanced_bullet: None,
             enhanced_doc: NoteDoc::from_markdown(""),
@@ -429,6 +478,7 @@ impl RootView {
             enhanced_grounded: Vec::new(),
             enhanced_selecting: false,
             enhanced_text_bounds: Rc::new(RefCell::new(HashMap::new())),
+            enhanced_row_heights: Rc::new(RefCell::new(HashMap::new())),
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -471,6 +521,7 @@ impl RootView {
                 self.active_meeting_id = Some(mid);
                 self.block_text_bounds.borrow_mut().clear();
                 self.enhanced_text_bounds.borrow_mut().clear();
+        self.enhanced_row_heights.borrow_mut().clear();
                 self.enhanced_selecting = false;
                 if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
                     self.note_doc = NoteDoc::from_markdown(&m.raw_notes);
@@ -1464,6 +1515,35 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn open_create_speaker_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        let used: Vec<u32> = self.speakers.iter().map(|s| s.color_idx).collect();
+        let default_color = (0..(theme::SPEAKER_ACCENT_COUNT as u32))
+            .find(|c| !used.contains(c))
+            .unwrap_or((self.speakers.len() % theme::SPEAKER_ACCENT_COUNT) as u32);
+        self.create_modal = Some(CreateModalState::new_speaker(default_color));
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_edit_speaker_modal(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id).cloned() else {
+            return;
+        };
+        self.close_menu(cx);
+        self.close_sidebar_item_menu(cx);
+        self.folder_picker_open = false;
+        self.icon_picker_open = false;
+        self.create_modal = Some(CreateModalState::edit_speaker(&sp));
+        self.reset_caret_blink();
+        self.start_create_modal_fade(cx);
+        cx.notify();
+    }
+
     pub fn open_create_folder_modal(&mut self, space_id: i64, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
@@ -1812,19 +1892,65 @@ impl RootView {
                 self.folders = self.store.folders();
                 self.open_or_focus(TabTarget::Folder(fid), cx);
             }
+            (Some(sp_id), CreateModalKind::Speaker) => {
+                let sp_color = (modal.color_idx % theme::SPEAKER_ACCENT_COUNT) as u32;
+                self.store
+                    .update_speaker_profile(sp_id, name, &modal.icon, sp_color);
+                self.speakers = self.store.speakers();
+                if let Some(session) = self.recording_session.as_ref() {
+                    session.push_diarizer_sync(DiarizerSync::UpdateProfile {
+                        speaker_id: sp_id,
+                        name: name.to_string(),
+                        color_idx: sp_color,
+                        saved_profiles: self.speakers.clone(),
+                    });
+                }
+                if let Some(mid) = self.active_meeting_id {
+                    self.segments = self.store.segments_for_meeting(mid);
+                }
+            }
+            (None, CreateModalKind::Speaker) => {
+                let sp_color = (modal.color_idx % theme::SPEAKER_ACCENT_COUNT) as u32;
+                let sp_id = self
+                    .store
+                    .create_speaker_with_icon(name, &modal.icon, sp_color, &[], 0);
+                self.speakers = self.store.speakers();
+                self.open_speaker_clips_id = Some(sp_id);
+                self.last_speaker_clips_id = Some(sp_id);
+                self.animate_fade("sp-clips-pop", 1.0, cx);
+                self.enroll_status = None;
+            }
         }
         self.close_create_modal(cx);
     }
 
     pub fn set_selected_asr(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !models::is_model_downloaded(id) {
+            return;
+        }
         self.selected_asr = id.to_string();
         self.store.set("model.asr", id);
         cx.notify();
     }
 
     pub fn set_selected_llm(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !models::is_model_downloaded(id) {
+            return;
+        }
         self.selected_llm = id.to_string();
         self.store.set("model.llm", id);
+        cx.notify();
+    }
+
+    pub fn uninstall_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        models::delete_model_files(model_id);
+        if self
+            .model_download_snapshot
+            .as_ref()
+            .is_some_and(|s| s.model_id == model_id)
+        {
+            self.model_download_snapshot = None;
+        }
         cx.notify();
     }
 
@@ -2115,6 +2241,7 @@ impl RootView {
         }
         if mode != NoteViewMode::Enhanced {
             self.enhanced_menu_open = false;
+            self.animate_fade("enh-menu-fade", 0.0, cx);
         }
         if mode != NoteViewMode::Transcript && !self.selected_segments.is_empty() {
             self.selected_segments.clear();
@@ -2308,9 +2435,12 @@ impl RootView {
                         let snap = dl.lock().ok().map(|p| p.clone());
                         let done = snap.as_ref().is_some_and(|p| p.done);
                         if let Some(ref p) = snap {
+                            let is_asr = models::is_asr_model_id(&p.model_id);
                             if !p.done {
-                                let label = if p.model_id == PARAKEET_V3_ID {
-                                    "Parakeet v3"
+                                let label = if is_asr {
+                                    models::asr_short_name(&p.model_id)
+                                } else if p.model_id == WESPEAKER_RESNET34_ID {
+                                    "Speaker Diarization"
                                 } else {
                                     "Qwen3"
                                 };
@@ -2318,19 +2448,19 @@ impl RootView {
                                     "Downloading {label} ({:.0}%)...",
                                     p.fraction() * 100.0
                                 );
-                                if p.model_id == PARAKEET_V3_ID {
+                                if is_asr {
                                     root.recording_status = Some(msg);
                                 } else {
                                     root.enhance_status = Some(msg);
                                 }
                             } else if let Some(ref err) = p.error {
-                                if p.model_id == PARAKEET_V3_ID {
+                                if is_asr {
                                     root.recording_status = Some(err.clone());
                                 } else {
                                     root.enhance_status = Some(err.clone());
                                 }
                             } else {
-                                if p.model_id == PARAKEET_V3_ID {
+                                if is_asr {
                                     root.recording_status = None;
                                 } else {
                                     root.enhance_status = Some(
@@ -2366,6 +2496,18 @@ impl RootView {
             .map(|m| m.title.clone())
             .unwrap_or_default();
         self.delete_modal = Some(DeleteConfirmModalState::new(meeting_id, title));
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_speaker_modal(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        let name = self
+            .speakers
+            .iter()
+            .find(|s| s.id == speaker_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        self.delete_modal = Some(DeleteConfirmModalState::new_speaker(speaker_id, name));
         self.start_delete_modal_fade(cx);
         cx.notify();
     }
@@ -2417,10 +2559,246 @@ impl RootView {
 
     pub fn confirm_delete_modal(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.delete_modal.as_ref() {
-            let mid = modal.meeting_id;
-            self.delete_meeting(mid, cx);
+            match modal.target {
+                DeleteTarget::Meeting(mid) => self.delete_meeting(mid, cx),
+                DeleteTarget::Speaker(sid) => self.delete_speaker_profile(sid, cx),
+            }
             self.close_delete_modal(cx);
         }
+    }
+
+    pub fn open_speaker_merge_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = SpeakerMergeModalState::analyze(
+            &self.segments,
+            &self.selected_segments,
+            &self.speakers,
+        ) {
+            self.speaker_merge_modal = Some(modal);
+            self.start_speaker_merge_modal_fade(cx);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn start_speaker_merge_modal_fade(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(modal) = root.speaker_merge_modal.as_mut() else {
+                            return false;
+                        };
+                        let target = if modal.closing { 0.0 } else { 1.0 };
+                        modal.progress += (target - modal.progress) * 0.36;
+                        if (target - modal.progress).abs() < 0.01 {
+                            if modal.closing {
+                                root.speaker_merge_modal = None;
+                            } else {
+                                modal.progress = 1.0;
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_speaker_merge_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            if modal.closing {
+                return;
+            }
+            modal.closing = true;
+            self.start_speaker_merge_modal_fade(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_speaker_merge_target(
+        &mut self,
+        target: SpeakerMergeTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            modal.target = target;
+            modal.sanitize_scope();
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn set_speaker_merge_scope(
+        &mut self,
+        scope: SpeakerMergeScope,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            modal.scope = scope;
+            modal.sanitize_scope();
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_speaker_merge_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.speaker_merge_modal.clone() else {
+            return;
+        };
+        let (to_speaker_id, to_label, to_color) = match &modal.target {
+            SpeakerMergeTarget::SavedSpeaker(tid) => {
+                let Some(sp) = self.speakers.iter().find(|s| s.id == *tid) else {
+                    return;
+                };
+                (Some(sp.id), sp.name.clone(), Some(sp.color_idx))
+            }
+            SpeakerMergeTarget::TranscriptSpeaker { label, color_idx } => {
+                (None, label.clone(), Some(*color_idx))
+            }
+            SpeakerMergeTarget::NewSpeaker => {
+                let name = modal.new_speaker_name.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                let new_id = self.store.create_speaker_with_icon(
+                    &name,
+                    "user",
+                    modal.new_speaker_color_idx,
+                    &[],
+                    0,
+                );
+                self.speakers = self.store.speakers();
+                (Some(new_id), name, Some(modal.new_speaker_color_idx))
+            }
+            SpeakerMergeTarget::Unknown => (None, "Unknown speaker".to_string(), None),
+        };
+
+        match modal.scope {
+            SpeakerMergeScope::SelectedOnly => {
+                self.store.reassign_segments_by_ids(
+                    &modal.selected_desktop_ids,
+                    to_speaker_id,
+                    &to_label,
+                    to_color,
+                );
+            }
+            SpeakerMergeScope::AllMatchingInNote => {
+                if let Some(mid) = self.active_meeting_id {
+                    for g in &modal.groups {
+                        if !modal.is_group_same_as_target(g) {
+                            self.store.reassign_speaker_in_meeting(
+                                mid,
+                                g.speaker_id,
+                                &g.label,
+                                g.is_unknown,
+                                to_speaker_id,
+                                &to_label,
+                                to_color,
+                            );
+                        }
+                    }
+                }
+            }
+            SpeakerMergeScope::MergeProfilesEverywhere => {
+                if let Some(to_id) = to_speaker_id {
+                    let from_ids = modal.source_saved_ids_to_merge();
+                    if let Some(target_sp) = self.speakers.iter().find(|s| s.id == to_id).cloned() {
+                        let mut merged_embs = target_sp.embeddings;
+                        let mut total_samples = target_sp.sample_count;
+                        for &fid in &from_ids {
+                            if let Some(src_sp) = self.speakers.iter().find(|s| s.id == fid) {
+                                for emb in &src_sp.embeddings {
+                                    merge_speaker_embedding(&mut merged_embs, emb.clone());
+                                }
+                                let moved = move_speaker_samples(fid, to_id);
+                                total_samples += if moved > 0 {
+                                    moved as i64
+                                } else {
+                                    src_sp.sample_count.max(0)
+                                };
+                            }
+                            if self.open_speaker_clips_id == Some(fid) {
+                                self.open_speaker_clips_id = None;
+                            }
+                            if self.last_speaker_clips_id == Some(fid) {
+                                self.last_speaker_clips_id = None;
+                            }
+                            self.store.reassign_speaker_everywhere(
+                                fid,
+                                Some(to_id),
+                                &to_label,
+                                to_color,
+                            );
+                            self.store.delete_speaker(fid);
+                        }
+                        self.store.update_speaker_embeddings(
+                            to_id,
+                            &merged_embs,
+                            total_samples,
+                        );
+                    }
+                }
+                // Also reassign any non-saved (transcript-only or Unknown) groups in this note
+                if let Some(mid) = self.active_meeting_id {
+                    for g in &modal.groups {
+                        if g.speaker_id.is_none() && !modal.is_group_same_as_target(g) {
+                            self.store.reassign_speaker_in_meeting(
+                                mid,
+                                None,
+                                &g.label,
+                                g.is_unknown,
+                                to_speaker_id,
+                                &to_label,
+                                to_color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.speakers = self.store.speakers();
+        if modal.scope != SpeakerMergeScope::SelectedOnly {
+            if let Some(session) = self.recording_session.as_ref() {
+                let from_speaker_ids: Vec<i64> = modal
+                    .groups
+                    .iter()
+                    .filter(|g| !modal.is_group_same_as_target(g))
+                    .filter_map(|g| g.speaker_id)
+                    .collect();
+                let from_labels: Vec<String> = modal
+                    .groups
+                    .iter()
+                    .filter(|g| !g.is_unknown && !modal.is_group_same_as_target(g))
+                    .map(|g| g.label.clone())
+                    .collect();
+                if !from_speaker_ids.is_empty() || !from_labels.is_empty() {
+                    session.push_diarizer_sync(DiarizerSync::MergeInto {
+                        from_speaker_ids,
+                        from_labels,
+                        to_speaker_id,
+                        to_label: to_label.clone(),
+                        to_color_idx: to_color,
+                        saved_profiles: self.speakers.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(mid) = self.active_meeting_id {
+            self.segments = self.store.segments_for_meeting(mid);
+            self.transcript_row_heights.borrow_mut().clear();
+        }
+        self.clear_selected_segments(cx);
+        self.close_speaker_merge_modal(cx);
     }
 
     pub fn delete_meeting(&mut self, meeting_id: i64, cx: &mut Context<Self>) {
@@ -2557,6 +2935,55 @@ impl RootView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_speaker_merge_scrollbar_drag(
+        &mut self,
+        click_y: f32,
+        local_y: f32,
+        on_thumb: bool,
+        thumb_h: f32,
+        track_h: f32,
+        max_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.speaker_merge_modal.as_ref() else {
+            return;
+        };
+        let travel = (track_h - thumb_h).max(1.0);
+        let cur_scroll_y = (-modal.list_scroll.offset().y.as_f32()).clamp(0.0, max_y);
+        let start_scroll_y = if on_thumb {
+            cur_scroll_y
+        } else {
+            let desired_thumb_top = (local_y - 4.0 - thumb_h * 0.5).clamp(0.0, travel);
+            let target_y = (desired_thumb_top / travel) * max_y;
+            modal.list_scroll.set_offset(point(px(0.0), px(-target_y)));
+            target_y
+        };
+        self.speaker_merge_scrollbar_drag = Some((click_y, start_scroll_y, travel, max_y));
+        cx.notify();
+    }
+
+    pub fn update_speaker_merge_scrollbar_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        let Some((origin_y, origin_scroll, travel, max_y)) = self.speaker_merge_scrollbar_drag
+        else {
+            return;
+        };
+        let Some(modal) = self.speaker_merge_modal.as_ref() else {
+            self.speaker_merge_scrollbar_drag = None;
+            return;
+        };
+        let delta = mouse_y - origin_y;
+        let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
+        modal.list_scroll.set_offset(point(px(0.0), px(-next_y)));
+        cx.notify();
+    }
+
+    pub fn end_speaker_merge_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.speaker_merge_scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn handle_transcript_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -2671,8 +3098,13 @@ impl RootView {
             let who = match seg.channel {
                 SpeakerChannel::Mic => "Me",
                 SpeakerChannel::Desktop => {
-                    if seg.speaker_label.trim().is_empty() {
-                        "Others"
+                    if seg.speaker_color.is_none()
+                        && (seg.speaker_label.trim().is_empty()
+                            || seg.speaker_label.trim() == "Others")
+                    {
+                        "Unknown speaker"
+                    } else if seg.speaker_label.trim().is_empty() {
+                        "Unknown speaker"
                     } else {
                         seg.speaker_label.as_str()
                     }
@@ -2819,11 +3251,83 @@ impl RootView {
         }
     }
 
+    fn begin_enhance_banner_exit(
+        &mut self,
+        meeting_id: i64,
+        last_status: String,
+        frozen_elapsed_secs: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let started_at = Instant::now();
+        self.enhance_banner_exit = Some(EnhanceBannerExit {
+            meeting_id,
+            last_status,
+            frozen_elapsed_secs,
+            started_at,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(exit) = root.enhance_banner_exit.as_ref() else {
+                            return false;
+                        };
+                        if exit.started_at != started_at {
+                            return false;
+                        }
+                        if exit.started_at.elapsed().as_secs_f32() >= ENHANCE_BANNER_EXIT_TOTAL_SECS
+                        {
+                            root.enhance_banner_exit = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn cancel_enhancement(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = &self.enhance_session {
+        if let Some(session) = self.enhance_session.take() {
+            let target_mid = session.meeting_id;
+            let last_status = self
+                .enhance_status
+                .take()
+                .unwrap_or_else(|| "Enhancing locally…".to_string());
+            let frozen_secs = self.enhance_started_at.elapsed().as_secs_f32();
             session.stop();
-            self.enhance_status = Some("Stopping & unloading model…".to_string());
-            cx.notify();
+
+            // Persist any partial enhanced notes streamed before Stop was clicked
+            if let Some(m) = self.meetings.iter().find(|m| m.id == target_mid).cloned() {
+                if !m.enhanced_notes.trim().is_empty() {
+                    let partial = crate::enhance::normalize_enhanced_markdown(
+                        &m.enhanced_notes,
+                        &m.title,
+                    );
+                    self.store.update_meeting_enhanced_notes(target_mid, &partial);
+                    if let Some(m_mut) = self.meetings.iter_mut().find(|x| x.id == target_mid) {
+                        m_mut.enhanced_notes = partial.clone();
+                    }
+                    if self.active_meeting_id == Some(target_mid) {
+                        self.enhanced_doc = NoteDoc::from_enhanced_markdown(&partial);
+                        self.refresh_enhanced_caches();
+                        self.enhanced_text_bounds.borrow_mut().clear();
+                        self.enhanced_row_heights.borrow_mut().clear();
+                    }
+                }
+            }
+            self.begin_enhance_banner_exit(target_mid, last_status, frozen_secs, cx);
         }
     }
 
@@ -2873,9 +3377,12 @@ impl RootView {
         self.enhanced_from_user.clear();
         self.enhanced_grounded.clear();
         self.enhanced_text_bounds.borrow_mut().clear();
+        self.enhanced_row_heights.borrow_mut().clear();
         self.enhanced_selecting = false;
         self.hovered_enhanced_bullet = None;
+        self.enhance_banner_exit = None;
         self.enhance_status = Some("Loading local model…".to_string());
+        self.enhance_started_at = Instant::now();
         self.enhance_session = Some(EnhanceSession::start(
             mid,
             gguf_path,
@@ -2886,11 +3393,11 @@ impl RootView {
         ));
         cx.notify();
 
-        // Poll streamed tokens & lifecycle events without blocking GPUI
+        // Poll streamed tokens, live stage logs & shimmer animation frames without blocking GPUI
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(35))
+                    .timer(Duration::from_millis(32))
                     .await;
                 let keep_going = this
                     .update(cx, |root, cx| {
@@ -2900,6 +3407,11 @@ impl RootView {
                         let target_mid = session.meeting_id;
                         let events = session.drain_events();
                         if events.is_empty() {
+                            if root.active_meeting_id == Some(target_mid)
+                                && root.view_mode == NoteViewMode::Enhanced
+                            {
+                                cx.notify();
+                            }
                             return true;
                         }
                         let mut finished = false;
@@ -2926,6 +3438,12 @@ impl RootView {
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
+                                    let last_status = root
+                                        .enhance_status
+                                        .take()
+                                        .unwrap_or_else(|| "Writing enhanced notes…".to_string());
+                                    let frozen_secs =
+                                        root.enhance_started_at.elapsed().as_secs_f32();
                                     if !final_md.is_empty() {
                                         root.store
                                             .update_meeting_enhanced_notes(target_mid, &final_md);
@@ -2939,9 +3457,15 @@ impl RootView {
                                                 NoteDoc::from_enhanced_markdown(&final_md);
                                             root.refresh_enhanced_caches();
                                             root.enhanced_text_bounds.borrow_mut().clear();
+                                            root.enhanced_row_heights.borrow_mut().clear();
                                         }
                                     }
-                                    root.enhance_status = None;
+                                    root.begin_enhance_banner_exit(
+                                        target_mid,
+                                        last_status,
+                                        frozen_secs,
+                                        cx,
+                                    );
                                     finished = true;
                                 }
                                 EnhanceEvent::Error(err) => {
@@ -2993,13 +3517,22 @@ impl RootView {
             session.stop();
         }
 
-        // Ensure Parakeet TDT 0.6B v3 is downloaded locally
-        if !models::is_model_downloaded(PARAKEET_V3_ID) {
+        // Resolve active ASR model (fall back to Parakeet v3 if an unimplemented placeholder is selected)
+        let active_asr_id = if models::is_asr_model_id(&self.selected_asr) {
+            self.selected_asr.clone()
+        } else {
+            PARAKEET_V3_ID.to_string()
+        };
+        let active_asr_name = models::asr_display_name(&active_asr_id);
+
+        // Ensure the selected ASR model is downloaded locally
+        if !models::is_model_downloaded(&active_asr_id) {
             if self.model_download.is_none() {
-                self.start_model_download(PARAKEET_V3_ID, cx);
+                self.start_model_download(&active_asr_id, cx);
             }
-            self.recording_status =
-                Some("Downloading Parakeet TDT 0.6B v3... press Play once ready.".to_string());
+            self.recording_status = Some(format!(
+                "Downloading {active_asr_name}... press Play once ready."
+            ));
             if !self.transcript_expanded {
                 self.transcript_expanded = true;
                 self.animate_transcript(1.0, cx);
@@ -3008,8 +3541,8 @@ impl RootView {
             return;
         }
 
-        // Start real dual-channel capture + Parakeet TDT 0.6B v3 (GGUF / Vulkan) worker
-        let Some(model_path) = models::asr_gguf_path(PARAKEET_V3_ID) else {
+        // Start real dual-channel capture + selected GGUF ASR worker (Vulkan / Metal)
+        let Some(model_path) = models::asr_gguf_path(&active_asr_id) else {
             return;
         };
         // Continue timestamps seamlessly from the last recorded segment instead of resetting to 00:00
@@ -3133,6 +3666,27 @@ impl RootView {
                                         rec_mid, &name, new_id, color_idx,
                                     );
                                     root.speakers = root.store.speakers();
+                                    if let Some(session) = root.recording_session.as_ref() {
+                                        let live_name = root
+                                            .speakers
+                                            .iter()
+                                            .find(|s| s.id == new_id)
+                                            .map(|s| s.name.clone())
+                                            .unwrap_or_else(|| name.clone());
+                                        let live_color = root
+                                            .speakers
+                                            .iter()
+                                            .find(|s| s.id == new_id)
+                                            .map(|s| s.color_idx)
+                                            .unwrap_or(color_idx);
+                                        session.push_diarizer_sync(DiarizerSync::LinkAutoCreated {
+                                            old_label: name.clone(),
+                                            speaker_id: new_id,
+                                            name: live_name,
+                                            color_idx: live_color,
+                                            saved_profiles: root.speakers.clone(),
+                                        });
+                                    }
                                     if root.active_meeting_id == Some(rec_mid) {
                                         for seg in &mut root.segments {
                                             if seg.speaker_id.is_none()
@@ -3161,10 +3715,11 @@ impl RootView {
                                     }
                                     root.live_bubble_size = (48.0, 35.5);
                                     root.live_bubble_target.set((48.0, 35.5));
-                                    let speaker = speaker_label.unwrap_or_else(|| match channel {
+                                    let mut speaker = speaker_label.unwrap_or_else(|| match channel {
                                         SpeakerChannel::Mic => "Me".to_string(),
-                                        SpeakerChannel::Desktop => "Others".to_string(),
+                                        SpeakerChannel::Desktop => "Unknown speaker".to_string(),
                                     });
+                                    let mut resolved_color = speaker_color;
                                     // If this speaker was auto-created earlier in the same call, link its DB id.
                                     let resolved_speaker_id = speaker_id.or_else(|| {
                                         if channel == SpeakerChannel::Desktop {
@@ -3176,12 +3731,21 @@ impl RootView {
                                             None
                                         }
                                     });
+                                    // Always resolve the latest name & color from `root.speakers` so
+                                    // in-flight segments emitted mid-rename/recolor never use stale names.
+                                    if let Some(sid) = resolved_speaker_id {
+                                        if let Some(sp) = root.speakers.iter().find(|s| s.id == sid)
+                                        {
+                                            speaker = sp.name.clone();
+                                            resolved_color = Some(sp.color_idx);
+                                        }
+                                    }
                                     let seg_id = root.store.add_segment_with_speaker(
                                         rec_mid,
                                         channel,
                                         resolved_speaker_id,
                                         &speaker,
-                                        speaker_color,
+                                        resolved_color,
                                         start_ms,
                                         &text,
                                     );
@@ -3198,7 +3762,7 @@ impl RootView {
                                             channel,
                                             speaker_id: resolved_speaker_id,
                                             speaker_label: speaker,
-                                            speaker_color,
+                                            speaker_color: resolved_color,
                                             start_ms,
                                             text,
                                         });
@@ -3318,8 +3882,18 @@ impl RootView {
         if !trimmed.is_empty() {
             if let Some(sp) = self.speakers.iter().find(|s| s.id == id) {
                 let color_idx = sp.color_idx;
-                self.store.update_speaker_name_color(id, &trimmed, color_idx);
+                let icon = sp.icon.clone();
+                self.store
+                    .update_speaker_profile(id, &trimmed, &icon, color_idx);
                 self.speakers = self.store.speakers();
+                if let Some(session) = self.recording_session.as_ref() {
+                    session.push_diarizer_sync(DiarizerSync::UpdateProfile {
+                        speaker_id: id,
+                        name: trimmed.clone(),
+                        color_idx,
+                        saved_profiles: self.speakers.clone(),
+                    });
+                }
                 if let Some(mid) = self.active_meeting_id {
                     self.segments = self.store.segments_for_meeting(mid);
                 }
@@ -3331,8 +3905,18 @@ impl RootView {
     pub fn set_speaker_color(&mut self, speaker_id: i64, color_idx: u32, cx: &mut Context<Self>) {
         if let Some(sp) = self.speakers.iter().find(|s| s.id == speaker_id) {
             let name = sp.name.clone();
-            self.store.update_speaker_name_color(speaker_id, &name, color_idx);
+            let icon = sp.icon.clone();
+            self.store
+                .update_speaker_profile(speaker_id, &name, &icon, color_idx);
             self.speakers = self.store.speakers();
+            if let Some(session) = self.recording_session.as_ref() {
+                session.push_diarizer_sync(DiarizerSync::UpdateProfile {
+                    speaker_id,
+                    name: name.clone(),
+                    color_idx,
+                    saved_profiles: self.speakers.clone(),
+                });
+            }
             if let Some(mid) = self.active_meeting_id {
                 self.segments = self.store.segments_for_meeting(mid);
             }
@@ -3348,21 +3932,48 @@ impl RootView {
             self.editing_speaker_id = None;
             self.editing_speaker_name.clear();
         }
-        self.expanded_speakers.remove(&speaker_id);
+        if self.open_speaker_clips_id == Some(speaker_id) {
+            self.open_speaker_clips_id = None;
+            self.animate_fade("sp-clips-pop", 0.0, cx);
+        }
+        if self.last_speaker_clips_id == Some(speaker_id) {
+            self.last_speaker_clips_id = None;
+        }
         delete_all_speaker_samples(speaker_id);
         self.store.delete_speaker(speaker_id);
         self.speakers = self.store.speakers();
+        if let Some(session) = self.recording_session.as_ref() {
+            session.push_diarizer_sync(DiarizerSync::DeleteProfile {
+                speaker_id,
+                saved_profiles: self.speakers.clone(),
+            });
+        }
         if let Some(mid) = self.active_meeting_id {
             self.segments = self.store.segments_for_meeting(mid);
+            self.transcript_row_heights.borrow_mut().clear();
         }
         cx.notify();
     }
 
-    pub fn toggle_speaker_expanded(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
-        if !self.expanded_speakers.remove(&speaker_id) {
-            self.expanded_speakers.insert(speaker_id);
+    pub fn toggle_speaker_clips_popover(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        if self.open_speaker_clips_id == Some(speaker_id) {
+            self.open_speaker_clips_id = None;
+            self.animate_fade("sp-clips-pop", 0.0, cx);
+        } else {
+            self.open_speaker_clips_id = Some(speaker_id);
+            self.last_speaker_clips_id = Some(speaker_id);
+            self.fades.insert("sp-clips-pop".to_string(), 0.0);
+            self.animate_fade("sp-clips-pop", 1.0, cx);
         }
         cx.notify();
+    }
+
+    pub fn close_speaker_clips_popover(&mut self, cx: &mut Context<Self>) {
+        if self.open_speaker_clips_id.is_some() {
+            self.open_speaker_clips_id = None;
+            self.animate_fade("sp-clips-pop", 0.0, cx);
+            cx.notify();
+        }
     }
 
     pub fn toggle_play_speaker_sample(
@@ -3387,7 +3998,7 @@ impl RootView {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(120))
+                        .timer(Duration::from_millis(30))
                         .await;
                     let keep = this
                         .update(cx, |root, cx| {
@@ -3400,6 +4011,7 @@ impl RootView {
                                 cx.notify();
                                 false
                             } else {
+                                cx.notify();
                                 true
                             }
                         })
@@ -3520,7 +4132,7 @@ impl RootView {
                                     let _ = save_speaker_sample_wav(sp_id, &audio_clip);
                                     root.speakers = root.store.speakers();
                                     root.enroll_status =
-                                        Some(format!("Voiceprint saved for {name}."));
+                                        Some(format!("Voice clip saved for {name}."));
                                 }
                                 cx.notify();
                                 false
@@ -3680,12 +4292,124 @@ impl RootView {
         title[..byte_idx].chars().count()
     }
 
+    pub fn stop_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn start_autoscroll(
+        &mut self,
+        handle: ScrollHandle,
+        origin: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.autoscroll.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if handle.max_offset().y.as_f32() <= 0.5 {
+            return;
+        }
+        let started_at = Instant::now();
+        self.autoscroll = Some(AutoScrollState {
+            handle,
+            origin,
+            cursor: origin,
+            started_at,
+            dragged: false,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let Some(st) = root.autoscroll.as_ref() else {
+                            return false;
+                        };
+                        if st.started_at != started_at {
+                            return false;
+                        }
+                        let max_y = st.handle.max_offset().y.as_f32();
+                        if max_y <= 0.5 {
+                            root.autoscroll = None;
+                            cx.notify();
+                            return false;
+                        }
+                        let dy = st.cursor.y.as_f32() - st.origin.y.as_f32();
+                        let abs_dy = dy.abs();
+                        const DEADZONE: f32 = 10.0;
+                        if abs_dy > DEADZONE {
+                            let eff = abs_dy - DEADZONE;
+                            let speed = (eff * 0.12 + eff * eff * 0.0014).min(64.0);
+                            let cur = st.handle.offset();
+                            let next_y = (cur.y.as_f32() - dy.signum() * speed).clamp(-max_y, 0.0);
+                            if (next_y - cur.y.as_f32()).abs() > 0.05 {
+                                st.handle.set_offset(point(cur.x, px(next_y)));
+                                root.animate_sticky_ts(cx);
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
         let key_char = ev.keystroke.key_char.as_deref();
 
+        if self.autoscroll.is_some() && key == "escape" {
+            self.stop_autoscroll(cx);
+            return;
+        }
+
         // Modal keyboard capture (Name & Description inputs, Escape, Tab, Enter, Paste)
+        if self.speaker_merge_modal.is_some() {
+            match key {
+                "escape" => self.close_speaker_merge_modal(cx),
+                "enter" => self.confirm_speaker_merge_modal(cx),
+                "backspace" => {
+                    if let Some(modal) = self.speaker_merge_modal.as_mut() {
+                        if modal.target == SpeakerMergeTarget::NewSpeaker {
+                            modal.new_speaker_name.pop();
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {
+                    if !mods.control && !mods.platform && !mods.alt {
+                        if let Some(ch) = key_char {
+                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                if let Some(modal) = self.speaker_merge_modal.as_mut() {
+                                    if modal.target == SpeakerMergeTarget::NewSpeaker
+                                        && modal.new_speaker_name.len() < 48
+                                    {
+                                        modal.new_speaker_name.push_str(ch);
+                                        self.reset_caret_blink();
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         if self.delete_modal.is_some() {
             match key {
                 "escape" => self.close_delete_modal(cx),
@@ -4549,6 +5273,15 @@ impl RootView {
                                                     if this.view_mode == NoteViewMode::Enhanced {
                                                         this.enhanced_menu_open =
                                                             !this.enhanced_menu_open;
+                                                        this.animate_fade(
+                                                            "enh-menu-fade",
+                                                            if this.enhanced_menu_open {
+                                                                1.0
+                                                            } else {
+                                                                0.0
+                                                            },
+                                                            cx,
+                                                        );
                                                         this.folder_picker_open = false;
                                                         cx.notify();
                                                     } else {
@@ -4727,8 +5460,12 @@ impl RootView {
                                             }),
                                     ),
                             )
-                            .when(self.enhanced_menu_open, |el| {
-                                el.child(self.render_enhanced_menu(&t_copy, cx))
+                            .when(self.fade("enh-menu-fade") > 0.005, |el| {
+                                el.child(self.render_enhanced_menu(
+                                    &t_copy,
+                                    self.fade("enh-menu-fade"),
+                                    cx,
+                                ))
                             }),
                     )
                     // Hover-expanding square Folder button right beside the toggle (icon fixed in 26px box, never bounces)
@@ -4764,6 +5501,7 @@ impl RootView {
                                         cx.listener(|this, _, _, cx| {
                                             this.folder_picker_open = !this.folder_picker_open;
                                             this.enhanced_menu_open = false;
+                                            this.animate_fade("enh-menu-fade", 0.0, cx);
                                             cx.notify();
                                             cx.stop_propagation();
                                         }),
@@ -4815,7 +5553,7 @@ impl RootView {
                             ),
                     ),
             )
-            // Right group: Find + Copy (available on Notes, Enhanced & Transcript) + Start/Stop Transcription pill
+            // Right group: Enhance Now (when Enhanced is empty) + Find + Copy + Diarize + Start/Stop Transcription pill
             .child(
                 div()
                     .flex_shrink_0()
@@ -4823,6 +5561,119 @@ impl RootView {
                     .flex_row()
                     .items_center()
                     .gap(rem(6.))
+                    .when(
+                        self.view_mode == NoteViewMode::Enhanced
+                            && self
+                                .enhance_session
+                                .as_ref()
+                                .is_some_and(|s| s.meeting_id == mid),
+                        |row| {
+                            let btn_fade = self.fade("enhance-stop-btn");
+                            let btn_bg =
+                                crate::theme::lerp_rgb(t.bg_canvas, t.bg_hover, btn_fade);
+                            row.child(
+                                div()
+                                    .id("enhance-stop-btn")
+                                    .h(rem(28.))
+                                    .px(rem(9.))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(btn_bg))
+                                    .border_1()
+                                    .border_color(rgba(t.border_subtle))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(rem(5.5))
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t.text_secondary))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.animate_fade(
+                                            "enhance-stop-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cancel_enhancement(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .data(ICON_ENHANCE_STOP)
+                                            .w(rem(16.))
+                                            .h(rem(16.))
+                                            .text_color(rgba(t.text_secondary)),
+                                    )
+                                    .child("Stop"),
+                            )
+                        },
+                    )
+                    .when(
+                        self.view_mode == NoteViewMode::Enhanced
+                            && meeting.enhanced_notes.trim().is_empty()
+                            && !self
+                                .enhance_session
+                                .as_ref()
+                                .is_some_and(|s| s.meeting_id == mid),
+                        |row| {
+                            const ENHANCE_NOW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 21h-1c-3.771 0-5.657 0-6.828-1.172S3 16.771 3 13v-3c0-3.771 0-5.657 1.172-6.828S7.229 2 11 2h1c3.771 0 5.657 0 6.828 1.172S20 6.229 20 10v3M7.5 7h8m-8 4.5h8m-8 4.5h4m6.5 1.125V19m0 0v1.875M18 19h-1.5m1.5 0h1.5m1.5 0l-2.25-.75L18 16l-.75 2.25L15 19l2.25.75L18 22l.75-2.25z" />
+</svg>"#;
+                            let btn_fade = self.fade("enhance-now-btn");
+                            let btn_bg = crate::theme::lerp_rgb(t.bg_canvas, t.bg_elevated, btn_fade);
+                            let btn_fg = crate::theme::lerp_rgb(t.text_secondary, t.accent, btn_fade);
+                            row.child(
+                                div()
+                                    .id("enhance-now-btn")
+                                    .h(rem(28.))
+                                    .px(rem(9.))
+                                    .rounded(rem(9.))
+                                    .bg(rgba(btn_bg))
+                                    .border_1()
+                                    .border_color(rgba(t.border_subtle))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(rem(5.5))
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(btn_fg))
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.animate_fade(
+                                            "enhance-now-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.start_enhancement(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .data(ENHANCE_NOW_SVG)
+                                            .w(rem(16.))
+                                            .h(rem(16.))
+                                            .text_color(rgba(btn_fg)),
+                                    )
+                                    .child("Enhance Now"),
+                            )
+                        },
+                    )
                     .child({
                         let (find_tt, copy_tt) = match self.view_mode {
                             NoteViewMode::MyNotes => ("Find in Notes", "Copy Notes"),
@@ -5336,6 +6187,13 @@ impl RootView {
                         div()
                             .id("meeting-scroll")
                             .track_scroll(&self.meeting_scroll)
+                            .on_mouse_down(MouseButton::Middle, {
+                                let scroll_as = self.meeting_scroll.clone();
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.start_autoscroll(scroll_as.clone(), ev.position, cx);
+                                    cx.stop_propagation();
+                                })
+                            })
                             // Passive notify (no stop_propagation) so native GPUI scroll stays 100% untouched
                             // while sticky timestamps smoothly slide & top fade updates live on every scroll tick.
                             .on_scroll_wheel(cx.listener(|this, _, _, cx| {
@@ -5377,17 +6235,34 @@ impl RootView {
                                             &self.enhanced_from_user,
                                             &self.enhanced_grounded,
                                             self.enhanced_text_bounds.clone(),
+                                            self.enhanced_row_heights.clone(),
+                                            &self.meeting_scroll,
+                                            self.note_col_width,
                                             self.enhance_session
                                                 .as_ref()
                                                 .is_some_and(|s| s.meeting_id == mid),
+                                            self.enhance_started_at.elapsed().as_secs_f32(),
+                                            self.enhance_banner_exit
+                                                .as_ref()
+                                                .filter(|e| e.meeting_id == mid)
+                                                .map(|e| {
+                                                    (
+                                                        e.last_status.as_str(),
+                                                        e.frozen_elapsed_secs,
+                                                        e.started_at.elapsed().as_secs_f32(),
+                                                    )
+                                                }),
                                             self.enhance_status.as_deref(),
                                             self.hovered_enhanced_bullet,
                                             &self.transcript_search_query,
+                                            &self.fades,
+                                            window,
                                         ),
                                         NoteViewMode::Transcript => render_transcript_page(
                                             t,
                                             root.clone(),
                                             &self.segments,
+                                            &self.speakers,
                                             &self.selected_segments,
                                             &self.fades,
                                             is_recording,
@@ -5518,10 +6393,15 @@ impl RootView {
                         self.view_mode == NoteViewMode::Transcript
                             && self.fade("tr-sel-pill") > 0.005,
                         |el| {
+                            let has_desktop_selected = self.segments.iter().any(|s| {
+                                s.channel == SpeakerChannel::Desktop
+                                    && self.selected_segments.contains(&s.id)
+                            });
                             el.child(render_transcript_selection_pill(
                                 t,
                                 root.clone(),
                                 self.fade("tr-sel-pill"),
+                                has_desktop_selected,
                                 &self.fades,
                             ))
                         },
@@ -5531,7 +6411,7 @@ impl RootView {
     }
 
     fn clear_tr_sel_pill_hovers(&mut self) {
-        for k in ["tr-sel-copy", "tr-sel-del", "tr-sel-clear"] {
+        for k in ["tr-sel-merge", "tr-sel-copy", "tr-sel-del", "tr-sel-clear"] {
             self.fades.remove(k);
             self.fade_targets.remove(k);
         }
@@ -5611,7 +6491,14 @@ impl RootView {
     }
 
     /// Enhanced template dropdown anchored right below the Enhanced segment of the toggle.
-    fn render_enhanced_menu(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_enhanced_menu(
+        &self,
+        t: &Theme,
+        fade: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = fade.clamp(0.0, 1.0);
+        let eased = p * p * (3.0 - 2.0 * p);
         let regen_fade = self.fade("enh-menu-regen");
         let show_regen_tt = self.toolbar_tooltip_display.as_deref() == Some("enh-regen")
             && self.toolbar_tooltip_progress > 0.005;
@@ -5621,9 +6508,9 @@ impl RootView {
                 .id("enhanced-template-menu")
                 .occlude()
                 .absolute()
-                .top(rem(32.))
-                .left(rem(34.))
-                .w(rem(196.))
+                .top(rem(32.0 - 4.0 * (1.0 - eased)))
+                .left(rem(8.))
+                .w(rem(164.))
                 .px(rem(PANEL_PADDING_X))
                 .py(rem(PANEL_PADDING_Y))
                 .gap(rem(2.))
@@ -5632,6 +6519,7 @@ impl RootView {
                 .border_1()
                 .border_color(rgba(t.border_color))
                 .shadow(vec![t.shadow_lg()])
+                .opacity(eased)
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5701,6 +6589,7 @@ impl RootView {
                                     cx.listener(|this, _, _, cx| {
                                         this.dismiss_toolbar_tooltip("enh-regen", cx);
                                         this.enhanced_menu_open = false;
+                                        this.animate_fade("enh-menu-fade", 0.0, cx);
                                         this.start_enhancement(cx);
                                         cx.stop_propagation();
                                     }),
@@ -5964,29 +6853,32 @@ impl Render for RootView {
                 root.clone(),
                 CollectionKind::Home,
                 &self.meetings,
+                &self.page_scroll,
                 0.0,
                 &self.fades,
             ),
             Some(TabTarget::Models) => render_models_page(
                 &t,
                 root.clone(),
+                &self.page_scroll,
                 &self.selected_asr,
                 &self.selected_llm,
                 self.model_download_snapshot.as_ref(),
                 &self.fades,
+                self.toolbar_tooltip_display.as_deref(),
+                self.toolbar_tooltip_progress,
             ),
             Some(TabTarget::Speakers) => render_speakers_page(
                 &t,
                 root.clone(),
+                &self.page_scroll,
                 &self.speakers,
-                &self.expanded_speakers,
+                self.open_speaker_clips_id.or(self.last_speaker_clips_id),
+                self.fade("sp-clips-pop"),
                 self.sample_player
                     .as_ref()
                     .filter(|p| !p.is_finished())
-                    .map(|p| p.playing_path.as_path()),
-                self.editing_speaker_id,
-                &self.editing_speaker_name,
-                self.focus_target == FocusTarget::SpeakerName && self.caret_visible(),
+                    .map(|p| (p.playing_path.as_path(), p.progress())),
                 self.enroll_ui.as_ref(),
                 self.enroll_status.as_deref(),
                 self.model_download_snapshot.as_ref(),
@@ -6006,6 +6898,7 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Space(sp, folder_count),
                         &items,
+                        &self.page_scroll,
                         icon_picker_progress,
                         &self.fades,
                     )
@@ -6015,6 +6908,7 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
+                        &self.page_scroll,
                         0.0,
                         &self.fades,
                     )
@@ -6039,6 +6933,7 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Folder(fl, space_name),
                         &items,
+                        &self.page_scroll,
                         icon_picker_progress,
                         &self.fades,
                     )
@@ -6048,6 +6943,7 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
+                        &self.page_scroll,
                         0.0,
                         &self.fades,
                     )
@@ -6062,6 +6958,7 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Home,
                         &self.meetings,
+                        &self.page_scroll,
                         0.0,
                         &self.fades,
                     )
@@ -6166,7 +7063,7 @@ impl Render for RootView {
         let animated_sidebar_w = SIDEBAR_WIDTH * self.sidebar_progress;
 
         div()
-            .id("blurb-root")
+            .id("komma-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
@@ -6183,6 +7080,14 @@ impl Render for RootView {
                         this.update_transcript_scrollbar_drag(ev.position.y.as_f32(), cx);
                     } else {
                         this.transcript_scrollbar_drag = None;
+                        cx.notify();
+                    }
+                }
+                if this.speaker_merge_scrollbar_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_speaker_merge_scrollbar_drag(ev.position.y.as_f32(), cx);
+                    } else {
+                        this.speaker_merge_scrollbar_drag = None;
                         cx.notify();
                     }
                 }
@@ -6247,6 +7152,9 @@ impl Render for RootView {
                     if this.transcript_scrollbar_drag.take().is_some() {
                         cx.notify();
                     }
+                    if this.speaker_merge_scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
                     this.end_tab_reorder(cx);
                 }),
             )
@@ -6264,6 +7172,7 @@ impl Render for RootView {
                         this.close_menu(cx);
                         this.folder_picker_open = false;
                         this.enhanced_menu_open = false;
+                        this.animate_fade("enh-menu-fade", 0.0, cx);
                         this.icon_picker_open = false;
                         this.audio_settings_open = false;
                         this.model_picker_open = false;
@@ -6317,6 +7226,7 @@ impl Render for RootView {
                                         .child(render_sidebar(
                                             &t,
                                             root.clone(),
+                                            &self.sidebar_scroll,
                                             active_target,
                                             self.sidebar_item_menu.map(|m| m.target),
                                             &self.spaces,
@@ -6373,6 +7283,74 @@ impl Render for RootView {
                     &self.fades,
                 ))
             })
+            .when_some(self.speaker_merge_modal.as_ref(), |el, modal| {
+                el.child(render_speaker_merge_modal(
+                    &t,
+                    root.clone(),
+                    modal,
+                    &self.speakers,
+                    self.caret_visible(),
+                    self.speaker_merge_scrollbar_drag.is_some(),
+                    &self.fades,
+                ))
+            })
+            // Middle-mouse autoscroll overlay
+            .when(self.autoscroll.is_some(), |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .id("autoscroll-overlay")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .cursor_ns_resize()
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                                if let Some(st) = this.autoscroll.as_mut() {
+                                    st.cursor = ev.position;
+                                    let dx = ev.position.x.as_f32() - st.origin.x.as_f32();
+                                    let dy = ev.position.y.as_f32() - st.origin.y.as_f32();
+                                    if dx * dx + dy * dy > 36.0 {
+                                        st.dragged = true;
+                                    }
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.stop_autoscroll(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.stop_autoscroll(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, _, _, cx| {
+                                    this.stop_autoscroll(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(|this, _, _, cx| {
+                                    let should_stop = this.autoscroll.as_ref().is_some_and(|st| {
+                                        st.dragged || st.started_at.elapsed().as_millis() > 220
+                                    });
+                                    if should_stop {
+                                        this.stop_autoscroll(cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .with_priority(1150),
+                )
+            })
             // Sticky bottom-middle recording pill with smooth fade + slide-up/down transition
             .when_some(
                 self.sticky_pill_meeting_id.filter(|_| sticky_vis > 0.005),
@@ -6420,19 +7398,32 @@ impl Render for RootView {
                                     div()
                                         .id("sticky-recording-pill")
                                         .occlude()
-                                        .h(rem(34.))
-                                        .pl(rem(10.))
-                                        .pr(rem(6.))
-                                        .rounded(rem(11.))
+                                        .h(rem(40.))
+                                        .pl(rem(12.))
+                                        .pr(rem(3.))
+                                        .rounded(rem(12.))
                                         .bg(rgba(pill_bg))
                                         .border_1()
                                         .border_color(rgba(pill_border))
-                                        .shadow(vec![t.shadow_md()])
+                                        .shadow(vec![gpui::BoxShadow {
+                                            color: rgba(with_alpha(
+                                                0x000000ff,
+                                                if t.is_dark() { 0.16 } else { 0.05 },
+                                            ))
+                                            .into(),
+                                            offset: gpui::Point {
+                                                x: px(0.),
+                                                y: px(1.),
+                                            },
+                                            blur_radius: px(3.),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(rem(8.))
+                                        .gap(rem(9.))
                                         .on_hover(cx.listener(
                                             |this, hovered: &bool, _, cx| {
                                                 this.animate_fade(
@@ -6471,9 +7462,9 @@ impl Render for RootView {
                                             div()
                                                 .id("sticky-recording-stop-btn")
                                                 .relative()
-                                                .w(rem(22.))
-                                                .h(rem(22.))
-                                                .rounded(rem(6.))
+                                                .w(rem(32.))
+                                                .h(rem(32.))
+                                                .rounded(rem(9.))
                                                 .bg(rgba(stop_bg))
                                                 .flex()
                                                 .items_center()
@@ -6513,8 +7504,8 @@ impl Render for RootView {
                                                 .child(
                                                     svg()
                                                         .data(STICKY_CLOSE_SVG)
-                                                        .w(rem(12.))
-                                                        .h(rem(12.))
+                                                        .w(rem(17.))
+                                                        .h(rem(17.))
                                                         .text_color(rgba(crate::theme::lerp_rgb(
                                                             t.text_muted,
                                                             t.text_primary,

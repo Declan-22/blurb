@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use transcribe_cpp::{Model, RunOptions, Session};
+use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session};
 
 static ASR_BACKENDS_INIT: OnceLock<()> = OnceLock::new();
 
 use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::diarize::{
-    MeetingDiarizer, SAMPLE_RATE as DIARIZE_SR, SpeakerEmbedder, SpeakerSegmenter,
+    DiarizerSync, MeetingDiarizer, SAMPLE_RATE as DIARIZE_SR, SpeakerEmbedder, SpeakerSegmenter,
 };
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 
@@ -55,6 +55,7 @@ pub struct RecordingSession {
     pub meeting_id: i64,
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<TranscriptEvent>>>,
+    sync_queue: Arc<Mutex<Vec<DiarizerSync>>>,
     levels: Arc<AudioLevels>,
     transcribing_ch: Arc<AtomicU8>,
 }
@@ -72,16 +73,18 @@ impl RecordingSession {
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(VecDeque::new()));
+        let sync_queue = Arc::new(Mutex::new(Vec::new()));
         let levels = Arc::new(AudioLevels::default());
         let transcribing_ch = Arc::new(AtomicU8::new(0));
 
         let stop_bg = stop_flag.clone();
         let events_bg = events.clone();
+        let sync_bg = sync_queue.clone();
         let levels_bg = levels.clone();
         let transcribing_bg = transcribing_ch.clone();
 
         let _ = std::thread::Builder::new()
-            .name("blurb-asr".into())
+            .name("komma-asr".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
             let push = |ev: TranscriptEvent| {
@@ -90,27 +93,56 @@ impl RecordingSession {
                 }
             };
 
-            push(TranscriptEvent::Status(
-                "Loading Parakeet TDT 0.6B v3 (GGUF)...".to_string(),
-            ));
+            let model_name = model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ASR model")
+                .to_string();
+            push(TranscriptEvent::Status(format!(
+                "Loading {model_name} (GGUF)..."
+            )));
 
             ASR_BACKENDS_INIT.get_or_init(|| {
                 let _ = transcribe_cpp::init_backends_default();
             });
 
-            let model = match Model::load(&model_path) {
+            let is_cohere = model_name.to_ascii_lowercase().contains("cohere");
+            let load_opts = if is_cohere {
+                ModelOptions {
+                    backend: Backend::Cpu,
+                    no_mmap: true,
+                    ..Default::default()
+                }
+            } else {
+                ModelOptions::default()
+            };
+            eprintln!(
+                "[komma::asr] loading {} (backend={:?}, no_mmap={})",
+                model_path.display(),
+                load_opts.backend,
+                load_opts.no_mmap
+            );
+            let model = match Model::load_with(&model_path, &load_opts) {
                 Ok(m) => m,
                 Err(e) => {
+                    eprintln!("komma-asr: failed to load {model_name}: {e}");
                     push(TranscriptEvent::Error(format!(
-                        "Failed to load Parakeet GGUF: {e}"
+                        "Failed to load {model_name}: {e}"
                     )));
                     push(TranscriptEvent::Stopped);
                     return;
                 }
             };
+            eprintln!(
+                "[komma::asr] loaded arch={} variant={} backend={}",
+                model.arch(),
+                model.variant(),
+                model.backend()
+            );
             let mut session = match model.session() {
                 Ok(s) => s,
                 Err(e) => {
+                    eprintln!("komma-asr: failed to create session for {model_name}: {e}");
                     drop(model);
                     trim_working_set();
                     push(TranscriptEvent::Error(format!(
@@ -120,7 +152,7 @@ impl RecordingSession {
                     return;
                 }
             };
-            eprintln!("[blurb::asr] ready");
+            eprintln!("[komma::asr] ready");
 
             if stop_bg.load(Ordering::Relaxed) {
                 drop(session);
@@ -142,16 +174,16 @@ impl RecordingSession {
                     Ok(emb) => {
                         let seg = seg_model_path.and_then(|sp| match SpeakerSegmenter::load(&sp) {
                             Ok(s) => {
-                                eprintln!("[blurb::diarize] pyannote-segmentation-3.0 ready");
+                                eprintln!("[komma::diarize] pyannote-segmentation-3.0 ready");
                                 Some(s)
                             }
                             Err(e) => {
-                                eprintln!("[blurb::diarize] segmentation load failed: {e}");
+                                eprintln!("[komma::diarize] segmentation load failed: {e}");
                                 None
                             }
                         });
                         eprintln!(
-                            "[blurb::diarize] WeSpeaker ready ({} saved profiles, seg={})",
+                            "[komma::diarize] WeSpeaker ready ({} saved profiles, seg={})",
                             saved_speakers.len(),
                             seg.is_some()
                         );
@@ -160,7 +192,7 @@ impl RecordingSession {
                         Some((emb, seg, MeetingDiarizer::new(saved_speakers)))
                     }
                     Err(e) => {
-                        eprintln!("[blurb::diarize] failed to load: {e}");
+                        eprintln!("[komma::diarize] failed to load: {e}");
                         None
                     }
                 }
@@ -192,11 +224,28 @@ impl RecordingSession {
 
             let opts = RunOptions::default();
 
+            let drain_sync =
+                |diarizer_pair: &mut Option<(SpeakerEmbedder, Option<SpeakerSegmenter>, MeetingDiarizer)>| {
+                    if let Ok(mut q) = sync_bg.lock() {
+                        if !q.is_empty() {
+                            if let Some((_, _, diarizer)) = diarizer_pair.as_mut() {
+                                for cmd in q.drain(..) {
+                                    diarizer.apply_sync(cmd);
+                                }
+                            } else {
+                                q.clear();
+                            }
+                        }
+                    }
+                };
+
             loop {
+                drain_sync(&mut diarizer_pair);
                 if stop_bg.load(Ordering::Relaxed) {
                     // Stop capture & flush any final speech chunk, then drain remaining final chunks
                     drop(capture);
                     while let Ok(utt) = rx.try_recv() {
+                        drain_sync(&mut diarizer_pair);
                         if utt.is_final {
                             transcribe_utterance(
                                 &mut session,
@@ -229,6 +278,7 @@ impl RecordingSession {
                                 pending.push(next);
                             }
                         }
+                        drain_sync(&mut diarizer_pair);
                         transcribe_utterance(
                             &mut session,
                             diarizer_pair.as_mut(),
@@ -239,6 +289,7 @@ impl RecordingSession {
                             &push,
                         );
                         for p in pending {
+                            drain_sync(&mut diarizer_pair);
                             if p.is_final || !stop_bg.load(Ordering::Relaxed) {
                                 transcribe_utterance(
                                     &mut session,
@@ -270,8 +321,15 @@ impl RecordingSession {
             meeting_id,
             stop_flag,
             events,
+            sync_queue,
             levels,
             transcribing_ch,
+        }
+    }
+
+    pub fn push_diarizer_sync(&self, cmd: DiarizerSync) {
+        if let Ok(mut q) = self.sync_queue.lock() {
+            q.push(cmd);
         }
     }
 
@@ -368,7 +426,7 @@ fn transcribe_utterance(
                         });
                     }
                     Err(e) => {
-                        eprintln!("[blurb::transcribe] utterance error: {e}");
+                        eprintln!("[komma::transcribe] utterance error: {e}");
                     }
                 }
             }
@@ -426,7 +484,7 @@ fn transcribe_utterance(
             }
         }
         Err(e) => {
-            eprintln!("[blurb::transcribe] utterance error: {e}");
+            eprintln!("[komma::transcribe] utterance error: {e}");
         }
     }
 }

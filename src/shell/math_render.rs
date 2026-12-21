@@ -1,18 +1,60 @@
 //! Lightweight native GPUI LaTeX math parser and renderer (`$ ... $` inline & `$$ ... $$` display).
 //! Zero external dependencies, zero WebView, zero idle RAM overhead.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{AnyElement, FontWeight, HighlightStyle, StyledText, div, prelude::*, px, rgba};
 
 use crate::theme::{FONT_SERIF, FONT_UI, Theme, rem};
+
+const MAX_MATH_CACHE_ENTRIES: usize = 512;
+
+thread_local! {
+    static SPLIT_CACHE: RefCell<HashMap<String, Rc<Vec<TextOrMath>>>> =
+        RefCell::new(HashMap::with_capacity(64));
+    static AST_CACHE: RefCell<HashMap<String, Rc<Vec<MathNode>>>> =
+        RefCell::new(HashMap::with_capacity(64));
+}
+
+fn cached_split_text_and_math(src: &str) -> Rc<Vec<TextOrMath>> {
+    SPLIT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(hit) = cache.get(src) {
+            return Rc::clone(hit);
+        }
+        let parsed = Rc::new(split_text_and_math(src));
+        if cache.len() >= MAX_MATH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(src.to_string(), Rc::clone(&parsed));
+        parsed
+    })
+}
+
+fn cached_parse_math(latex: &str) -> Rc<Vec<MathNode>> {
+    AST_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(hit) = cache.get(latex) {
+            return Rc::clone(hit);
+        }
+        let parsed = Rc::new(Parser::new(latex).parse_seq(false));
+        if cache.len() >= MAX_MATH_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(latex.to_string(), Rc::clone(&parsed));
+        parsed
+    })
+}
 
 /// Returns `true` if `text` contains at least one valid `$ ... $`, `$$ ... $$`, `\(...\)`, or `\[...\]` math span.
 pub fn contains_math(text: &str) -> bool {
     if !text.contains('$') && !text.contains("\\(") && !text.contains("\\[") {
         return false;
     }
-    split_text_and_math(text)
+    cached_split_text_and_math(text)
         .iter()
         .any(|seg| matches!(seg, TextOrMath::InlineMath(_) | TextOrMath::DisplayMath(_)))
 }
@@ -808,7 +850,7 @@ fn render_node(node: &MathNode, size_rem: f32, color: u32, bold: bool) -> AnyEle
 
 /// Renders a standalone centered display equation (`$$ ... $$`).
 pub fn render_display_math(latex: &str, text_color: u32, t: &Theme) -> AnyElement {
-    let nodes = Parser::new(latex).parse_seq(false);
+    let nodes = cached_parse_math(latex);
     div()
         .w_full()
         .my(rem(6.))
@@ -829,7 +871,7 @@ pub fn render_display_math(latex: &str, text_color: u32, t: &Theme) -> AnyElemen
 
 /// Renders an inline math expression (`$ ... $`) sized to sit naturally inside prose or bullets.
 pub fn render_inline_math(latex: &str, base_size_rem: f32, text_color: u32) -> AnyElement {
-    let nodes = Parser::new(latex).parse_seq(false);
+    let nodes = cached_parse_math(latex);
     div()
         .px(rem(1.5))
         .flex()
@@ -858,7 +900,7 @@ pub fn render_text_with_math(
         _ => (FONT_UI, 14.0_f32, 21.5_f32, FontWeight::NORMAL),
     };
 
-    let parts = split_text_and_math(text);
+    let parts = cached_split_text_and_math(text);
     let has_search = !search_query.is_empty();
     let query_lower = if has_search {
         search_query.to_ascii_lowercase()
@@ -866,24 +908,26 @@ pub fn render_text_with_math(
         String::new()
     };
 
-    let mut flow_children: Vec<AnyElement> = Vec::new();
+    let mut flow_children: Vec<AnyElement> = Vec::with_capacity(parts.len() * 3);
 
-    for part in parts {
+    for part in parts.iter() {
         match part {
             TextOrMath::DisplayMath(latex) => {
-                flow_children.push(render_display_math(&latex, text_color, t));
+                flow_children.push(render_display_math(latex, text_color, t));
             }
             TextOrMath::InlineMath(latex) => {
-                flow_children.push(render_inline_math(&latex, text_size, text_color));
+                flow_children.push(render_inline_math(latex, text_size, text_color));
             }
             TextOrMath::Text {
                 text: chunk,
                 byte_start,
             } => {
-                // Split into word tokens (keeping trailing space attached) so flex_wrap wraps naturally around inline math
-                let mut tok_start = 0usize;
+                // Group consecutive words sharing the same bold state into compact ~24-char chunks
+                // instead of emitting 1 GPUI div per word, slashing layout & text-shaping cost 4x-6x
+                // while still wrapping cleanly around inline math.
                 let cbytes = chunk.as_bytes();
                 let clen = cbytes.len();
+                let mut tok_start = 0usize;
                 while tok_start < clen {
                     let mut tok_end = tok_start;
                     while tok_end < clen && !cbytes[tok_end].is_ascii_whitespace() {
@@ -892,13 +936,33 @@ pub fn render_text_with_math(
                     while tok_end < clen && cbytes[tok_end].is_ascii_whitespace() {
                         tok_end += 1;
                     }
-                    let token = &chunk[tok_start..tok_end];
-                    let abs_start = byte_start + tok_start;
-                    let abs_end = byte_start + tok_end;
-
-                    let is_bold_tok = bold_ranges
+                    let first_bold = bold_ranges
                         .iter()
-                        .any(|br| br.start < abs_end && br.end > abs_start);
+                        .any(|br| br.start < byte_start + tok_end && br.end > byte_start + tok_start);
+
+                    // Coalesce additional short words with matching bold state up to ~24 bytes
+                    let mut group_end = tok_end;
+                    while group_end < clen && (group_end - tok_start) < 24 {
+                        let mut next_end = group_end;
+                        while next_end < clen && !cbytes[next_end].is_ascii_whitespace() {
+                            next_end += 1;
+                        }
+                        while next_end < clen && cbytes[next_end].is_ascii_whitespace() {
+                            next_end += 1;
+                        }
+                        if next_end - tok_start > 30 {
+                            break;
+                        }
+                        let next_bold = bold_ranges.iter().any(|br| {
+                            br.start < byte_start + next_end && br.end > byte_start + group_end
+                        });
+                        if next_bold != first_bold {
+                            break;
+                        }
+                        group_end = next_end;
+                    }
+
+                    let token = &chunk[tok_start..group_end];
                     let mut search_hls: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
                     if has_search {
                         let lower_tok = token.to_ascii_lowercase();
@@ -919,30 +983,37 @@ pub fn render_text_with_math(
                         }
                     }
 
-                    let tok_weight = if is_bold_tok && heading_level == 0 {
+                    let tok_weight = if first_bold && heading_level == 0 {
                         FontWeight::SEMIBOLD
                     } else {
                         base_weight
                     };
 
-                    let el = div()
-                        .font_family(font_family)
-                        .font_weight(tok_weight)
-                        .text_size(rem(text_size))
-                        .line_height(rem(line_h))
-                        .text_color(rgba(text_color))
-                        .when(is_checked, |el| el.line_through())
-                        .whitespace_nowrap()
-                        .child(if search_hls.is_empty() {
-                            div().child(token.to_string()).into_any_element()
-                        } else {
-                            StyledText::new(token.to_string())
-                                .with_highlights(search_hls)
-                                .into_any_element()
-                        })
-                        .into_any_element();
+                    let el = if search_hls.is_empty() {
+                        div()
+                            .font_family(font_family)
+                            .font_weight(tok_weight)
+                            .text_size(rem(text_size))
+                            .line_height(rem(line_h))
+                            .text_color(rgba(text_color))
+                            .when(is_checked, |el| el.line_through())
+                            .whitespace_nowrap()
+                            .child(token.to_string())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .font_family(font_family)
+                            .font_weight(tok_weight)
+                            .text_size(rem(text_size))
+                            .line_height(rem(line_h))
+                            .text_color(rgba(text_color))
+                            .when(is_checked, |el| el.line_through())
+                            .whitespace_nowrap()
+                            .child(StyledText::new(token.to_string()).with_highlights(search_hls))
+                            .into_any_element()
+                    };
                     flow_children.push(el);
-                    tok_start = tok_end;
+                    tok_start = group_end;
                 }
             }
         }

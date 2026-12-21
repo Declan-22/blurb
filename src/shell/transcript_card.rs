@@ -21,10 +21,12 @@ use super::root::RootView;
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
     ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_DIARIZE, ICON_MIC, ICON_MINIMIZE, ICON_SEARCH,
-    ICON_SLIDERS, ICON_TRASH,
+    ICON_SLIDERS, ICON_SPEAKERS, ICON_TRASH, speaker_icon_by_name,
 };
-use crate::models::{PARAKEET_V3_ID, is_model_downloaded};
-use crate::persist::{SpeakerChannel, TranscriptSegment};
+use crate::models::{
+    COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, PARAKEET_V3_ID, asr_short_name, is_model_downloaded,
+};
+use crate::persist::{SpeakerChannel, SpeakerProfileRecord, TranscriptSegment};
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const DEFAULT_TRANSCRIPT_RAIL_WIDTH: f32 = 360.0;
@@ -455,6 +457,20 @@ pub fn render_transcript_rail(
                                         div()
                                             .id("transcript-scroll")
                                             .track_scroll(scroll_handle)
+                                            .on_mouse_down(MouseButton::Middle, {
+                                                let root_as = root.clone();
+                                                let scroll_as = scroll_handle.clone();
+                                                move |ev, _, cx| {
+                                                    let _ = root_as.update(cx, |r, cx| {
+                                                        r.start_autoscroll(
+                                                            scroll_as.clone(),
+                                                            ev.position,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    cx.stop_propagation();
+                                                }
+                                            })
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_y_scroll()
@@ -534,14 +550,14 @@ pub fn render_transcript_rail(
                                                 } else if let Some(acc) = sp_acc {
                                                     acc.bg
                                                 } else {
-                                                    t_copy.bg_sunken
+                                                    t_copy.unknown_speaker.bg
                                                 };
                                                 let rail_fg = if is_mic {
                                                     t_copy.accent_text
                                                 } else if let Some(acc) = sp_acc {
                                                     acc.text
                                                 } else {
-                                                    t_copy.text_primary
+                                                    t_copy.unknown_speaker.text
                                                 };
 
                                                 div()
@@ -794,11 +810,7 @@ pub fn render_transcript_rail(
                                         } else {
                                             fades.get("tr-model-picker").copied().unwrap_or(0.0)
                                         };
-                                        let model_short_label = match selected_asr {
-                                            "moonshine-base" => "Moonshine Base",
-                                            "whisper-base-en" => "Whisper base.en",
-                                            _ => "Parakeet v3",
-                                        };
+                                        let model_short_label = asr_short_name(selected_asr);
                                         div()
                                             .flex()
                                             .flex_row()
@@ -1194,13 +1206,7 @@ fn render_audio_settings_popover(
                 },
             )
         }))
-        .child(
-            div()
-                .my(rem(4.))
-                .w_full()
-                .h(px(1.))
-                .bg(rgba(t.border_color)),
-        )
+        .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         .child(
             div()
                 .px(rem(6.))
@@ -1265,11 +1271,31 @@ fn render_model_picker_popover(
     let t_copy = *t;
     let opacity = progress.clamp(0.0, 1.0);
     let parakeet_ready = is_model_downloaded(PARAKEET_V3_ID);
+    let cohere_q8_ready = is_model_downloaded(COHERE_NANO_Q8_ID);
+    let cohere_q4_ready = is_model_downloaded(COHERE_NANO_Q4_ID);
     let options: &[(&str, &str, Option<&str>)] = &[
         (
             PARAKEET_V3_ID,
             "Parakeet TDT 0.6B v3",
             if parakeet_ready {
+                Some("Ready")
+            } else {
+                Some("Download")
+            },
+        ),
+        (
+            COHERE_NANO_Q8_ID,
+            "Cohere 2.0 Nano (Q8_0)",
+            if cohere_q8_ready {
+                Some("Ready")
+            } else {
+                Some("Download")
+            },
+        ),
+        (
+            COHERE_NANO_Q4_ID,
+            "Cohere 2.0 Nano (Q4)",
+            if cohere_q4_ready {
                 Some("Ready")
             } else {
                 Some("Download")
@@ -1372,13 +1398,7 @@ fn render_model_picker_popover(
                         }),
                 )
         }))
-        .child(
-            div()
-                .my(rem(4.))
-                .w_full()
-                .h(px(1.))
-                .bg(rgba(t.border_color)),
-        )
+        .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         .child(
             div()
                 .id("tr-manage-models")
@@ -1475,11 +1495,23 @@ pub fn render_recording_settings_modal(
     let t_copy = *t;
     let p = progress.clamp(0.0, 1.0);
     let parakeet_ready = is_model_downloaded(PARAKEET_V3_ID);
+    let cohere_q8_ready = is_model_downloaded(COHERE_NANO_Q8_ID);
+    let cohere_q4_ready = is_model_downloaded(COHERE_NANO_Q4_ID);
     let models = [
         (
             PARAKEET_V3_ID,
             "Parakeet TDT 0.6B v3",
             if parakeet_ready { None } else { Some("Not downloaded") },
+        ),
+        (
+            COHERE_NANO_Q8_ID,
+            "Cohere 2.0 Nano (Q8_0)",
+            if cohere_q8_ready { None } else { Some("Not downloaded") },
+        ),
+        (
+            COHERE_NANO_Q4_ID,
+            "Cohere 2.0 Nano (Q4)",
+            if cohere_q4_ready { None } else { Some("Not downloaded") },
         ),
         ("moonshine-base", "Moonshine Base", Some("Soon")),
         ("whisper-base-en", "Whisper base.en", Some("Soon")),
@@ -1541,13 +1573,7 @@ pub fn render_recording_settings_modal(
                 });
             })
         }))
-        .child(
-            div()
-                .my(rem(4.))
-                .w_full()
-                .h(px(1.))
-                .bg(rgba(t.border_subtle)),
-        )
+        .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         // Section 2: Desktop Audio
         .child(
             div()
@@ -1582,13 +1608,7 @@ pub fn render_recording_settings_modal(
                 });
             })
         }))
-        .child(
-            div()
-                .my(rem(4.))
-                .w_full()
-                .h(px(1.))
-                .bg(rgba(t.border_subtle)),
-        )
+        .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         // Section 3: Models
         .child(
             div()
@@ -2076,6 +2096,7 @@ pub fn render_transcript_page(
     t: &Theme,
     root: WeakEntity<RootView>,
     segments: &[TranscriptSegment],
+    speakers: &[SpeakerProfileRecord],
     selected_segments: &HashSet<i64>,
     fades: &HashMap<String, f32>,
     is_recording: bool,
@@ -2196,7 +2217,7 @@ pub fn render_transcript_page(
     // Decide which bubbles show a timestamp (first bubble, then every >=30 seconds)
     // and compute virtualized cumulative Y positions in O(N) pure arithmetic.
     let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
-    let row_gap_rem = 8.0_f32;
+    let row_gap_rem = 5.0_f32;
     let mut last_shown_ts_ms: Option<i64> = None;
     let mut cum_y_rem = 0.0_f32;
     let mut layouts: Vec<(usize, &TranscriptSegment, Option<String>, f32, f32)> =
@@ -2273,7 +2294,7 @@ pub fn render_transcript_page(
         .when(hidden_for_scroll, |el| el.opacity(0.0))
         .flex()
         .flex_col()
-        .gap(rem(8.))
+        .gap(rem(5.))
         .when(layouts.is_empty() && live_ch.is_none(), |el| {
             el.child(
                 div()
@@ -2305,21 +2326,44 @@ pub fn render_transcript_page(
             } else {
                 None
             };
-            // Show subtle speaker name header when Mic starts a turn or a diarized desktop speaker changes.
+            // Show speaker header whenever the speaker changes (Me, recognized speaker, or Unknown speaker).
             let prev_seg = if vis_start + local_i > 0 {
                 Some(layouts[vis_start + local_i - 1].1)
             } else {
                 None
             };
+            let is_unknown = !is_mic && sp_acc.is_none();
             let show_mic_header = is_mic && prev_seg.is_none_or(|p| p.channel != SpeakerChannel::Mic);
-            let show_speaker_header = show_mic_header
-                || (sp_acc.is_some()
-                    && !seg.speaker_label.is_empty()
-                    && prev_seg.is_none_or(|p| {
-                        p.channel != seg.channel
-                            || p.speaker_label != seg.speaker_label
-                            || p.speaker_color != seg.speaker_color
-                    }));
+            let show_unknown_header = is_unknown
+                && prev_seg.is_none_or(|p| {
+                    p.channel != SpeakerChannel::Desktop || p.speaker_color.is_some()
+                });
+            let show_named_header = sp_acc.is_some()
+                && !seg.speaker_label.is_empty()
+                && prev_seg.is_none_or(|p| {
+                    p.channel != seg.channel
+                        || p.speaker_label != seg.speaker_label
+                        || p.speaker_color != seg.speaker_color
+                });
+            let show_speaker_header = show_mic_header || show_named_header || show_unknown_header;
+            let speaker_header_icon: Option<&'static [u8]> = if show_mic_header {
+                Some(ICON_MIC)
+            } else if show_named_header {
+                let icon_name = seg
+                    .speaker_id
+                    .and_then(|sid| speakers.iter().find(|s| s.id == sid))
+                    .or_else(|| {
+                        speakers
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(&seg.speaker_label))
+                    })
+                    .map(|s| s.icon.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("user");
+                Some(speaker_icon_by_name(icon_name))
+            } else {
+                None
+            };
             let bubble_content: AnyElement = if has_query {
                 let ranges = find_case_insensitive_ranges(&seg.text, search_query);
                 if ranges.is_empty() {
@@ -2359,30 +2403,30 @@ pub fn render_transcript_page(
             } else if let Some(acc) = sp_acc {
                 acc.text_muted
             } else {
-                t_copy.text_faint
+                t_copy.unknown_speaker.text_muted
             };
             let bubble_bg = if is_mic {
                 mic_bubble_bg
             } else if let Some(acc) = sp_acc {
                 acc.bg
             } else {
-                t_copy.bg_sunken
+                t_copy.unknown_speaker.bg
             };
             // Every bubble has a 2px border matching its own fill when unselected,
-            // transitioning to accent_border (Me), speaker accent border, or border_color (Others) when selected.
+            // transitioning to accent_border (Me), speaker accent border, or unknown_speaker.border when selected.
             let selected_border = if is_mic {
                 t_copy.accent_border
             } else if let Some(acc) = sp_acc {
                 acc.border
             } else {
-                t_copy.border_color
+                t_copy.unknown_speaker.border
             };
             let bubble_fg = if is_mic {
                 t_copy.accent_text
             } else if let Some(acc) = sp_acc {
                 acc.text
             } else {
-                t_copy.text_primary
+                t_copy.unknown_speaker.text
             };
             let bubble_border = lerp_rgb(bubble_bg, selected_border, chk_val);
 
@@ -2426,28 +2470,34 @@ pub fn render_transcript_page(
                 .when(show_speaker_header, |el| {
                     let lbl_color = if show_mic_header {
                         t_copy.accent_text_muted
+                    } else if show_unknown_header {
+                        t_copy.unknown_speaker.text_muted
                     } else {
-                        sp_acc.map(|a| a.text_muted).unwrap_or(t_copy.text_muted)
+                        sp_acc.map(|a| a.text_muted).unwrap_or(t_copy.unknown_speaker.text_muted)
                     };
                     let header_text = if show_mic_header {
                         "Me".to_string()
+                    } else if show_unknown_header {
+                        "Unknown speaker".to_string()
                     } else {
                         seg.speaker_label.clone()
                     };
+                    let header_pt = if prev_seg.is_some() { 10.0 } else { 0.0 };
                     el.child(
                         div()
                             .pl(rem(4.))
-                            .pb(rem(3.))
+                            .pt(rem(header_pt))
+                            .pb(rem(3.5))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(rem(4.))
-                            .when(show_mic_header, |h| {
+                            .gap(rem(5.))
+                            .when_some(speaker_header_icon, |h, icon_bytes| {
                                 h.child(
                                     svg()
-                                        .data(ICON_MIC)
-                                        .w(rem(11.))
-                                        .h(rem(11.))
+                                        .data(icon_bytes)
+                                        .w(rem(13.))
+                                        .h(rem(13.))
                                         .flex_shrink_0()
                                         .text_color(rgba(lbl_color)),
                                 )
@@ -2455,16 +2505,21 @@ pub fn render_transcript_page(
                             .child(
                                 div()
                                     .font_family(FONT_UI)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(rem(11.))
-                                    .line_height(rem(13.))
+                                    .font_weight(FontWeight(450.0))
+                                    .text_size(rem(12.5))
+                                    .line_height(rem(15.))
                                     .text_color(rgba(lbl_color))
                                     .child(header_text),
                             ),
                     )
                 })
                 .when_some(ts_opt.clone(), |el, ts_str| {
-                    let ts_top = if show_speaker_header { 27.0 } else { 11.0 };
+                    let header_extra = if show_speaker_header {
+                        18.5 + if prev_seg.is_some() { 10.0 } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let ts_top = 11.0 + header_extra;
                     el.when(!is_pinned && show_chk < 0.99, |el| {
                         el.child(
                             div()
@@ -2489,7 +2544,12 @@ pub fn render_transcript_page(
                     let root_h = root.clone();
                     let root_c = root.clone();
                     let key = chk_hov_key.clone();
-                    let chk_top = if show_speaker_header { 24.5 } else { 8.5 };
+                    let chk_extra = if show_speaker_header {
+                        18.5 + if prev_seg.is_some() { 10.0 } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let chk_top = 8.5 + chk_extra;
                     div()
                         .id(format!("tr-gut-{seg_id}"))
                         .absolute()
@@ -2643,13 +2703,13 @@ pub fn render_transcript_page(
                             .bg(rgba(if is_mic {
                                 mic_bubble_bg
                             } else {
-                                t_copy.bg_sunken
+                                t_copy.unknown_speaker.bg
                             }))
                             .border_2()
                             .border_color(rgba(if is_mic {
                                 mic_bubble_bg
                             } else {
-                                t_copy.bg_sunken
+                                t_copy.unknown_speaker.bg
                             }))
                             .font_family(FONT_UI)
                             .text_size(rem(13.5))
@@ -2657,7 +2717,7 @@ pub fn render_transcript_page(
                             .text_color(rgba(if is_mic {
                                 t_copy.accent_text
                             } else {
-                                t_copy.text_muted
+                                t_copy.unknown_speaker.text_muted
                             }))
                             .child(bubble_body),
                     ),
@@ -2667,16 +2727,18 @@ pub fn render_transcript_page(
 }
 
 /// Bottom floating action pill centered with the note column when 1+ transcript bubbles are selected.
-/// Contains 3 `2px`-padded square SVG buttons with proportional concentric rounding: Copy, Delete, Clear selection.
+/// Contains square SVG buttons with proportional concentric rounding: Assign/Merge Speakers (when desktop bubbles selected), Copy, Delete, Clear selection.
 pub fn render_transcript_selection_pill(
     t: &Theme,
     root: WeakEntity<RootView>,
     progress: f32,
+    has_desktop_selected: bool,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let p = progress.clamp(0.0, 1.0);
     let eased = p * p * (3.0 - 2.0 * p);
     let slide_bottom = 20.0 - 12.0 * (1.0 - eased);
+    let merge_hov = fades.get("tr-sel-merge").copied().unwrap_or(0.0);
     let copy_hov = fades.get("tr-sel-copy").copied().unwrap_or(0.0);
     let del_hov = fades.get("tr-sel-del").copied().unwrap_or(0.0);
     let clr_hov = fades.get("tr-sel-clear").copied().unwrap_or(0.0);
@@ -2694,25 +2756,85 @@ pub fn render_transcript_selection_pill(
             div()
                 .id("transcript-selection-pill")
                 .occlude()
-                .h(rem(32.))
-                .p(rem(2.))
-                .rounded(rem(10.))
+                .h(rem(40.))
+                .p(rem(3.))
+                .rounded(rem(12.))
                 .bg(rgba(t.bg_elevated))
                 .border_1()
                 .border_color(rgba(t.border_color))
-                .shadow(vec![t.shadow_md()])
+                .shadow(vec![gpui::BoxShadow {
+                    color: rgba(with_alpha(
+                        0x000000ff,
+                        if t.is_dark() { 0.16 } else { 0.05 },
+                    ))
+                    .into(),
+                    offset: gpui::Point {
+                        x: px(0.),
+                        y: px(1.),
+                    },
+                    blur_radius: px(3.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(rem(2.))
+                .gap(rem(3.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // 0. Assign / Merge Speakers (shown when 1+ desktop bubbles are selected)
+                .when(has_desktop_selected, |pill| {
+                    pill.child(
+                        div()
+                            .id("tr-sel-merge-btn")
+                            .w(rem(32.))
+                            .h(rem(32.))
+                            .rounded(rem(9.))
+                            .bg(rgba(with_alpha(t.bg_hover, merge_hov)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover({
+                                let root = root.clone();
+                                move |hovered, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "tr-sel-merge",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, {
+                                let root = root.clone();
+                                move |_, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.open_speaker_merge_modal(cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_SPEAKERS)
+                                    .w(rem(18.))
+                                    .h(rem(18.))
+                                    .text_color(rgba(lerp_rgb(
+                                        t.text_muted,
+                                        t.text_primary,
+                                        merge_hov,
+                                    ))),
+                            ),
+                    )
+                })
                 // 1. Copy (square SVG button)
                 .child(
                     div()
                         .id("tr-sel-copy-btn")
-                        .w(rem(26.))
-                        .h(rem(26.))
-                        .rounded(rem(8.))
+                        .w(rem(32.))
+                        .h(rem(32.))
+                        .rounded(rem(9.))
                         .bg(rgba(with_alpha(t.bg_hover, copy_hov)))
                         .cursor_pointer()
                         .flex()
@@ -2740,8 +2862,8 @@ pub fn render_transcript_selection_pill(
                         .child(
                             svg()
                                 .data(ICON_COPY)
-                                .w(rem(13.5))
-                                .h(rem(13.5))
+                                .w(rem(17.))
+                                .h(rem(17.))
                                 .text_color(rgba(lerp_rgb(
                                     t.text_muted,
                                     t.text_primary,
@@ -2753,9 +2875,9 @@ pub fn render_transcript_selection_pill(
                 .child(
                     div()
                         .id("tr-sel-del-btn")
-                        .w(rem(26.))
-                        .h(rem(26.))
-                        .rounded(rem(8.))
+                        .w(rem(32.))
+                        .h(rem(32.))
+                        .rounded(rem(9.))
                         .bg(rgba(with_alpha(t.bg_hover, del_hov)))
                         .cursor_pointer()
                         .flex()
@@ -2783,8 +2905,8 @@ pub fn render_transcript_selection_pill(
                         .child(
                             svg()
                                 .data(ICON_TRASH)
-                                .w(rem(13.5))
-                                .h(rem(13.5))
+                                .w(rem(17.))
+                                .h(rem(17.))
                                 .text_color(rgba(lerp_rgb(t.text_muted, t.error, del_hov))),
                         ),
                 )
@@ -2792,9 +2914,9 @@ pub fn render_transcript_selection_pill(
                 .child(
                     div()
                         .id("tr-sel-clear-btn")
-                        .w(rem(26.))
-                        .h(rem(26.))
-                        .rounded(rem(8.))
+                        .w(rem(32.))
+                        .h(rem(32.))
+                        .rounded(rem(9.))
                         .bg(rgba(with_alpha(t.bg_hover, clr_hov)))
                         .cursor_pointer()
                         .flex()
@@ -2822,8 +2944,8 @@ pub fn render_transcript_selection_pill(
                         .child(
                             svg()
                                 .data(ICON_CLOSE_SM)
-                                .w(rem(13.5))
-                                .h(rem(13.5))
+                                .w(rem(17.))
+                                .h(rem(17.))
                                 .text_color(rgba(lerp_rgb(
                                     t.text_muted,
                                     t.text_primary,

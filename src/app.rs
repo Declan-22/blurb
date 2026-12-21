@@ -27,7 +27,7 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(520.))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Blurb".into()),
+                    title: Some("komma".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -41,7 +41,7 @@ pub fn run() {
                 view
             },
         )
-        .expect("open blurb window");
+        .expect("open komma window");
 
         cx.activate(true);
     });

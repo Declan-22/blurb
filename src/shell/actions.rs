@@ -3,7 +3,7 @@ use gpui::{WeakEntity, actions};
 use super::root::RootView;
 
 actions!(
-    blurb,
+    komma,
     [
         Quit,
         ToggleTheme,

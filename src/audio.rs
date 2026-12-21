@@ -506,7 +506,7 @@ fn build_stream(
     proc: Arc<Mutex<ChannelProcessor>>,
 ) -> Result<Stream, String> {
     let err_fn = |err| {
-        eprintln!("[blurb::audio] stream error: {err}");
+        eprintln!("[komma::audio] stream error: {err}");
     };
     let res = match format {
         SampleFormat::F32 => device.build_input_stream(

@@ -1,11 +1,11 @@
-//! On-demand local AI note enhancement backed by the isolated `blurb-llm` worker binary
+//! On-demand local AI note enhancement backed by the isolated `komma-llm` worker binary
 //! (`llama-cpp-2` + Vulkan GPU on Windows / Metal on macOS) + pure-Rust verbatim citation grounding.
 //!
 //! Memory lifecycle:
 //! - LLM is NEVER loaded at startup (idle RAM stays <100 MB).
-//! - Calling `EnhanceSession::start(...)` spawns `blurb-llm`, pipes the structured prompt,
+//! - Calling `EnhanceSession::start(...)` spawns `komma-llm`, pipes the structured prompt,
 //!   and streams Markdown tokens live into the UI.
-//! - The instant generation finishes or is cancelled, `blurb-llm` exits so the OS reclaims
+//! - The instant generation finishes or is cancelled, `komma-llm` exits so the OS reclaims
 //!   100% of GPU VRAM and CPU RAM immediately, with zero `ggml` symbol conflict with `transcribe-cpp`.
 
 use std::collections::{HashSet, VecDeque};
@@ -19,9 +19,9 @@ use crate::persist::{SpeakerChannel, TranscriptSegment};
 
 fn resolve_llm_worker_path() -> PathBuf {
     let exe_name = if cfg!(target_os = "windows") {
-        "blurb-llm.exe"
+        "komma-llm.exe"
     } else {
-        "blurb-llm"
+        "komma-llm"
     };
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
@@ -45,6 +45,7 @@ pub enum EnhanceEvent {
 pub struct EnhanceSession {
     pub meeting_id: i64,
     stop_flag: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
     events: Arc<Mutex<VecDeque<EnhanceEvent>>>,
 }
 
@@ -58,9 +59,11 @@ impl EnhanceSession {
         segments: Vec<TranscriptSegment>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
         let events = Arc::new(Mutex::new(VecDeque::new()));
 
         let stop_bg = stop_flag.clone();
+        let child_bg = child_slot.clone();
         let events_bg = events.clone();
 
         std::thread::spawn(move || {
@@ -75,7 +78,7 @@ impl EnhanceSession {
             let worker_path = resolve_llm_worker_path();
             if !worker_path.exists() {
                 push(EnhanceEvent::Error(
-                    "blurb-llm worker not built yet — run `cargo build --workspace` once."
+                    "komma-llm worker not built yet — run `cargo build --workspace` once."
                         .to_string(),
                 ));
                 return;
@@ -97,7 +100,7 @@ impl EnhanceSession {
                 Ok(c) => c,
                 Err(e) => {
                     push(EnhanceEvent::Error(format!(
-                        "Failed to start blurb-llm worker: {e}"
+                        "Failed to start komma-llm worker: {e}"
                     )));
                     return;
                 }
@@ -105,20 +108,33 @@ impl EnhanceSession {
 
             let (prefix, body, suffix) =
                 build_prompt_parts(&meeting_title, created_at, &raw_notes, &segments);
-            if let Some(mut stdin) = child.stdin.take() {
+            let stdin_opt = child.stdin.take();
+            let stderr_opt = child.stderr.take();
+            let stdout_opt = child.stdout.take();
+            if let Ok(mut g) = child_bg.lock() {
+                *g = Some(child);
+            }
+            if stop_bg.load(Ordering::Relaxed) {
+                if let Ok(mut g) = child_bg.lock() {
+                    if let Some(c) = g.as_mut() {
+                        let _ = c.kill();
+                    }
+                }
+            }
+            if let Some(mut stdin) = stdin_opt {
                 let _ = stdin.write_all(prefix.as_bytes());
                 let _ = stdin.write_all(&[0]);
                 let _ = stdin.write_all(body.as_bytes());
                 let _ = stdin.write_all(&[0]);
                 let _ = stdin.write_all(suffix.as_bytes());
-                // Drop stdin to send EOF so blurb-llm starts immediately
+                // Drop stdin to send EOF so komma-llm starts immediately
             }
 
             // Stream @@STATUS: / @@ERROR: lines from stderr on a tiny helper thread
             let err_events = events_bg.clone();
             let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let last_err_bg = last_error.clone();
-            let stderr_handle = child.stderr.take().map(|stderr| {
+            let stderr_handle = stderr_opt.map(|stderr| {
                 std::thread::spawn(move || {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
@@ -138,11 +154,15 @@ impl EnhanceSession {
             // Stream raw UTF-8 tokens from stdout live into the UI
             let mut full_text = String::new();
             let mut utf8_carry: Vec<u8> = Vec::new();
-            if let Some(mut stdout) = child.stdout.take() {
+            if let Some(mut stdout) = stdout_opt {
                 let mut buf = [0u8; 256];
                 loop {
                     if stop_bg.load(Ordering::Relaxed) {
-                        let _ = child.kill();
+                        if let Ok(mut g) = child_bg.lock() {
+                            if let Some(c) = g.as_mut() {
+                                let _ = c.kill();
+                            }
+                        }
                         break;
                     }
                     match stdout.read(&mut buf) {
@@ -174,7 +194,12 @@ impl EnhanceSession {
                 push(EnhanceEvent::Token(tail));
             }
 
-            let status = child.wait();
+            let status = child_bg
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .map(|mut c| c.wait())
+                .unwrap_or_else(|| Err(std::io::Error::other("missing child")));
             if let Some(h) = stderr_handle {
                 let _ = h.join();
             }
@@ -203,12 +228,18 @@ impl EnhanceSession {
         Self {
             meeting_id,
             stop_flag,
+            child: child_slot,
             events,
         }
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(c) = g.as_mut() {
+                let _ = c.kill();
+            }
+        }
     }
 
     pub fn drain_events(&self) -> Vec<EnhanceEvent> {
@@ -318,6 +349,7 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
         let trimmed = raw_line[leading_spaces..].trim();
         if trimmed.is_empty()
             || trimmed.starts_with("Others:")
+            || trimmed.starts_with("Unknown speaker:")
             || trimmed.starts_with("Me:")
             || trimmed.starts_with("Topic:")
         {
@@ -492,9 +524,9 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// Canonical Blurb v1 system prompt — kept 1:1 identical with `training/blurb_dataset.jsonl`
-/// and `blurb-qwen-lora-gguf.ipynb` so there is zero training/inference prompt skew.
-pub const BLURB_SYSTEM_PROMPT: &str = "\
+/// Canonical komma v1 system prompt — kept 1:1 identical with the training dataset
+/// so there is zero training/inference prompt skew.
+pub const KOMMA_SYSTEM_PROMPT: &str = "\
 You turn spoken transcripts and optional rough notes into clean, well-structured Markdown notes.\n\
 - Headings: Use `## Heading` for major topics and `### Subheading` when a section has multiple distinct subtopics. Never use `# ` or predetermined boilerplate headers—derive every heading purely from the content (plus any headings from the rough notes).\n\
 - Bullets: Write complete, readable 1-2 sentence `- ` bullets that preserve concrete examples, analogies, names, numbers, dates, and decisions. Use `  - ` (max 1 level of nesting) only for supporting details or expanding a user's rough note.\n\
@@ -518,9 +550,8 @@ fn format_recording_date(created_at: i64) -> String {
     )
 }
 
-/// Build the `(prefix, transcript_body, suffix)` Qwen3 ChatML parts sent to `blurb-llm`
-/// so `blurb-llm` can tokenize and truncate only the transcript body if needed.
-/// Matches `tokenizer.apply_chat_template(..., enable_thinking=False)` in `blurb-qwen-lora-gguf.ipynb` 1:1.
+/// Build the `(prefix, transcript_body, suffix)` Qwen3 ChatML parts sent to `komma-llm`
+/// so `komma-llm` can tokenize and truncate only the transcript body if needed.
 fn build_prompt_parts(
     title: &str,
     created_at: i64,
@@ -574,7 +605,7 @@ fn build_prompt_parts(
     }
 
     let prefix = format!(
-        "<|im_start|>system\n{BLURB_SYSTEM_PROMPT}<|im_end|>\n\
+        "<|im_start|>system\n{KOMMA_SYSTEM_PROMPT}<|im_end|>\n\
          <|im_start|>user\n\
          Date: {date_str}\n\
          Title: {title_str}\n\
@@ -596,8 +627,8 @@ fn build_prompt_parts(
         let speaker = match seg.channel {
             SpeakerChannel::Mic => "Me".to_string(),
             SpeakerChannel::Desktop => {
-                if seg.speaker_label.trim().is_empty() {
-                    "Others".to_string()
+                if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
+                    "Unknown speaker".to_string()
                 } else {
                     seg.speaker_label.trim().to_string()
                 }
@@ -677,8 +708,8 @@ pub fn ground_bullet(bullet: &str, segments: &[TranscriptSegment]) -> Option<Gro
         let speaker = match seg.channel {
             SpeakerChannel::Mic => "Me".to_string(),
             SpeakerChannel::Desktop => {
-                if seg.speaker_label.trim().is_empty() {
-                    "Others".to_string()
+                if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
+                    "Unknown speaker".to_string()
                 } else {
                     seg.speaker_label.clone()
                 }

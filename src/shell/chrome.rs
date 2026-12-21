@@ -36,9 +36,9 @@ const SIDEBAR_ICON_COMPACT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 
 const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none" stroke="currentColor" stroke-width="2">
-		<path stroke-linecap="round" stroke-linejoin="round" d="M10.3 5.98q1.7-.98 3.4 0l2.66 1.54q1.7.98 1.7 2.94v3.08q0 1.96-1.7 2.94l-2.66 1.54q-1.7.98-3.4 0l-2.66-1.54q-1.7-.98-1.7-2.94v-3.08q0-1.96 1.7-2.94Z" />
-		<circle cx="12" cy="12" r="2.5" />
+	<g fill="none" stroke="currentColor" stroke-width="1.5">
+		<path d="M3.956 10.583L3.033 9.07a1.5 1.5 0 0 1-.016-1.538l.618-1.062a1.5 1.5 0 0 1 1.327-.744l1.73.035a1.07 1.07 0 0 0 .651-.214Q8.023 5.05 8.8 4.7c.212-.094.392-.25.505-.452l.815-1.47a1.5 1.5 0 0 1 1.311-.771h1.263a1.5 1.5 0 0 1 1.31.772l.816 1.469c.113.203.293.358.505.452a8 8 0 0 1 1.457.847c.19.14.417.22.652.214l1.73-.035a1.5 1.5 0 0 1 1.326.744l.619 1.062a1.5 1.5 0 0 1-.017 1.538l-.923 1.512c-.12.197-.167.43-.146.66a8.3 8.3 0 0 1 0 1.529c-.021.23.025.463.146.66l.923 1.513a1.5 1.5 0 0 1 .016 1.537l-.618 1.062a1.5 1.5 0 0 1-1.327.745l-1.73-.036a1.07 1.07 0 0 0-.651.214a8 8 0 0 1-1.457.847c-.212.095-.392.25-.505.453l-.815 1.469a1.5 1.5 0 0 1-1.311.772H11.43a1.5 1.5 0 0 1-1.31-.772l-.816-1.47a1.07 1.07 0 0 0-.505-.452a8 8 0 0 1-1.457-.847a1.07 1.07 0 0 0-.652-.214l-1.73.036a1.5 1.5 0 0 1-1.326-.745l-.618-1.062a1.5 1.5 0 0 1 .016-1.537l.923-1.512c.121-.198.167-.431.146-.662a8.3 8.3 0 0 1 0-1.527a1.07 1.07 0 0 0-.146-.661Z" />
+		<circle cx="12.063" cy="12.008" r="3.5" />
 	</g>
 </svg>"#;
 
@@ -280,8 +280,9 @@ impl gpui::RenderOnce for TopBar {
                         })
                         .unwrap_or((None, 0.0));
                     div()
+                        .relative()
                         .h_full()
-                        .min_w(px((self.sidebar_width - sp).max(0.)))
+                        .min_w(px(self.sidebar_width.max(0.)))
                         .pl(rem(6.))
                         .pt(px(2.))
                         .flex_shrink_0()
@@ -344,6 +345,22 @@ impl gpui::RenderOnce for TopBar {
                 })
                 .with_priority(800),
             )
+            // Vertical line connecting the sidebar/canvas border straight to the top edge of the
+            // window (priority 805 > 800 so it paints cleanly over the left cluster's bottom border).
+            .when(sp > 0.01, |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px((self.sidebar_width - 1.0).max(0.)))
+                            .w(px(1.))
+                            .bg(rgba(with_alpha(t.border_color, sp))),
+                    )
+                    .with_priority(805),
+                )
+            })
             .child(TabBar {
                 root: self.root.clone(),
                 tabs: self.tabs,
@@ -367,7 +384,7 @@ fn render_menu_button(
 ) -> AnyElement {
     let act = animation.clamp(0., 1.);
     let k = act.max(hover_fade);
-    let bg = crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, k);
+    let bg = crate::theme::lerp_rgb(t.bg_sunken, t.bg_active_hover, k);
 
     div()
         .id("app-menu-button")
@@ -437,7 +454,11 @@ fn render_sidebar_button(
         .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
         .rounded(rem(9.))
         .cursor_pointer()
-        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, fade)))
+        .bg(rgba(crate::theme::lerp_rgb(
+            t.bg_sunken,
+            t.bg_active_hover,
+            fade,
+        )))
         .on_hover({
             let root = root.clone();
             move |hovered, _, cx| {
@@ -499,7 +520,11 @@ fn render_settings_button(
         .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
         .rounded(rem(9.))
         .cursor_pointer()
-        .bg(rgba(crate::theme::lerp_rgb(t.bg_sunken, t.bg_active, fade)))
+        .bg(rgba(crate::theme::lerp_rgb(
+            t.bg_sunken,
+            t.bg_active_hover,
+            fade,
+        )))
         .on_hover({
             let root = root.clone();
             move |hovered, _, cx| {
@@ -523,8 +548,8 @@ fn render_settings_button(
         .child(
             svg()
                 .data(SETTINGS_ICON)
-                .w(rem(TOP_BAR_ICON_SIZE))
-                .h(rem(TOP_BAR_ICON_SIZE))
+                .w(rem(15.5))
+                .h(rem(15.5))
                 .text_color(rgba(crate::theme::lerp_rgb(
                     t.text_muted,
                     t.text_primary,
@@ -775,7 +800,7 @@ impl gpui::RenderOnce for TabBar {
                 }
             }
             if sum > 0.0 {
-                sum + FOLDER_RADIUS * (1.0 - self.sidebar_progress)
+                sum + FOLDER_RADIUS + 4.0
             } else {
                 0.0
             }
@@ -866,7 +891,7 @@ impl gpui::RenderOnce for TabBar {
                             .flex()
                             .flex_row()
                             .items_end()
-                            .pl(rem(FOLDER_RADIUS * (1.0 - self.sidebar_progress)))
+                            .pl(rem(FOLDER_RADIUS + 4.0))
                             .pr(rem(FOLDER_RADIUS))
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let root = self.root.clone();
@@ -971,26 +996,15 @@ impl gpui::RenderOnce for TabBar {
                                         }
                                     })
                                     .child(
-                                        deferred(folder_tab_shape(
-                                            tab_bg,
-                                            if i == 0 && !is_dragging {
-                                                1.0 - self.sidebar_progress
-                                            } else {
-                                                1.0
-                                            },
-                                        ))
-                                        .with_priority(base_z),
+                                        deferred(folder_tab_shape(tab_bg, 1.0))
+                                            .with_priority(base_z),
                                     )
                                     .child(
                                         deferred(folder_tab_outline(
                                             t.border_color,
                                             true,
                                             is_active,
-                                            if i == 0 && !is_dragging {
-                                                1.0 - self.sidebar_progress
-                                            } else {
-                                                1.0
-                                            },
+                                            1.0,
                                         ))
                                         .with_priority(base_z + 1),
                                     )

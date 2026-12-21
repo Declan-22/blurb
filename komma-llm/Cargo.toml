@@ -1,5 +1,5 @@
 [package]
-name = "blurb-llm"
+name = "komma-llm"
 version = "0.1.0"
 edition = "2024"
 

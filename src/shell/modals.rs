@@ -1,19 +1,22 @@
 //! Centered fade-in "Create space" / "Create folder" modal with Name, Description,
 //! Space selector (for folders), and a 10-color + 70 solid filled icon picker (no emojis).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, WeakEntity, deferred, div, prelude::*, px, rgba, svg,
+    AnyElement, FontWeight, MouseButton, MouseMoveEvent, ScrollHandle, WeakEntity, deferred, div,
+    prelude::*, px, rgba, svg,
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
-use crate::icons::{FILLED_ICONS, icon_by_name};
-use crate::persist::{FolderRecord, SpaceRecord};
+use crate::icons::{FILLED_ICONS, SPEAKER_ICONS, icon_by_name, speaker_icon_by_name};
+use crate::persist::{
+    FolderRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, TranscriptSegment,
+};
 use crate::theme::{
-    FONT_UI, TAG_COLOR_COUNT, Theme, WEIGHT_MEDIUM, color_index_from_stored, lerp_rgb, rem,
-    with_alpha,
+    FONT_UI, SPEAKER_ACCENT_COUNT, TAG_COLOR_COUNT, Theme, WEIGHT_MEDIUM, color_index_from_stored,
+    lerp_rgb, rem, with_alpha,
 };
 
 const MODAL_CLOSE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -31,9 +34,20 @@ const MODAL_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" widt
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
 </svg>"#;
 
+const MODAL_PLUS_THICK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12.001 4.001v16m8-8h-16" />
+</svg>"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Meeting(i64),
+    Speaker(i64),
+}
+
 #[derive(Clone, Debug)]
 pub struct DeleteConfirmModalState {
-    pub meeting_id: i64,
+    pub target: DeleteTarget,
     pub title: String,
     pub progress: f32,
     pub closing: bool,
@@ -42,11 +56,24 @@ pub struct DeleteConfirmModalState {
 impl DeleteConfirmModalState {
     pub fn new(meeting_id: i64, title: String) -> Self {
         Self {
-            meeting_id,
+            target: DeleteTarget::Meeting(meeting_id),
             title: if title.trim().is_empty() {
                 "Untitled note".to_string()
             } else {
                 title
+            },
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_speaker(speaker_id: i64, name: String) -> Self {
+        Self {
+            target: DeleteTarget::Speaker(speaker_id),
+            title: if name.trim().is_empty() {
+                "Speaker".to_string()
+            } else {
+                name
             },
             progress: 0.0,
             closing: false,
@@ -58,6 +85,7 @@ impl DeleteConfirmModalState {
 pub enum CreateModalKind {
     Space,
     Folder { space_id: i64 },
+    Speaker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +180,44 @@ impl CreateModalState {
             closing: false,
         }
     }
+
+    pub fn new_speaker(default_color_idx: u32) -> Self {
+        Self {
+            kind: CreateModalKind::Speaker,
+            editing_id: None,
+            name: String::new(),
+            description: String::new(),
+            icon: "user".into(),
+            color_idx: (default_color_idx as usize) % SPEAKER_ACCENT_COUNT,
+            focused_field: CreateModalField::Name,
+            picker_open: false,
+            space_dropdown_open: false,
+            popover_progress: 0.0,
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn edit_speaker(speaker: &SpeakerProfileRecord) -> Self {
+        Self {
+            kind: CreateModalKind::Speaker,
+            editing_id: Some(speaker.id),
+            name: speaker.name.clone(),
+            description: String::new(),
+            icon: if speaker.icon.is_empty() {
+                "user".into()
+            } else {
+                speaker.icon.clone()
+            },
+            color_idx: (speaker.color_idx as usize) % SPEAKER_ACCENT_COUNT,
+            focused_field: CreateModalField::Name,
+            picker_open: false,
+            space_dropdown_open: false,
+            popover_progress: 0.0,
+            progress: 0.0,
+            closing: false,
+        }
+    }
 }
 
 pub fn render_create_modal(
@@ -165,12 +231,15 @@ pub fn render_create_modal(
     let t_copy = *t;
     let opacity = modal.progress.clamp(0.0, 1.0);
     let is_folder = matches!(modal.kind, CreateModalKind::Folder { .. });
+    let is_speaker = matches!(modal.kind, CreateModalKind::Speaker);
     let is_editing = modal.editing_id.is_some();
-    let title = match (is_editing, is_folder) {
-        (false, true) => "Create folder",
-        (false, false) => "Create space",
-        (true, true) => "Rename folder",
-        (true, false) => "Rename space",
+    let title = match (is_editing, modal.kind) {
+        (false, CreateModalKind::Folder { .. }) => "Create folder",
+        (false, CreateModalKind::Space) => "Create space",
+        (false, CreateModalKind::Speaker) => "Add speaker",
+        (true, CreateModalKind::Folder { .. }) => "Rename folder",
+        (true, CreateModalKind::Space) => "Rename space",
+        (true, CreateModalKind::Speaker) => "Edit speaker",
     };
     let submit_label = if is_editing { "Save" } else { "Create" };
     let desc_placeholder = if is_folder {
@@ -178,7 +247,13 @@ pub fn render_create_modal(
     } else {
         "Describe the purpose of this space"
     };
-    let tag = t.tag_colors[modal.color_idx.min(TAG_COLOR_COUNT - 1)];
+    let (badge_bg, badge_border, badge_fg) = if is_speaker {
+        let acc = t.speaker_accent(modal.color_idx as u32);
+        (acc.bg, acc.border, acc.text)
+    } else {
+        let tag = t.tag_colors[modal.color_idx.min(TAG_COLOR_COUNT - 1)];
+        (tag.bg, tag.border, tag.fg)
+    };
     let can_submit = !modal.name.trim().is_empty();
     let close_fade = fades.get("modal-close-btn").copied().unwrap_or(0.0);
     let cancel_fade = fades.get("modal-cancel-btn").copied().unwrap_or(0.0);
@@ -189,7 +264,7 @@ pub fn render_create_modal(
             .iter()
             .find(|s| s.id == space_id)
             .or_else(|| spaces.first()),
-        CreateModalKind::Space => None,
+        CreateModalKind::Space | CreateModalKind::Speaker => None,
     };
 
     deferred(
@@ -342,9 +417,9 @@ pub fn render_create_modal(
                                             .w(rem(24.))
                                             .h(rem(24.))
                                             .rounded(rem(6.))
-                                            .bg(rgba(tag.bg))
+                                            .bg(rgba(badge_bg))
                                             .border_1()
-                                            .border_color(rgba(tag.border))
+                                            .border_color(rgba(badge_border))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -361,10 +436,14 @@ pub fn render_create_modal(
                                             })
                                             .child(
                                                 svg()
-                                                    .data(icon_by_name(&modal.icon))
+                                                    .data(if is_speaker {
+                                                        speaker_icon_by_name(&modal.icon)
+                                                    } else {
+                                                        icon_by_name(&modal.icon)
+                                                    })
                                                     .w(rem(14.))
                                                     .h(rem(14.))
-                                                    .text_color(rgba(tag.fg)),
+                                                    .text_color(rgba(badge_fg)),
                                             ),
                                     )
                                     // Name text + 1px blinking cursor
@@ -434,8 +513,8 @@ pub fn render_create_modal(
                                 ))
                             }),
                     )
-                    // Description
-                    .child(
+                    // Description (Space & Folder only — omitted for Speakers)
+                    .when(!is_speaker, |el| el.child(
                         div()
                             .flex()
                             .flex_col()
@@ -519,7 +598,7 @@ pub fn render_create_modal(
                                         },
                                     ),
                             ),
-                    )
+                    ))
                     // Space selector (only when creating/editing a Folder)
                     .when_some(selected_space, |el, sp| {
                         let sp_tag = t.tag_color(sp.color);
@@ -749,15 +828,33 @@ fn render_icon_color_popover(
 ) -> AnyElement {
     let t_copy = *t;
     let is_dark = t.is_dark();
+    let is_speaker = matches!(modal.kind, CreateModalKind::Speaker);
     let selected_icon = modal.icon.clone();
-    let selected_color_idx = modal.color_idx.min(TAG_COLOR_COUNT - 1);
-    let active_tag = t.tag_colors[selected_color_idx];
+    let max_colors = if is_speaker {
+        SPEAKER_ACCENT_COUNT
+    } else {
+        TAG_COLOR_COUNT
+    };
+    let selected_color_idx = modal.color_idx.min(max_colors - 1);
+    let (active_tag_bg, active_tag_fg) = if is_speaker {
+        let sa = t.speaker_accent(selected_color_idx as u32);
+        (sa.bg, sa.text)
+    } else {
+        let tc = t.tag_colors[selected_color_idx];
+        (tc.bg, tc.fg)
+    };
     let chip_check_color = |rgb: u32| -> u32 {
         let r = ((rgb >> 24) & 0xff) as f32;
         let g = ((rgb >> 16) & 0xff) as f32;
         let b = ((rgb >> 8) & 0xff) as f32;
         let luma = 0.299 * r + 0.587 * g + 0.114 * b;
         if luma > 165.0 { 0x201f1cff } else { 0xffffffff }
+    };
+    let color_rows: Vec<Vec<usize>> = if is_speaker {
+        // Spectral order: Rose -> Terracotta -> Apricot -> Ochre -> Olive -> Moss -> Eucalyptus -> Seafoam -> Slate Blue -> Lavender -> Plum
+        vec![vec![5, 2, 7, 4, 0, 10, 6, 8, 3, 1, 9]]
+    } else {
+        vec![(0..10).collect(), (10..TAG_COLOR_COUNT).collect()]
     };
 
     deferred(
@@ -779,7 +876,7 @@ fn render_icon_color_popover(
             .flex_col()
             .gap(rem(7.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 20 compact squircle color chips (2 rows x 10) with light/dark border, hover darken fade, & checkmark
+            // Compact squircle color chips (11 speaker colors or 2x10 tag colors)
             .child(
                 div()
                     .w_full()
@@ -787,7 +884,7 @@ fn render_icon_color_popover(
                     .flex()
                     .flex_col()
                     .gap(rem(5.))
-                    .children([0..10, 10..TAG_COLOR_COUNT].into_iter().enumerate().map(
+                    .children(color_rows.into_iter().enumerate().map(
                         |(row_i, range)| {
                             div()
                                 .id(format!("modal-swatch-row-{row_i}"))
@@ -796,12 +893,16 @@ fn render_icon_color_popover(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .children(range.map(|idx| {
-                                    let tc = t_copy.tag_colors[idx];
+                                .children(range.into_iter().map(|idx| {
+                                    let base_chip = if is_speaker {
+                                        t_copy.speaker_accent(idx as u32).border
+                                    } else {
+                                        t_copy.tag_colors[idx].fg
+                                    };
                                     let is_sel = idx == selected_color_idx;
                                     let key = format!("modal-chip-{idx}");
                                     let hov = fades.get(&key).copied().unwrap_or(0.0);
-                                    let chip_bg = lerp_rgb(tc.fg, 0x000000ff, hov * 0.20);
+                                    let chip_bg = lerp_rgb(base_chip, 0x000000ff, hov * 0.18);
                                     let chip_border = if is_dark {
                                         lerp_rgb(chip_bg, 0xffffffff, 0.28)
                                     } else {
@@ -850,56 +951,61 @@ fn render_icon_color_popover(
                         },
                     )),
             )
-            .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
-            // 70 compact solid filled icons in 7 rows x 10 columns (all tinted by selected color)
+            .child(super::render_dashed_divider(t.border_color, 0.0, 0.0))
+            // Solid filled icons (24 speaker icons in 3x8 for speakers; 70 space/folder icons in 7x10 otherwise)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap(rem(1.))
-                    .children(FILLED_ICONS.chunks(10).enumerate().map(|(row_i, row)| {
-                        div()
-                            .id(format!("icon-row-{row_i}"))
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .gap(rem(1.))
-                            .children(row.iter().map(|(name, svg_bytes)| {
-                                let icon_name = (*name).to_string();
-                                let is_sel = selected_icon == *name;
-                                let root = root.clone();
+                    .children(
+                        (if is_speaker { SPEAKER_ICONS } else { FILLED_ICONS })
+                            .chunks(if is_speaker { 8 } else { 10 })
+                            .enumerate()
+                            .map(|(row_i, row)| {
                                 div()
-                                    .id(format!("modal-ic-{name}"))
-                                    .w(rem(23.))
-                                    .h(rem(23.))
-                                    .rounded(rem(5.))
+                                    .id(format!("icon-row-{row_i}"))
+                                    .w_full()
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .bg(rgba(if is_sel {
-                                        active_tag.bg
-                                    } else {
-                                        0x00000000
+                                    .flex_row()
+                                    .justify_between()
+                                    .gap(rem(1.))
+                                    .children(row.iter().map(|(name, svg_bytes)| {
+                                        let icon_name = (*name).to_string();
+                                        let is_sel = selected_icon == *name;
+                                        let root = root.clone();
+                                        div()
+                                            .id(format!("modal-ic-{name}"))
+                                            .w(rem(if is_speaker { 28. } else { 23. }))
+                                            .h(rem(if is_speaker { 28. } else { 23. }))
+                                            .rounded(rem(if is_speaker { 7. } else { 5. }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .bg(rgba(if is_sel {
+                                                active_tag_bg
+                                            } else {
+                                                0x00000000
+                                            }))
+                                            .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.set_modal_icon(&icon_name, cx)
+                                                });
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                svg()
+                                                    .data(*svg_bytes)
+                                                    .w(rem(if is_speaker { 16. } else { 14. }))
+                                                    .h(rem(if is_speaker { 16. } else { 14. }))
+                                                    .text_color(rgba(active_tag_fg)),
+                                            )
                                     }))
-                                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        let _ = root.update(cx, |r, cx| {
-                                            r.set_modal_icon(&icon_name, cx)
-                                        });
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        svg()
-                                            .data(*svg_bytes)
-                                            .w(rem(14.))
-                                            .h(rem(14.))
-                                            .text_color(rgba(active_tag.fg)),
-                                    )
-                            }))
-                    })),
+                            }),
+                    ),
             ),
     )
     .with_priority(1200)
@@ -1051,7 +1157,10 @@ pub fn render_delete_confirm_modal(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(rem(14.5))
                                     .text_color(rgba(t.text_primary))
-                                    .child("Delete note"),
+                                    .child(match modal.target {
+                                        DeleteTarget::Meeting(_) => "Delete note",
+                                        DeleteTarget::Speaker(_) => "Delete speaker",
+                                    }),
                             )
                             .child(
                                 div()
@@ -1102,10 +1211,16 @@ pub fn render_delete_confirm_modal(
                             .text_size(rem(13.))
                             .line_height(rem(18.5))
                             .text_color(rgba(t.text_secondary))
-                            .child(format!(
-                                "Are you sure you want to delete “{}”? This note and its transcript will be permanently removed.",
-                                modal.title
-                            )),
+                            .child(match modal.target {
+                                DeleteTarget::Meeting(_) => format!(
+                                    "Are you sure you want to delete “{}”? This note and its transcript will be permanently removed.",
+                                    modal.title
+                                ),
+                                DeleteTarget::Speaker(_) => format!(
+                                    "Are you sure you want to delete “{}”? This speaker and all of their saved voice clips will be permanently removed.",
+                                    modal.title
+                                ),
+                            }),
                     )
                     // Footer buttons
                     .child(
@@ -1201,5 +1316,1436 @@ pub fn render_delete_confirm_modal(
             ),
     )
     .with_priority(1050)
+    .into_any_element()
+}
+
+// ---------- Smart Transcript Speaker Reassign / Merge Modal ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionSpeakerGroup {
+    pub speaker_id: Option<i64>,
+    pub label: String,
+    pub color_idx: Option<u32>,
+    pub is_unknown: bool,
+    pub selected_count: usize,
+    pub note_total_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeakerMergeTarget {
+    SavedSpeaker(i64),
+    TranscriptSpeaker { label: String, color_idx: u32 },
+    NewSpeaker,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerMergeScope {
+    SelectedOnly,
+    AllMatchingInNote,
+    MergeProfilesEverywhere,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeakerMergeModalState {
+    pub selected_desktop_ids: Vec<i64>,
+    pub skipped_mic_count: usize,
+    pub groups: Vec<SelectionSpeakerGroup>,
+    pub target: SpeakerMergeTarget,
+    pub scope: SpeakerMergeScope,
+    pub new_speaker_name: String,
+    pub new_speaker_color_idx: u32,
+    pub list_scroll: ScrollHandle,
+    pub progress: f32,
+    pub closing: bool,
+}
+
+impl SpeakerMergeModalState {
+    pub fn analyze(
+        segments: &[TranscriptSegment],
+        selected_ids: &HashSet<i64>,
+        speakers: &[SpeakerProfileRecord],
+    ) -> Option<Self> {
+        let mut selected_desktop_ids = Vec::new();
+        let mut skipped_mic_count = 0usize;
+        let mut groups: Vec<SelectionSpeakerGroup> = Vec::new();
+
+        for seg in segments {
+            if !selected_ids.contains(&seg.id) {
+                continue;
+            }
+            if seg.channel == SpeakerChannel::Mic {
+                skipped_mic_count += 1;
+                continue;
+            }
+            selected_desktop_ids.push(seg.id);
+            let is_unknown = seg.speaker_color.is_none();
+            let label = if is_unknown {
+                "Unknown speaker".to_string()
+            } else {
+                seg.speaker_label.clone()
+            };
+            let existing = groups.iter_mut().find(|g| {
+                if is_unknown {
+                    g.is_unknown
+                } else if let Some(sid) = seg.speaker_id {
+                    g.speaker_id == Some(sid)
+                } else {
+                    !g.is_unknown && g.speaker_id.is_none() && g.label == label
+                }
+            });
+            if let Some(g) = existing {
+                g.selected_count += 1;
+            } else {
+                groups.push(SelectionSpeakerGroup {
+                    speaker_id: if is_unknown { None } else { seg.speaker_id },
+                    label,
+                    color_idx: seg.speaker_color,
+                    is_unknown,
+                    selected_count: 1,
+                    note_total_count: 0,
+                });
+            }
+        }
+
+        if selected_desktop_ids.is_empty() {
+            return None;
+        }
+
+        // Count total bubbles in this note for each group
+        for seg in segments {
+            if seg.channel != SpeakerChannel::Desktop {
+                continue;
+            }
+            let is_unknown = seg.speaker_color.is_none();
+            for g in &mut groups {
+                let matches = if g.is_unknown {
+                    is_unknown
+                } else if let Some(sid) = g.speaker_id {
+                    !is_unknown && seg.speaker_id == Some(sid)
+                } else {
+                    !is_unknown && seg.speaker_id.is_none() && seg.speaker_label == g.label
+                };
+                if matches {
+                    g.note_total_count += 1;
+                }
+            }
+        }
+
+        // Sort: saved speakers first (by selected_count desc), then transcript-only speakers, then Unknown
+        groups.sort_by(|a, b| {
+            let rank = |g: &SelectionSpeakerGroup| -> u8 {
+                if g.speaker_id.is_some() {
+                    0
+                } else if !g.is_unknown {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.selected_count.cmp(&a.selected_count))
+        });
+
+        // Pick a smart default target
+        let target = if let Some(g) = groups.iter().find(|g| g.speaker_id.is_some()) {
+            SpeakerMergeTarget::SavedSpeaker(g.speaker_id.unwrap())
+        } else if let Some(g) = groups.iter().find(|g| !g.is_unknown) {
+            SpeakerMergeTarget::TranscriptSpeaker {
+                label: g.label.clone(),
+                color_idx: g.color_idx.unwrap_or(0),
+            }
+        } else if let Some(sp) = speakers.first() {
+            SpeakerMergeTarget::SavedSpeaker(sp.id)
+        } else {
+            SpeakerMergeTarget::NewSpeaker
+        };
+
+        let next_color = (speakers.len() as u32) % (SPEAKER_ACCENT_COUNT as u32);
+        let mut state = Self {
+            selected_desktop_ids,
+            skipped_mic_count,
+            groups,
+            target,
+            scope: SpeakerMergeScope::SelectedOnly,
+            new_speaker_name: String::new(),
+            new_speaker_color_idx: next_color,
+            list_scroll: ScrollHandle::new(),
+            progress: 0.0,
+            closing: false,
+        };
+        // Pick a smart default scope
+        if state.groups.len() >= 2 && state.can_merge_profiles_everywhere() {
+            state.scope = SpeakerMergeScope::MergeProfilesEverywhere;
+        } else if state.groups.len() >= 2 && state.can_expand_to_note() {
+            state.scope = SpeakerMergeScope::AllMatchingInNote;
+        }
+        Some(state)
+    }
+
+    pub fn is_group_same_as_target(&self, g: &SelectionSpeakerGroup) -> bool {
+        match &self.target {
+            SpeakerMergeTarget::SavedSpeaker(tid) => g.speaker_id == Some(*tid),
+            SpeakerMergeTarget::TranscriptSpeaker { label, .. } => {
+                !g.is_unknown && g.speaker_id.is_none() && g.label == *label
+            }
+            SpeakerMergeTarget::Unknown => g.is_unknown,
+            SpeakerMergeTarget::NewSpeaker => false,
+        }
+    }
+
+    pub fn can_expand_to_note(&self) -> bool {
+        self.groups.iter().any(|g| {
+            !self.is_group_same_as_target(g) && g.note_total_count > g.selected_count
+        })
+    }
+
+    pub fn can_merge_profiles_everywhere(&self) -> bool {
+        let SpeakerMergeTarget::SavedSpeaker(tid) = self.target else {
+            return false;
+        };
+        self.groups
+            .iter()
+            .any(|g| g.speaker_id.is_some_and(|fid| fid != tid))
+    }
+
+    pub fn source_saved_ids_to_merge(&self) -> Vec<i64> {
+        let SpeakerMergeTarget::SavedSpeaker(tid) = self.target else {
+            return Vec::new();
+        };
+        self.groups
+            .iter()
+            .filter_map(|g| g.speaker_id.filter(|&fid| fid != tid))
+            .collect()
+    }
+
+    pub fn sanitize_scope(&mut self) {
+        if self.scope == SpeakerMergeScope::MergeProfilesEverywhere
+            && !self.can_merge_profiles_everywhere()
+        {
+            self.scope = if self.can_expand_to_note() {
+                SpeakerMergeScope::AllMatchingInNote
+            } else {
+                SpeakerMergeScope::SelectedOnly
+            };
+        }
+        if self.scope == SpeakerMergeScope::AllMatchingInNote && !self.can_expand_to_note() {
+            self.scope = SpeakerMergeScope::SelectedOnly;
+        }
+    }
+
+    pub fn affected_note_bubble_count(&self) -> usize {
+        match self.scope {
+            SpeakerMergeScope::SelectedOnly => self.selected_desktop_ids.len(),
+            SpeakerMergeScope::AllMatchingInNote | SpeakerMergeScope::MergeProfilesEverywhere => {
+                self.groups
+                    .iter()
+                    .map(|g| {
+                        if self.is_group_same_as_target(g) {
+                            g.selected_count
+                        } else {
+                            g.note_total_count
+                        }
+                    })
+                    .sum()
+            }
+        }
+    }
+}
+
+pub fn render_speaker_merge_modal(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    modal: &SpeakerMergeModalState,
+    speakers: &[SpeakerProfileRecord],
+    caret_visible: bool,
+    scrollbar_dragging: bool,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let opacity = modal.progress.clamp(0.0, 1.0);
+    let eased = opacity * opacity * (3.0 - 2.0 * opacity);
+    let close_fade = fades.get("sm-modal-close").copied().unwrap_or(0.0);
+    let cancel_fade = fades.get("sm-modal-cancel").copied().unwrap_or(0.0);
+    let apply_fade = fades.get("sm-modal-apply").copied().unwrap_or(0.0);
+    let new_sp_fade = fades.get("sm-target-new").copied().unwrap_or(0.0);
+    let unk_fade = fades.get("sm-target-unk").copied().unwrap_or(0.0);
+
+    let can_expand = modal.can_expand_to_note();
+    let can_merge_everywhere = modal.can_merge_profiles_everywhere();
+    let affected = modal.affected_note_bubble_count();
+
+    let is_new_target = matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
+    let is_unk_target = matches!(modal.target, SpeakerMergeTarget::Unknown);
+    let apply_enabled = !is_new_target || !modal.new_speaker_name.trim().is_empty();
+
+    let target_display_name = match &modal.target {
+        SpeakerMergeTarget::SavedSpeaker(tid) => speakers
+            .iter()
+            .find(|s| s.id == *tid)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Speaker".to_string()),
+        SpeakerMergeTarget::TranscriptSpeaker { label, .. } => label.clone(),
+        SpeakerMergeTarget::NewSpeaker => {
+            let trimmed = modal.new_speaker_name.trim();
+            if trimmed.is_empty() {
+                "new speaker".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        SpeakerMergeTarget::Unknown => "Unknown speaker".to_string(),
+    };
+
+    let apply_label = if is_new_target {
+        "Create & assign".to_string()
+    } else if is_unk_target {
+        "Set as unknown".to_string()
+    } else if modal.scope == SpeakerMergeScope::MergeProfilesEverywhere {
+        format!("Merge into {target_display_name}")
+    } else if modal.scope == SpeakerMergeScope::AllMatchingInNote {
+        format!("Merge into {target_display_name}")
+    } else {
+        format!("Assign to {target_display_name}")
+    };
+
+    // Transcript-only named speakers in the current selection (not yet in Speakers tab)
+    let transcript_only_targets: Vec<&SelectionSpeakerGroup> = modal
+        .groups
+        .iter()
+        .filter(|g| !g.is_unknown && g.speaker_id.is_none())
+        .collect();
+
+    // Put saved speakers that are already in the selection at the top of the saved list
+    let mut ordered_saved: Vec<(&SpeakerProfileRecord, bool)> = speakers
+        .iter()
+        .map(|sp| {
+            let in_sel = modal.groups.iter().any(|g| g.speaker_id == Some(sp.id));
+            (sp, in_sel)
+        })
+        .collect();
+    ordered_saved.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let scope_options: Vec<(SpeakerMergeScope, String, String, String)> = {
+        let mut opts = Vec::new();
+        let sel_cnt = modal.selected_desktop_ids.len();
+        opts.push((
+            SpeakerMergeScope::SelectedOnly,
+            "Selected bubbles only".into(),
+            "Only updates the bubbles you checked.".into(),
+            format!(
+                "{sel_cnt} {}",
+                if sel_cnt == 1 { "bubble" } else { "bubbles" }
+            ),
+        ));
+        if can_expand {
+            let note_cnt: usize = modal
+                .groups
+                .iter()
+                .map(|g| {
+                    if modal.is_group_same_as_target(g) {
+                        g.selected_count
+                    } else {
+                        g.note_total_count
+                    }
+                })
+                .sum();
+            opts.push((
+                SpeakerMergeScope::AllMatchingInNote,
+                "All matching in this note".into(),
+                "Reassigns every bubble from those speakers in this note.".into(),
+                format!(
+                    "{note_cnt} {}",
+                    if note_cnt == 1 { "bubble" } else { "bubbles" }
+                ),
+            ));
+        }
+        if can_merge_everywhere {
+            opts.push((
+                SpeakerMergeScope::MergeProfilesEverywhere,
+                "Merge profiles everywhere".into(),
+                "Combines voice clips, updates all past notes, and removes the duplicate.".into(),
+                format!(
+                    "{affected} {}",
+                    if affected == 1 { "bubble" } else { "bubbles" }
+                ),
+            ));
+        }
+        opts
+    };
+
+    deferred(
+        div()
+            .id("speaker-merge-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(with_alpha(0x000000ff, 0.36 * eased)))
+            .opacity(eased)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_move({
+                let root = root.clone();
+                move |ev: &MouseMoveEvent, _, cx| {
+                    if scrollbar_dragging {
+                        let _ = root.update(cx, |r, cx| {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                r.update_speaker_merge_scrollbar_drag(ev.position.y.as_f32(), cx);
+                            } else {
+                                r.end_speaker_merge_scrollbar_drag(cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .on_mouse_up(MouseButton::Left, {
+                let root = root.clone();
+                move |_, _, cx| {
+                    if scrollbar_dragging {
+                        let _ = root.update(cx, |r, cx| r.end_speaker_merge_scrollbar_drag(cx));
+                    }
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let root = root.clone();
+                move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| r.close_speaker_merge_modal(cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .id("speaker-merge-modal-card")
+                    .occlude()
+                    .w(rem(420.))
+                    .p(rem(16.))
+                    .rounded(rem(14.))
+                    .bg(rgba(t.bg_canvas))
+                    .border_1()
+                    .border_color(rgba(t.border_color))
+                    .shadow(vec![t.shadow_lg()])
+                    .flex()
+                    .flex_col()
+                    .gap(rem(12.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header + speaker breakdown chips (count badge in front with accent border bg)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rem(7.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(rem(14.5))
+                                            .text_color(rgba(t.text_primary))
+                                            .child("Reassign speakers"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sm-modal-close-btn")
+                                            .w(rem(24.))
+                                            .h(rem(24.))
+                                            .rounded(rem(7.))
+                                            .bg(rgba(with_alpha(t.bg_hover, close_fade)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_hover({
+                                                let root = root.clone();
+                                                move |hovered, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.animate_fade(
+                                                            "sm-modal-close",
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let root = root.clone();
+                                                move |_, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.close_speaker_merge_modal(cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                }
+                                            })
+                                            .child(
+                                                svg()
+                                                    .data(MODAL_CLOSE_ICON)
+                                                    .w(rem(14.))
+                                                    .h(rem(14.))
+                                                    .text_color(rgba(t.text_muted)),
+                                            ),
+                                    ),
+                            )
+                            // Speaker chips: padded count badge in front (accent border fill) + speaker name
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(rem(5.))
+                                    .children(modal.groups.iter().map(|g| {
+                                        let name = if g.is_unknown {
+                                            "Unknown speaker".to_string()
+                                        } else {
+                                            g.label.clone()
+                                        };
+                                        let (chip_bg, chip_bd, chip_fg) =
+                                            if let Some(cidx) = g.color_idx {
+                                                let acc = t_copy.speaker_accent(cidx);
+                                                (acc.bg, acc.border, acc.text)
+                                            } else {
+                                                (
+                                                    t_copy.unknown_speaker.bg,
+                                                    t_copy.unknown_speaker.border,
+                                                    t_copy.unknown_speaker.text,
+                                                )
+                                            };
+                                        div()
+                                            .pl(rem(7.))
+                                            .pr(rem(3.))
+                                            .py(rem(3.))
+                                            .rounded(rem(7.))
+                                            .bg(rgba(chip_bg))
+                                            .border_1()
+                                            .border_color(rgba(chip_bd))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(rem(5.))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(chip_fg))
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(rem(17.))
+                                                    .min_w(rem(17.))
+                                                    .px(rem(if g.selected_count >= 10 { 4.5 } else { 0. }))
+                                                    .rounded(rem(4.5))
+                                                    .bg(rgba(chip_bd))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .font_family(FONT_UI)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(rem(10.5))
+                                                    .line_height(rem(10.5))
+                                                    .text_color(rgba(chip_fg))
+                                                    .child(g.selected_count.to_string()),
+                                            )
+                                    })),
+                            ),
+                    )
+                    // Target speaker picker (Create new & Unknown at top, with top/bottom gradient fades + draggable scrollbar)
+                    .child({
+                        let scroll_y = (-modal.list_scroll.offset().y.as_f32()).max(0.0);
+                        let max_y = modal.list_scroll.max_offset().y.as_f32().max(0.0);
+                        let vp_h = modal.list_scroll.bounds().size.height.as_f32().max(1.0);
+                        let top_fade_op = (scroll_y / 16.0).clamp(0.0, 1.0);
+                        let bot_fade_op = ((max_y - scroll_y) / 16.0).clamp(0.0, 1.0);
+                        let show_sb = max_y > 1.0 && vp_h > 20.0;
+                        let track_h = (vp_h - 8.0).max(16.0);
+                        let min_thumb = 20.0_f32.min(track_h);
+                        let thumb_h =
+                            (track_h * (vp_h / (vp_h + max_y))).clamp(min_thumb, track_h);
+                        let thumb_top = 4.0
+                            + (track_h - thumb_h)
+                                * if max_y > 0.0 {
+                                    (scroll_y / max_y).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                        let sb_fade = if scrollbar_dragging {
+                            1.0
+                        } else {
+                            fades.get("sm-list-sb").copied().unwrap_or(0.0)
+                        };
+                        let track_top_screen = modal.list_scroll.bounds().origin.y.as_f32();
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rem(6.))
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(t.text_primary))
+                                    .child("Speaker"),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("sm-target-list")
+                                            .track_scroll(&modal.list_scroll)
+                                            .on_mouse_down(MouseButton::Middle, {
+                                                let root_as = root.clone();
+                                                let scroll_as = modal.list_scroll.clone();
+                                                move |ev, _, cx| {
+                                                    let _ = root_as.update(cx, |r, cx| {
+                                                        r.start_autoscroll(
+                                                            scroll_as.clone(),
+                                                            ev.position,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    cx.stop_propagation();
+                                                }
+                                            })
+                                            .w_full()
+                                            .max_h(rem(196.))
+                                            .overflow_y_scroll()
+                                            .when(show_sb, |d| d.pr(rem(12.)))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rem(4.))
+                                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                            // 1. Create new speaker (top row)
+                                            .child({
+                                                let bg = if is_new_target {
+                                                    t_copy.bg_elevated
+                                                } else {
+                                                    lerp_rgb(
+                                                        t_copy.bg_canvas,
+                                                        t_copy.bg_hover,
+                                                        new_sp_fade,
+                                                    )
+                                                };
+                                                let bd = if is_new_target {
+                                                    t_copy.border_strong
+                                                } else {
+                                                    lerp_rgb(
+                                                        t_copy.border_subtle,
+                                                        t_copy.border_color,
+                                                        new_sp_fade,
+                                                    )
+                                                };
+                                                let root_h = root.clone();
+                                                let root_c = root.clone();
+                                                div()
+                                                    .id("sm-opt-new-speaker")
+                                                    .w_full()
+                                                    .px(rem(8.))
+                                                    .py(rem(6.))
+                                                    .rounded(rem(8.))
+                                                    .bg(rgba(bg))
+                                                    .border_1()
+                                                    .border_color(rgba(bd))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(8.))
+                                                    .on_hover(move |hovered, _, cx| {
+                                                        let _ = root_h.update(cx, |r, cx| {
+                                                            r.animate_fade(
+                                                                "sm-target-new",
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, _, cx| {
+                                                            let _ = root_c.update(cx, |r, cx| {
+                                                                r.set_speaker_merge_target(
+                                                                    SpeakerMergeTarget::NewSpeaker,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(rem(22.))
+                                                            .h(rem(22.))
+                                                            .rounded(rem(6.))
+                                                            .bg(rgba(t_copy.bg_sunken))
+                                                            .border_1()
+                                                            .border_color(rgba(t_copy.border_subtle))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                svg()
+                                                                    .data(MODAL_PLUS_THICK_ICON)
+                                                                    .w(rem(13.))
+                                                                    .h(rem(13.))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_primary,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .font_family(FONT_UI)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_size(rem(12.5))
+                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .child("Create new speaker"),
+                                                    )
+                                            })
+                                            // 2. Unknown speaker (second row, same primary text color)
+                                            .child({
+                                                let bg = if is_unk_target {
+                                                    t_copy.bg_elevated
+                                                } else {
+                                                    lerp_rgb(
+                                                        t_copy.bg_canvas,
+                                                        t_copy.bg_hover,
+                                                        unk_fade,
+                                                    )
+                                                };
+                                                let bd = if is_unk_target {
+                                                    t_copy.border_strong
+                                                } else {
+                                                    lerp_rgb(
+                                                        t_copy.border_subtle,
+                                                        t_copy.border_color,
+                                                        unk_fade,
+                                                    )
+                                                };
+                                                let root_h = root.clone();
+                                                let root_c = root.clone();
+                                                div()
+                                                    .id("sm-opt-unknown")
+                                                    .w_full()
+                                                    .px(rem(8.))
+                                                    .py(rem(6.))
+                                                    .rounded(rem(8.))
+                                                    .bg(rgba(bg))
+                                                    .border_1()
+                                                    .border_color(rgba(bd))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(8.))
+                                                    .on_hover(move |hovered, _, cx| {
+                                                        let _ = root_h.update(cx, |r, cx| {
+                                                            r.animate_fade(
+                                                                "sm-target-unk",
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, _, cx| {
+                                                            let _ = root_c.update(cx, |r, cx| {
+                                                                r.set_speaker_merge_target(
+                                                                    SpeakerMergeTarget::Unknown,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(rem(22.))
+                                                            .h(rem(22.))
+                                                            .rounded(rem(6.))
+                                                            .bg(rgba(t_copy.bg_sunken))
+                                                            .border_1()
+                                                            .border_color(rgba(t_copy.border_subtle))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .flex_shrink_0()
+                                                            .font_family(FONT_UI)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_size(rem(11.5))
+                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .child("?"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .font_family(FONT_UI)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_size(rem(12.5))
+                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .child("Unknown speaker"),
+                                                    )
+                                            })
+                                            // 3. Saved speakers (in-selection ones first)
+                                            .children(ordered_saved.into_iter().map(
+                                                |(sp, in_sel)| {
+                                                    let sp_id = sp.id;
+                                                    let is_sel = modal.target
+                                                        == SpeakerMergeTarget::SavedSpeaker(sp_id);
+                                                    let acc = t_copy.speaker_accent(sp.color_idx);
+                                                    let key = format!("sm-tgt-sp-{sp_id}");
+                                                    let hov =
+                                                        fades.get(&key).copied().unwrap_or(0.0);
+                                                    let bg = if is_sel {
+                                                        t_copy.bg_elevated
+                                                    } else {
+                                                        lerp_rgb(
+                                                            t_copy.bg_canvas,
+                                                            t_copy.bg_hover,
+                                                            hov,
+                                                        )
+                                                    };
+                                                    let bd = if is_sel {
+                                                        t_copy.border_strong
+                                                    } else {
+                                                        lerp_rgb(
+                                                            t_copy.border_subtle,
+                                                            t_copy.border_color,
+                                                            hov,
+                                                        )
+                                                    };
+                                                    let root_h = root.clone();
+                                                    let root_c = root.clone();
+                                                    let badge_text = if in_sel {
+                                                        "selected".to_string()
+                                                    } else {
+                                                        format!("{} clips", sp.sample_count)
+                                                    };
+                                                    div()
+                                                        .id(format!("sm-opt-sp-{sp_id}"))
+                                                        .w_full()
+                                                        .px(rem(8.))
+                                                        .py(rem(6.))
+                                                        .rounded(rem(8.))
+                                                        .bg(rgba(bg))
+                                                        .border_1()
+                                                        .border_color(rgba(bd))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(rem(8.))
+                                                        .on_hover(move |hovered, _, cx| {
+                                                            let _ = root_h.update(cx, |r, cx| {
+                                                                r.animate_fade(
+                                                                    &key,
+                                                                    if *hovered { 1.0 } else { 0.0 },
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            move |_, _, cx| {
+                                                                let _ = root_c.update(cx, |r, cx| {
+                                                                    r.set_speaker_merge_target(
+                                                                        SpeakerMergeTarget::SavedSpeaker(
+                                                                            sp_id,
+                                                                        ),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(rem(22.))
+                                                                .h(rem(22.))
+                                                                .rounded(rem(6.))
+                                                                .bg(rgba(acc.bg))
+                                                                .border_1()
+                                                                .border_color(rgba(acc.border))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    svg()
+                                                                        .data(speaker_icon_by_name(
+                                                                            &sp.icon,
+                                                                        ))
+                                                                        .w(rem(13.))
+                                                                        .h(rem(13.))
+                                                                        .text_color(rgba(acc.text)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .font_family(FONT_UI)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(rem(12.5))
+                                                                .text_color(rgba(
+                                                                    t_copy.text_primary,
+                                                                ))
+                                                                .child(sp.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px(rem(5.5))
+                                                                .py(rem(1.5))
+                                                                .rounded(rem(5.))
+                                                                .bg(rgba(t_copy.bg_sunken))
+                                                                .font_family(FONT_UI)
+                                                                .text_size(rem(10.5))
+                                                                .text_color(rgba(if in_sel {
+                                                                    t_copy.text_secondary
+                                                                } else {
+                                                                    t_copy.text_muted
+                                                                }))
+                                                                .child(badge_text),
+                                                        )
+                                                },
+                                            ))
+                                            // 4. Transcript-only named speakers in selection
+                                            .children(
+                                                transcript_only_targets.into_iter().enumerate().map(
+                                                    |(ti, g)| {
+                                                        let lbl = g.label.clone();
+                                                        let cidx = g.color_idx.unwrap_or(0);
+                                                        let is_sel = matches!(
+                                                            &modal.target,
+                                                            SpeakerMergeTarget::TranscriptSpeaker {
+                                                                label,
+                                                                ..
+                                                            } if *label == lbl
+                                                        );
+                                                        let acc = t_copy.speaker_accent(cidx);
+                                                        let key = format!("sm-tgt-tr-{ti}");
+                                                        let hov =
+                                                            fades.get(&key).copied().unwrap_or(0.0);
+                                                        let bg = if is_sel {
+                                                            t_copy.bg_elevated
+                                                        } else {
+                                                            lerp_rgb(
+                                                                t_copy.bg_canvas,
+                                                                t_copy.bg_hover,
+                                                                hov,
+                                                            )
+                                                        };
+                                                        let bd = if is_sel {
+                                                            t_copy.border_strong
+                                                        } else {
+                                                            lerp_rgb(
+                                                                t_copy.border_subtle,
+                                                                t_copy.border_color,
+                                                                hov,
+                                                            )
+                                                        };
+                                                        let root_h = root.clone();
+                                                        let root_c = root.clone();
+                                                        let lbl_c = lbl.clone();
+                                                        div()
+                                                            .id(format!("sm-opt-tr-{ti}"))
+                                                            .w_full()
+                                                            .px(rem(8.))
+                                                            .py(rem(6.))
+                                                            .rounded(rem(8.))
+                                                            .bg(rgba(bg))
+                                                            .border_1()
+                                                            .border_color(rgba(bd))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(rem(8.))
+                                                            .on_hover(move |hovered, _, cx| {
+                                                                let _ = root_h.update(cx, |r, cx| {
+                                                                    r.animate_fade(
+                                                                        &key,
+                                                                        if *hovered {
+                                                                            1.0
+                                                                        } else {
+                                                                            0.0
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ =
+                                                                        root_c.update(cx, |r, cx| {
+                                                                            r.set_speaker_merge_target(
+                                                                                SpeakerMergeTarget::TranscriptSpeaker {
+                                                                                    label: lbl_c.clone(),
+                                                                                    color_idx: cidx,
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w(rem(22.))
+                                                                    .h(rem(22.))
+                                                                    .rounded(rem(6.))
+                                                                    .bg(rgba(acc.bg))
+                                                                    .border_1()
+                                                                    .border_color(rgba(acc.border))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        svg()
+                                                                            .data(
+                                                                                speaker_icon_by_name(
+                                                                                    "user",
+                                                                                ),
+                                                                            )
+                                                                            .w(rem(13.))
+                                                                            .h(rem(13.))
+                                                                            .text_color(rgba(
+                                                                                acc.text,
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.))
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(12.5))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_primary,
+                                                                    ))
+                                                                    .child(lbl),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(rem(5.5))
+                                                                    .py(rem(1.5))
+                                                                    .rounded(rem(5.))
+                                                                    .bg(rgba(t_copy.bg_sunken))
+                                                                    .font_family(FONT_UI)
+                                                                    .text_size(rem(10.5))
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_muted,
+                                                                    ))
+                                                                    .child("note"),
+                                                            )
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    // Top gradient fade overlay when scrolled down
+                                    .when(top_fade_op > 0.01, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .right(rem(if show_sb { 12. } else { 0. }))
+                                                .h(rem(22.))
+                                                .opacity(top_fade_op)
+                                                .bg(gpui::linear_gradient(
+                                                    180.0,
+                                                    gpui::linear_color_stop(rgba(t.bg_canvas), 0.0),
+                                                    gpui::linear_color_stop(
+                                                        rgba(t.bg_canvas & 0xffffff00),
+                                                        1.0,
+                                                    ),
+                                                )),
+                                        )
+                                    })
+                                    // Bottom gradient fade overlay when more items below
+                                    .when(bot_fade_op > 0.01, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .bottom_0()
+                                                .left_0()
+                                                .right(rem(if show_sb { 12. } else { 0. }))
+                                                .h(rem(22.))
+                                                .opacity(bot_fade_op)
+                                                .bg(gpui::linear_gradient(
+                                                    0.0,
+                                                    gpui::linear_color_stop(rgba(t.bg_canvas), 0.0),
+                                                    gpui::linear_color_stop(
+                                                        rgba(t.bg_canvas & 0xffffff00),
+                                                        1.0,
+                                                    ),
+                                                )),
+                                        )
+                                    })
+                                    // Clickable & draggable scrollbar on right edge
+                                    .when(show_sb, |wrap| {
+                                        let thumb_w = 4.0 + 1.0 * sb_fade;
+                                        let thumb_alpha = 0.36 + 0.28 * sb_fade;
+                                        let root_sb_h = root.clone();
+                                        let root_sb_d = root.clone();
+                                        wrap.child(
+                                            div()
+                                                .id("sm-list-scrollbar")
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .right_0()
+                                                .w(rem(10.))
+                                                .cursor_pointer()
+                                                .on_hover(move |hovered, _, cx| {
+                                                    let _ = root_sb_h.update(cx, |r, cx| {
+                                                        r.animate_fade(
+                                                            "sm-list-sb",
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |ev, _, cx| {
+                                                        let click_y = ev.position.y.as_f32();
+                                                        let local_y = click_y - track_top_screen;
+                                                        let on_thumb = local_y >= thumb_top
+                                                            && local_y <= thumb_top + thumb_h;
+                                                        let _ = root_sb_d.update(cx, |r, cx| {
+                                                            r.begin_speaker_merge_scrollbar_drag(
+                                                                click_y,
+                                                                local_y,
+                                                                on_thumb,
+                                                                thumb_h,
+                                                                track_h,
+                                                                max_y,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(thumb_top))
+                                                        .right(rem(1.))
+                                                        .w(rem(thumb_w))
+                                                        .h(px(thumb_h))
+                                                        .rounded(rem(3.))
+                                                        .bg(rgba(with_alpha(
+                                                            t_copy.text_muted,
+                                                            thumb_alpha,
+                                                        ))),
+                                                ),
+                                        )
+                                    }),
+                            )
+                    })
+                    // Inline new speaker name input when "Create new speaker" is selected
+                    .when(is_new_target, |el| {
+                        let acc = t_copy.speaker_accent(modal.new_speaker_color_idx);
+                        el.child(
+                            div()
+                                .w_full()
+                                .h(rem(34.))
+                                .px(rem(8.))
+                                .rounded(rem(8.))
+                                .bg(rgba(t_copy.bg_sunken))
+                                .border_1()
+                                .border_color(rgba(t_copy.border_strong))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(8.))
+                                .child(
+                                    div()
+                                        .w(rem(22.))
+                                        .h(rem(22.))
+                                        .rounded(rem(6.))
+                                        .bg(rgba(acc.bg))
+                                        .border_1()
+                                        .border_color(rgba(acc.border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            svg()
+                                                .data(speaker_icon_by_name("user"))
+                                                .w(rem(13.))
+                                                .h(rem(13.))
+                                                .text_color(rgba(acc.text)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .font_family(FONT_UI)
+                                        .text_size(rem(13.))
+                                        .text_color(rgba(if modal.new_speaker_name.is_empty() {
+                                            t_copy.text_faint
+                                        } else {
+                                            t_copy.text_primary
+                                        }))
+                                        .when(modal.new_speaker_name.is_empty(), |b| {
+                                            b.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .w(px(1.))
+                                                    .h(rem(14.))
+                                                    .bg(rgba(t_copy.text_primary))
+                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
+                                            )
+                                            .child(div().pl(px(2.)).child("New speaker name..."))
+                                        })
+                                        .when(!modal.new_speaker_name.is_empty(), |b| {
+                                            b.child(modal.new_speaker_name.clone()).child(
+                                                div()
+                                                    .ml(px(1.))
+                                                    .w(px(1.))
+                                                    .h(rem(14.))
+                                                    .bg(rgba(t_copy.text_primary))
+                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    // Smart Scope picker (readable descriptions + sans pills, no checkmarks)
+                    .when(scope_options.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(5.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(rem(12.))
+                                        .text_color(rgba(t_copy.text_primary))
+                                        .child("Scope"),
+                                )
+                                .children(scope_options.into_iter().enumerate().map(
+                                    |(si, (scope_val, title, desc, count_badge))| {
+                                        let is_sel = modal.scope == scope_val;
+                                        let key = format!("sm-scope-{si}");
+                                        let hov = fades.get(&key).copied().unwrap_or(0.0);
+                                        let bg = if is_sel {
+                                            t_copy.bg_elevated
+                                        } else {
+                                            lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, hov)
+                                        };
+                                        let bd = if is_sel {
+                                            t_copy.border_strong
+                                        } else {
+                                            lerp_rgb(
+                                                t_copy.border_subtle,
+                                                t_copy.border_color,
+                                                hov,
+                                            )
+                                        };
+                                        let root_h = root.clone();
+                                        let root_c = root.clone();
+                                        div()
+                                            .id(format!("sm-scope-opt-{si}"))
+                                            .w_full()
+                                            .px(rem(9.))
+                                            .py(rem(7.5))
+                                            .rounded(rem(8.))
+                                            .bg(rgba(bg))
+                                            .border_1()
+                                            .border_color(rgba(bd))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(rem(10.))
+                                            .on_hover(move |hovered, _, cx| {
+                                                let _ = root_h.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        &key,
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                let _ = root_c.update(cx, |r, cx| {
+                                                    r.set_speaker_merge_scope(scope_val, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rem(2.))
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_size(rem(12.5))
+                                                            .text_color(rgba(t_copy.text_primary))
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .text_size(rem(11.5))
+                                                            .line_height(rem(15.))
+                                                            .text_color(rgba(t_copy.text_muted))
+                                                            .child(desc),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(rem(6.5))
+                                                    .py(rem(2.))
+                                                    .rounded(rem(5.))
+                                                    .bg(rgba(t_copy.bg_sunken))
+                                                    .flex_shrink_0()
+                                                    .font_family(FONT_UI)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(rem(11.))
+                                                    .text_color(rgba(t_copy.text_secondary))
+                                                    .child(count_badge),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
+                    // Footer buttons (identical to Create/Edit modal)
+                    .child(
+                        div()
+                            .mt(rem(2.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(rem(6.))
+                            .child(
+                                div()
+                                    .id("sm-modal-cancel-btn")
+                                    .h(rem(28.))
+                                    .px(rem(12.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
+                                    .border_1()
+                                    .border_color(rgba(lerp_rgb(
+                                        t.border_color,
+                                        t.border_strong,
+                                        cancel_fade,
+                                    )))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(t.text_primary))
+                                    .on_hover({
+                                        let root = root.clone();
+                                        move |hovered, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    "sm-modal-cancel",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let root = root.clone();
+                                        move |_, _, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.close_speaker_merge_modal(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("sm-modal-apply-btn")
+                                    .h(rem(28.))
+                                    .px(rem(14.))
+                                    .rounded(rem(8.))
+                                    .bg(rgba(if apply_enabled {
+                                        lerp_rgb(t.accent, t.bg_elevated, apply_fade * 0.14)
+                                    } else {
+                                        t.bg_active
+                                    }))
+                                    .when(apply_enabled, |b| {
+                                        b.cursor_pointer()
+                                            .on_hover({
+                                                let root = root.clone();
+                                                move |hovered, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.animate_fade(
+                                                            "sm-modal-apply",
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let root = root.clone();
+                                                move |_, _, cx| {
+                                                    let _ = root.update(cx, |r, cx| {
+                                                        r.confirm_speaker_merge_modal(cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                }
+                                            })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(12.5))
+                                    .text_color(rgba(if apply_enabled {
+                                        t.bg_elevated
+                                    } else {
+                                        t.text_muted
+                                    }))
+                                    .child(apply_label),
+                            ),
+                    ),
+            ),
+    )
+    .with_priority(1060)
     .into_any_element()
 }

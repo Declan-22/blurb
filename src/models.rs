@@ -1,5 +1,5 @@
 //! Local model storage & background Hugging Face downloader.
-//! Models live under `dirs::data_dir()/blurb/models/<model_id>/` and are never
+//! Models live under `dirs::data_dir()/komma/models/<model_id>/` and are never
 //! loaded into RAM until recording or enhancement starts.
 
 use std::fs::{self, File};
@@ -8,9 +8,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
+pub const COHERE_NANO_Q8_ID: &str = "cohere-transcribe-2.0-nano-q8";
+pub const COHERE_NANO_Q4_ID: &str = "cohere-transcribe-2.0-nano-q4";
 pub const WESPEAKER_RESNET34_ID: &str = "wespeaker-resnet34-lm";
-pub const BLURB_JOT_0_6B_ID: &str = "blurb-jot-0.6b-q4";
-pub const BLURB_BRIEF_1_7B_ID: &str = "blurb-brief-0.6b-q8";
+pub const KOMMA_JOT_0_6B_ID: &str = "komma-jot-0.6b-q4";
+pub const KOMMA_BRIEF_1_7B_ID: &str = "komma-brief-1.7b-q8";
 pub const QWEN3_0_6B_ID: &str = "qwen3-0.6b-q4";
 pub const QWEN3_1_7B_ID: &str = "qwen3-1.7b-q4";
 pub const QWEN3_4B_ID: &str = "qwen3-4b-q4";
@@ -25,6 +27,18 @@ const PARAKEET_V3_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
     url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
     approx_bytes: 711_000_000,
+}];
+
+const COHERE_NANO_Q8_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    approx_bytes: 504_000_000,
+}];
+
+const COHERE_NANO_Q4_FILES: &[ModelFileSpec] = &[ModelFileSpec {
+    filename: "cohere-transcribe-2.0-nano-OutlierSafe-Q4_K_M.gguf",
+    url: "https://huggingface.co/Abdelkareem/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-OutlierSafe-Q4_K_M.gguf",
+    approx_bytes: 367_000_000,
 }];
 
 const WESPEAKER_RESNET34_FILES: &[ModelFileSpec] = &[
@@ -58,9 +72,36 @@ const QWEN3_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     approx_bytes: 2_500_000_000,
 }];
 
+pub fn is_asr_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        PARAKEET_V3_ID | COHERE_NANO_Q8_ID | COHERE_NANO_Q4_ID
+    )
+}
+
+pub fn asr_display_name(model_id: &str) -> &'static str {
+    match model_id {
+        COHERE_NANO_Q8_ID => "Cohere Transcribe 2.0 Nano (Q8_0)",
+        COHERE_NANO_Q4_ID => "Cohere Transcribe 2.0 Nano (Q4)",
+        _ => "Parakeet TDT 0.6B v3",
+    }
+}
+
+pub fn asr_short_name(model_id: &str) -> &'static str {
+    match model_id {
+        COHERE_NANO_Q8_ID => "Cohere Nano Q8",
+        COHERE_NANO_Q4_ID => "Cohere Nano Q4",
+        "moonshine-base" => "Moonshine Base",
+        "whisper-base-en" => "Whisper base.en",
+        _ => "Parakeet v3",
+    }
+}
+
 pub fn files_for_model(model_id: &str) -> &'static [ModelFileSpec] {
     match model_id {
         PARAKEET_V3_ID => PARAKEET_V3_FILES,
+        COHERE_NANO_Q8_ID => COHERE_NANO_Q8_FILES,
+        COHERE_NANO_Q4_ID => COHERE_NANO_Q4_FILES,
         WESPEAKER_RESNET34_ID => WESPEAKER_RESNET34_FILES,
         QWEN3_0_6B_ID => QWEN3_0_6B_FILES,
         QWEN3_1_7B_ID => QWEN3_1_7B_FILES,
@@ -131,7 +172,7 @@ pub fn llm_gguf_path(model_id: &str) -> Option<PathBuf> {
 
 pub fn models_root_dir() -> PathBuf {
     dirs::data_dir()
-        .map(|d| d.join("blurb").join("models"))
+        .map(|d| d.join("komma").join("models"))
         .unwrap_or_else(|| PathBuf::from("models"))
 }
 
@@ -155,14 +196,52 @@ pub fn open_models_folder() {
 }
 
 pub fn model_dir(model_id: &str) -> PathBuf {
-    models_root_dir().join(model_id)
+    let root = models_root_dir();
+    let candidates: &[&str] = match model_id {
+        KOMMA_JOT_0_6B_ID => &[
+            "komma-jot-0.6b-q4",
+            "komma-jot-0.6b",
+            "komma-jot",
+            "blurb-jot-0.6b-q4",
+        ],
+        KOMMA_BRIEF_1_7B_ID => &[
+            "komma-brief-1.7b-q8",
+            "komma-brief-1.7b-q4",
+            "komma-brief-1.7b",
+            "komma-brief-0.6b-q8",
+            "komma-brief",
+            "blurb-brief-0.6b-q8",
+        ],
+        _ => &[],
+    };
+    for name in candidates {
+        let dir = root.join(name);
+        if find_first_gguf_in_dir(&dir).is_some() {
+            return dir;
+        }
+    }
+    for name in candidates {
+        let dir = root.join(name);
+        if dir.exists() {
+            return dir;
+        }
+    }
+    root.join(model_id)
+}
+
+/// Remove all downloaded files for `model_id` from disk.
+pub fn delete_model_files(model_id: &str) {
+    let dir = model_dir(model_id);
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 pub fn is_model_downloaded(model_id: &str) -> bool {
     let specs = files_for_model(model_id);
     let dir = model_dir(model_id);
     if specs.is_empty() {
-        return matches!(model_id, BLURB_JOT_0_6B_ID | BLURB_BRIEF_1_7B_ID)
+        return matches!(model_id, KOMMA_JOT_0_6B_ID | KOMMA_BRIEF_1_7B_ID)
             && find_first_gguf_in_dir(&dir).is_some();
     }
     specs.iter().all(|f| {

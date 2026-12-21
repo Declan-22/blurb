@@ -2,7 +2,7 @@
 //!
 //! Architecture & performance guarantees:
 //! - Powered by `tract-onnx` (100% pure Rust + SIMD `tract-linalg`, zero C++ ONNX Runtime DLL,
-//!   zero `ggml` symbol conflict with `transcribe-cpp` or `blurb-llm`).
+//!   zero `ggml` symbol conflict with `transcribe-cpp` or `komma-llm`).
 //! - Runs **WeSpeaker ResNet34-LM** (256-dim L2-normalized speaker embeddings, ~26 MB on disk).
 //! - **0 MB idle RAM**: only loaded inside `RecordingSession::start` when diarization is enabled
 //!   (or briefly during voice-sample enrollment on the Speakers page), then dropped immediately.
@@ -30,7 +30,7 @@ fn ort_env() -> Result<&'static Environment, String> {
         return Ok(env);
     }
     let env = ort::init()
-        .with_name("blurb")
+        .with_name("komma")
         .build()
         .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))?;
     let _ = ORT_ENV.set(env);
@@ -466,6 +466,37 @@ struct LocalCluster {
     auto_promoted: bool,
 }
 
+/// Live sync commands pushed from the UI into an active `MeetingDiarizer` whenever
+/// the user renames, recolors, merges, creates, or deletes speakers mid-recording.
+#[derive(Clone, Debug)]
+pub enum DiarizerSync {
+    LinkAutoCreated {
+        old_label: String,
+        speaker_id: i64,
+        name: String,
+        color_idx: u32,
+        saved_profiles: Vec<SpeakerProfileRecord>,
+    },
+    UpdateProfile {
+        speaker_id: i64,
+        name: String,
+        color_idx: u32,
+        saved_profiles: Vec<SpeakerProfileRecord>,
+    },
+    MergeInto {
+        from_speaker_ids: Vec<i64>,
+        from_labels: Vec<String>,
+        to_speaker_id: Option<i64>,
+        to_label: String,
+        to_color_idx: Option<u32>,
+        saved_profiles: Vec<SpeakerProfileRecord>,
+    },
+    DeleteProfile {
+        speaker_id: i64,
+        saved_profiles: Vec<SpeakerProfileRecord>,
+    },
+}
+
 /// Stateful per-meeting online speaker diarizer + saved-speaker recognizer.
 pub struct MeetingDiarizer {
     saved_profiles: Vec<SpeakerProfileRecord>,
@@ -481,6 +512,123 @@ impl MeetingDiarizer {
             clusters: Vec::new(),
             last_cluster_idx: None,
             last_utterance_ms: 0,
+        }
+    }
+
+    /// Apply a live speaker rename / recolor / merge / delete command from the UI thread.
+    pub fn apply_sync(&mut self, cmd: DiarizerSync) {
+        match cmd {
+            DiarizerSync::LinkAutoCreated {
+                old_label,
+                speaker_id,
+                name,
+                color_idx,
+                saved_profiles,
+            } => {
+                self.saved_profiles = saved_profiles;
+                for c in &mut self.clusters {
+                    if c.speaker_id.is_none() && c.label.eq_ignore_ascii_case(&old_label) {
+                        c.speaker_id = Some(speaker_id);
+                        c.label = name.clone();
+                        c.color_idx = color_idx;
+                        c.auto_promoted = true;
+                    }
+                }
+            }
+            DiarizerSync::UpdateProfile {
+                speaker_id,
+                name,
+                color_idx,
+                saved_profiles,
+            } => {
+                self.saved_profiles = saved_profiles;
+                for c in &mut self.clusters {
+                    if c.speaker_id == Some(speaker_id) {
+                        c.label = name.clone();
+                        c.color_idx = color_idx;
+                    }
+                }
+            }
+            DiarizerSync::MergeInto {
+                from_speaker_ids,
+                from_labels,
+                to_speaker_id,
+                to_label,
+                to_color_idx,
+                saved_profiles,
+            } => {
+                self.saved_profiles = saved_profiles;
+                let matches_source = |c: &LocalCluster| -> bool {
+                    if let Some(sid) = c.speaker_id {
+                        if from_speaker_ids.contains(&sid) {
+                            return true;
+                        }
+                    }
+                    from_labels
+                        .iter()
+                        .any(|lbl| c.label.eq_ignore_ascii_case(lbl))
+                };
+
+                let Some(to_cidx) = to_color_idx else {
+                    // Merged into Unknown speaker: drop matching live clusters
+                    self.clusters.retain(|c| !matches_source(c));
+                    self.last_cluster_idx = None;
+                    return;
+                };
+
+                // Re-point matching source clusters to the target identity
+                for c in &mut self.clusters {
+                    if matches_source(c) {
+                        c.speaker_id = to_speaker_id;
+                        c.label = to_label.clone();
+                        c.color_idx = to_cidx;
+                        if to_speaker_id.is_some() {
+                            c.auto_promoted = true;
+                        }
+                    }
+                }
+
+                // Consolidate duplicate clusters that now share the same target identity
+                let mut primary_idx: Option<usize> = None;
+                let mut i = 0;
+                while i < self.clusters.len() {
+                    let is_target = if let Some(tid) = to_speaker_id {
+                        self.clusters[i].speaker_id == Some(tid)
+                    } else {
+                        self.clusters[i].speaker_id.is_none()
+                            && self.clusters[i].label.eq_ignore_ascii_case(&to_label)
+                    };
+                    if is_target {
+                        if let Some(pidx) = primary_idx {
+                            let dup = self.clusters.remove(i);
+                            for emb in dup.embeddings {
+                                merge_speaker_embedding(&mut self.clusters[pidx].embeddings, emb);
+                            }
+                            self.clusters[pidx].count += dup.count;
+                            self.clusters[pidx].total_speech_samples += dup.total_speech_samples;
+                            if self.last_cluster_idx == Some(i) {
+                                self.last_cluster_idx = Some(pidx);
+                            } else if let Some(last) = self.last_cluster_idx {
+                                if last > i {
+                                    self.last_cluster_idx = Some(last - 1);
+                                }
+                            }
+                            continue;
+                        } else {
+                            primary_idx = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            DiarizerSync::DeleteProfile {
+                speaker_id,
+                saved_profiles,
+            } => {
+                self.saved_profiles = saved_profiles;
+                self.clusters.retain(|c| c.speaker_id != Some(speaker_id));
+                self.last_cluster_idx = None;
+            }
         }
     }
 
@@ -1107,11 +1255,13 @@ pub struct SpeakerSampleFile {
     pub path: PathBuf,
     pub filename: String,
     pub duration_secs: f32,
+    /// Normalized 0.12..=1.0 amplitude bars for the minimal waveform pill UI.
+    pub peaks: Vec<f32>,
 }
 
 pub fn speaker_samples_dir(speaker_id: i64) -> PathBuf {
     dirs::data_dir()
-        .map(|d| d.join("blurb").join("speakers").join(speaker_id.to_string()))
+        .map(|d| d.join("komma").join("speakers").join(speaker_id.to_string()))
         .unwrap_or_else(|| PathBuf::from("speakers").join(speaker_id.to_string()))
 }
 
@@ -1168,10 +1318,12 @@ pub fn list_speaker_samples(speaker_id: i64) -> Vec<SpeakerSampleFile> {
             let pcm_bytes = meta.len().saturating_sub(44);
             let duration_secs = (pcm_bytes as f32) / (SAMPLE_RATE as f32 * 2.0);
             let filename = path.file_name()?.to_string_lossy().into_owned();
+            let peaks = compute_wav_peaks(&path, 34);
             Some(SpeakerSampleFile {
                 path,
                 filename,
                 duration_secs,
+                peaks,
             })
         })
         .collect();
@@ -1185,6 +1337,46 @@ pub fn delete_speaker_sample_wav(path: &Path) {
 
 pub fn delete_all_speaker_samples(speaker_id: i64) {
     let _ = std::fs::remove_dir_all(speaker_samples_dir(speaker_id));
+}
+
+/// Move all `.wav` voice clips from `from_speaker_id` into `to_speaker_id` and remove the old folder.
+pub fn move_speaker_samples(from_speaker_id: i64, to_speaker_id: i64) -> usize {
+    if from_speaker_id == to_speaker_id {
+        return 0;
+    }
+    let src_dir = speaker_samples_dir(from_speaker_id);
+    let Ok(entries) = std::fs::read_dir(&src_dir) else {
+        return 0;
+    };
+    let dst_dir = speaker_samples_dir(to_speaker_id);
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return 0;
+    }
+    let mut moved = 0usize;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for (i, entry) in entries.filter_map(Result::ok).enumerate() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("wav") {
+            continue;
+        }
+        let mut dst = dst_dir.join(
+            path.file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("clip.wav")),
+        );
+        if dst.exists() {
+            dst = dst_dir.join(format!("merged_{}_{}.wav", ts, i));
+        }
+        if std::fs::rename(&path, &dst).is_ok()
+            || (std::fs::copy(&path, &dst).is_ok() && std::fs::remove_file(&path).is_ok())
+        {
+            moved += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src_dir);
+    moved
 }
 
 fn read_wav_f32(path: &Path) -> Option<Vec<f32>> {
@@ -1201,11 +1393,42 @@ fn read_wav_f32(path: &Path) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// Lightweight background WAV clip player using `cpal` (off the UI thread).
+fn compute_wav_peaks(path: &Path, bars: usize) -> Vec<f32> {
+    let Some(samples) = read_wav_f32(path) else {
+        return vec![0.25; bars];
+    };
+    if samples.is_empty() || bars == 0 {
+        return vec![0.25; bars];
+    }
+    let chunk = (samples.len() / bars).max(1);
+    let mut raw = Vec::with_capacity(bars);
+    let mut max_rms = 0.001_f32;
+    for b in 0..bars {
+        let start = (b * samples.len()) / bars;
+        let end = (start + chunk).min(samples.len());
+        if start >= end {
+            raw.push(0.0);
+            continue;
+        }
+        let rms = (samples[start..end].iter().map(|&s| s * s).sum::<f32>()
+            / (end - start) as f32)
+            .sqrt();
+        if rms > max_rms {
+            max_rms = rms;
+        }
+        raw.push(rms);
+    }
+    raw.into_iter()
+        .map(|v| ((v / max_rms).powf(0.75)).clamp(0.12, 1.0))
+        .collect()
+}
+
+/// Lightweight background WAV clip player using `cpal` (off the UI thread) with live playback progress.
 pub struct SamplePlayer {
     pub playing_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    progress_bits: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl SamplePlayer {
@@ -1216,8 +1439,10 @@ impl SamplePlayer {
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let progress_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
         let stop_bg = stop_flag.clone();
         let fin_bg = finished.clone();
+        let prog_bg = progress_bits.clone();
 
         std::thread::spawn(move || {
             use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -1249,6 +1474,7 @@ impl SamplePlayer {
                 p += step;
             }
 
+            let total_len = resampled.len().max(1);
             let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cur_cb = cursor.clone();
             let fin_cb = fin_bg.clone();
@@ -1313,7 +1539,9 @@ impl SamplePlayer {
             }
 
             while !stop_bg.load(Ordering::Relaxed) && !fin_bg.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(30));
+                let frac = (cursor.load(Ordering::Relaxed) as f32 / total_len as f32).clamp(0.0, 1.0);
+                prog_bg.store(frac.to_bits(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(24));
             }
             drop(stream);
             fin_bg.store(true, Ordering::Relaxed);
@@ -1323,6 +1551,7 @@ impl SamplePlayer {
             playing_path: path,
             stop_flag,
             finished,
+            progress_bits,
         })
     }
 
@@ -1332,6 +1561,10 @@ impl SamplePlayer {
 
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
+    }
+
+    pub fn progress(&self) -> f32 {
+        f32::from_bits(self.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 }
 

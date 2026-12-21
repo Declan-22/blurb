@@ -66,6 +66,7 @@ pub struct Theme {
     pub shadow_subtle: u32,
 
     pub tag_colors: [TagColor; super::color::TAG_COLOR_COUNT],
+    pub unknown_speaker: SpeakerAccent,
     pub speaker_accents: [SpeakerAccent; super::color::SPEAKER_ACCENT_COUNT],
 }
 
@@ -103,6 +104,7 @@ impl Theme {
             shadow_subtle: p.shadow_subtle,
 
             tag_colors: p.tag_colors,
+            unknown_speaker: p.unknown_speaker,
             speaker_accents: p.speaker_accents,
         }
     }

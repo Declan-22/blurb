@@ -1,0 +1,31 @@
+<svg width="1015" height="1015" viewBox="0 0 1015 1015" fill="none" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g filter="url(#filter0_i_3_5)">
+<rect width="1015" height="1015" rx="310" fill="#3E8EDB"/>
+</g>
+<rect x="10" y="10" width="995" height="995" rx="300" stroke="#3E8EDB" stroke-width="20"/>
+<rect x="201" y="40" width="774" height="935" rx="270" fill="#F6F6F4" stroke-width="80" stroke="#3E8EDB"/>
+<mask id="mask0_3_5" style="mask-type:alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="1015" height="1015">
+<rect x="40" y="40" width="935" height="935" rx="270" fill="#7BA7E9" stroke-width="80" stroke="#2B2A29"/>
+</mask>
+<g mask="url(#mask0_3_5)">
+<rect x="40" y="40" width="935" height="935" rx="270" stroke-width="80" stroke="#3E8EDB"/>
+</g>
+<use xlink:href="#stroke0_3_5" fill="#3E8EDB"/>
+<mask id="stroke1_3_5" fill="white">
+<use xlink:href="#stroke0_3_5"/>
+</mask>
+<path d="M621.939 152.599C640.17 148.038 657.084 147.571 668.624 148.251C786.637 155.333 843.596 245.818 849.139 354.244C858.974 546.682 736.325 687.764 559.975 745.316C552.104 747.886 551.001 747.583 544.142 743.931C539.29 735.665 540.753 726.04 540.906 715.986C550.696 702.682 593.823 685.271 609.902 674.737C689.085 622.753 749.811 526.649 737.919 429.46C723.775 410.638 683.82 433.618 653.785 436.39C629.683 438.557 605.453 433.997 583.778 423.211C551.346 406.984 526.141 376.671 515.049 342.226C503.172 305.361 506.398 265.271 524.018 230.775C548.559 183.832 574.315 167.769 621.939 152.599Z" stroke-width="1.65722" stroke="#3E8EDB" mask="url(#stroke1_3_5)"/>
+<defs>
+<filter id="filter0_i_3_5" x="0" y="0" width="1015" height="1015" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset/>
+<feGaussianBlur stdDeviation="15"/>
+<feComposite in2="hardAlpha" operator="arithmetic" k2="-1" k3="1"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.1 0"/>
+<feBlend mode="normal" in2="shape" result="effect1_innerShadow_3_5"/>
+</filter>
+<path id="stroke0_3_5" d="M621.939 152.599C640.17 148.038 657.084 147.571 668.624 148.251C786.637 155.333 843.596 245.818 849.139 354.244C858.974 546.682 736.325 687.764 559.975 745.316C552.104 747.886 551.001 747.583 544.142 743.93C539.29 735.665 540.753 726.04 540.906 715.986C550.696 702.682 593.823 685.271 609.902 674.737C689.085 622.753 749.811 526.649 737.919 429.46C723.775 410.638 683.82 433.618 653.785 436.39C629.683 438.557 605.453 433.997 583.778 423.211C551.346 406.984 526.141 376.671 515.049 342.226C503.172 305.361 506.398 265.271 524.018 230.775C548.559 183.832 574.315 167.769 621.939 152.599Z"/>
+</defs>
+</svg>

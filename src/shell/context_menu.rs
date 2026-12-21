@@ -78,13 +78,7 @@ pub fn render_context_menu(
     for entry in entries {
         match entry {
             ContextMenuEntry::Separator => {
-                panel = panel.child(
-                    div()
-                        .h(px(1.))
-                        .mx(rem(10.))
-                        .my(rem(5.))
-                        .bg(rgba(t.border_color)),
-                );
+                panel = panel.child(super::render_dashed_divider(t.border_color, 10.0, 5.0));
             }
             ContextMenuEntry::Item(item) => {
                 let on_click = item.on_click;

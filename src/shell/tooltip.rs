@@ -25,13 +25,26 @@ pub fn render_anchored_tooltip(
         .flex_row()
         .items_center()
         .gap(rem(6.))
-        .px(rem(7.))
-        .py(rem(2.5))
-        .rounded(rem(6.))
+        .px(rem(10.))
+        .py(rem(4.5))
+        .rounded(rem(8.))
         .bg(rgba(bg))
         .border_1()
-        .border_color(rgba(t.border_strong))
-        .shadow(vec![t.shadow_md()])
+        .border_color(rgba(crate::theme::with_alpha(t.border_color, 0.85)))
+        .shadow(vec![gpui::BoxShadow {
+            color: rgba(crate::theme::with_alpha(
+                0x000000ff,
+                if t.is_dark() { 0.14 } else { 0.05 },
+            ))
+            .into(),
+            offset: gpui::Point {
+                x: px(0.),
+                y: px(1.),
+            },
+            blur_radius: px(3.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
         .font_family(crate::theme::FONT_UI)
         .font_weight(FontWeight::MEDIUM)
         .text_size(rem(12.5))

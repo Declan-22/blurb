@@ -225,12 +225,7 @@ fn render_item(
     cx: &App,
 ) -> impl IntoElement {
     match item {
-        MenuItem::Separator => div()
-            .h(px(1.))
-            .mx(rem(10.))
-            .my(rem(5.))
-            .bg(rgba(t.border_color))
-            .into_any_element(),
+        MenuItem::Separator => super::render_dashed_divider(t.border_color, 10.0, 5.0),
         MenuItem::Entry(entry) => {
             let action = entry.action.boxed_clone();
             let k = root

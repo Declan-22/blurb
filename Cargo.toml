@@ -1,9 +1,9 @@
 [workspace]
-members = [".", "blurb-llm"]
+members = [".", "komma-llm"]
 default-members = ["."]
 
 [package]
-name = "blurb"
+name = "komma"
 version = "0.1.0"
 edition = "2024"
 
@@ -20,13 +20,13 @@ ureq = "3"
 ort = "2.0.0-rc.10"
 
 # Local transcription via transcribe.cpp (GGUF + Vulkan/Metal GPU offload, <250 MB CPU RAM).
-# LLM enhancement runs in the isolated `blurb-llm` workspace binary so `transcribe-cpp` and
+# LLM enhancement runs in the isolated `komma-llm` workspace binary so `transcribe-cpp` and
 # `llama-cpp-2` never share a process or collide on `ggml` symbols.
 [target.'cfg(target_os = "windows")'.dependencies]
-transcribe-cpp = { version = "0.5", features = ["vulkan"] }
+transcribe-cpp = { version = "0.6", features = ["vulkan"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-transcribe-cpp = { version = "0.5", features = ["metal"] }
+transcribe-cpp = { version = "0.6", features = ["metal"] }
 
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
-transcribe-cpp = "0.5"
+transcribe-cpp = "0.6"

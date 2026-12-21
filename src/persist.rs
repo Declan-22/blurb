@@ -1,4 +1,4 @@
-//! Local SQLite persistence for Blurb (`blurb.db` under platform data dir).
+//! Local SQLite persistence for komma (`komma.db` under platform data dir).
 //! Owns spaces, folders, meetings, transcript segments, open tabs, and settings.
 
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ impl SpeakerChannel {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Mic => "Me",
-            Self::Desktop => "Others",
+            Self::Desktop => "Unknown speaker",
         }
     }
 
@@ -72,6 +72,7 @@ pub struct MeetingRecord {
 pub struct SpeakerProfileRecord {
     pub id: i64,
     pub name: String,
+    pub icon: String,
     pub color_idx: u32,
     /// Multi-centroid L2-normalized speaker embeddings (typically 256-d each) for robust matching.
     pub embeddings: Vec<Vec<f32>>,
@@ -138,10 +139,22 @@ pub struct Store {
 impl Store {
     pub fn open_default() -> Self {
         let dir = dirs::data_dir()
-            .map(|d| d.join("blurb"))
+            .map(|d| {
+                let new_dir = d.join("komma");
+                let old_dir = d.join("blurb");
+                if !new_dir.exists() && old_dir.exists() {
+                    let _ = std::fs::rename(&old_dir, &new_dir);
+                }
+                new_dir
+            })
             .unwrap_or_else(|| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
-        let conn = rusqlite::Connection::open(dir.join("blurb.db")).expect("open blurb db");
+        let db_path = dir.join("komma.db");
+        let old_db = dir.join("blurb.db");
+        if !db_path.exists() && old_db.exists() {
+            let _ = std::fs::rename(&old_db, &db_path);
+        }
+        let conn = rusqlite::Connection::open(&db_path).expect("open komma db");
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS settings (
@@ -177,6 +190,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS speaker_profiles (
                  id           INTEGER PRIMARY KEY AUTOINCREMENT,
                  name         TEXT NOT NULL,
+                 icon         TEXT NOT NULL DEFAULT '',
                  color_idx    INTEGER NOT NULL DEFAULT 0,
                  embeddings   BLOB NOT NULL DEFAULT X'',
                  sample_count INTEGER NOT NULL DEFAULT 0,
@@ -199,7 +213,7 @@ impl Store {
                  pinned   INTEGER NOT NULL DEFAULT 0
              );",
         )
-        .expect("init blurb db");
+        .expect("init komma db");
 
         // Idempotent migrations for existing databases.
         let _ = conn.execute(
@@ -212,6 +226,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE transcript_segments ADD COLUMN speaker_color INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE speaker_profiles ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -237,7 +255,7 @@ impl Store {
             "Notes from all of your private folders.",
         );
         let hq_id = self.create_space(
-            "Blurb HQ",
+            "komma HQ",
             "spark",
             0x8fa300ff,
             "Local AI architecture, audio capture, and release planning.",
@@ -247,8 +265,8 @@ impl Store {
         let work_id = self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff, "");
         let _eng_id = self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff, "");
 
-        let demo_raw = "granola ai\n\n# Tutorial\nthese are my jot down notes:\n[x] need to get start with work\n[ ] finish blurb\n[ ] go to school";
-        let demo_enhanced = "# Tutorial\n- Blurb listens locally to desktop audio and your microphone without sending data to the cloud.\n- Jot short bullet points or `# Headers` during the call — Blurb keeps your headers and fleshes them out using the transcript.\n- Action items: start work tasks, finish Blurb Phase 1, and head to school.";
+        let demo_raw = "granola ai\n\n# Tutorial\nthese are my jot down notes:\n[x] need to get start with work\n[ ] finish komma\n[ ] go to school";
+        let demo_enhanced = "# Tutorial\n- komma listens locally to desktop audio and your microphone without sending data to the cloud.\n- Jot short bullet points or `# Headers` during the call — komma keeps your headers and fleshes them out using the transcript.\n- Action items: start work tasks, finish komma Phase 1, and head to school.";
 
         let demo_id = self.create_meeting(
             my_notes_id,
@@ -262,10 +280,10 @@ impl Store {
         );
 
         let demo_segments: &[(&str, &str, i64, &str)] = &[
-            ("desktop", "Sam", 0, "Hey, my name's Sam, and in the next 2 minutes, I'm going to show you how to use Blurb to transcribe your meetings locally and turn your short, scrappy notes into something much more useful."),
+            ("desktop", "Sam", 0, "Hey, my name's Sam, and in the next 2 minutes, I'm going to show you how to use komma to transcribe your meetings locally and turn your short, scrappy notes into something much more useful."),
             ("desktop", "Sam", 12_000, "The notepad behaves like a clean block editor, with a few clever tricks built in for meetings."),
             ("desktop", "Sam", 24_000, "At the bottom of your screen you can minimize the transcript into a compact waveform pill, or expand it anytime to search what was said."),
-            ("desktop", "Sam", 38_000, "Instead of transcribing everything manually, just jot down # Headers and quick thoughts that matter to you. At the end of the meeting, Blurb expands each header using only the transcript."),
+            ("desktop", "Sam", 38_000, "Instead of transcribing everything manually, just jot down # Headers and quick thoughts that matter to you. At the end of the meeting, komma expands each header using only the transcript."),
             ("mic", "Me", 52_000, "Yeah."),
             ("mic", "Me", 56_000, "Um, no, I agree with this workflow for sure."),
             ("mic", "Me", 62_000, "But yeah, staying completely offline under 100 MB idle is huge."),
@@ -567,20 +585,21 @@ impl Store {
 
     pub fn speakers(&self) -> Vec<SpeakerProfileRecord> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, name, color_idx, embeddings, sample_count, created_at
+            "SELECT id, name, icon, color_idx, embeddings, sample_count, created_at
              FROM speaker_profiles ORDER BY id ASC",
         ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |r| {
-            let blob: Vec<u8> = r.get(3)?;
+            let blob: Vec<u8> = r.get(4)?;
             Ok(SpeakerProfileRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
-                color_idx: r.get::<_, i64>(2)?.max(0) as u32,
+                icon: r.get::<_, String>(2).unwrap_or_default(),
+                color_idx: r.get::<_, i64>(3)?.max(0) as u32,
                 embeddings: decode_embeddings_blob(&blob),
-                sample_count: r.get(4)?,
-                created_at: r.get(5)?,
+                sample_count: r.get(5)?,
+                created_at: r.get(6)?,
             })
         });
         match rows {
@@ -596,20 +615,31 @@ impl Store {
         embeddings: &[Vec<f32>],
         sample_count: i64,
     ) -> i64 {
+        self.create_speaker_with_icon(name, "", color_idx, embeddings, sample_count)
+    }
+
+    pub fn create_speaker_with_icon(
+        &self,
+        name: &str,
+        icon: &str,
+        color_idx: u32,
+        embeddings: &[Vec<f32>],
+        sample_count: i64,
+    ) -> i64 {
         let blob = encode_embeddings_blob(embeddings);
         let now = Local::now().timestamp();
         let _ = self.conn.execute(
-            "INSERT INTO speaker_profiles (name, color_idx, embeddings, sample_count, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![name, color_idx as i64, blob, sample_count, now],
+            "INSERT INTO speaker_profiles (name, icon, color_idx, embeddings, sample_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![name, icon, color_idx as i64, blob, sample_count, now],
         );
         self.conn.last_insert_rowid()
     }
 
-    pub fn update_speaker_name_color(&self, id: i64, name: &str, color_idx: u32) {
+    pub fn update_speaker_profile(&self, id: i64, name: &str, icon: &str, color_idx: u32) {
         let _ = self.conn.execute(
-            "UPDATE speaker_profiles SET name = ?1, color_idx = ?2 WHERE id = ?3",
-            rusqlite::params![name, color_idx as i64, id],
+            "UPDATE speaker_profiles SET name = ?1, icon = ?2, color_idx = ?3 WHERE id = ?4",
+            rusqlite::params![name, icon, color_idx as i64, id],
         );
         let _ = self.conn.execute(
             "UPDATE transcript_segments SET speaker_label = ?1, speaker_color = ?2 WHERE speaker_id = ?3",
@@ -626,6 +656,12 @@ impl Store {
     }
 
     pub fn delete_speaker(&self, id: i64) {
+        let _ = self.conn.execute(
+            "UPDATE transcript_segments
+             SET speaker_id = NULL, speaker_label = 'Unknown speaker', speaker_color = NULL
+             WHERE speaker_id = ?1",
+            rusqlite::params![id],
+        );
         let _ = self.conn.execute(
             "DELETE FROM speaker_profiles WHERE id = ?1",
             rusqlite::params![id],
@@ -740,6 +776,75 @@ impl Store {
                 rusqlite::params![id],
             );
         }
+    }
+
+    pub fn reassign_segments_by_ids(
+        &self,
+        ids: &[i64],
+        speaker_id: Option<i64>,
+        speaker_label: &str,
+        speaker_color: Option<u32>,
+    ) {
+        let color_i64 = speaker_color.map(|c| c as i64);
+        for &id in ids {
+            let _ = self.conn.execute(
+                "UPDATE transcript_segments
+                 SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+                 WHERE id = ?4 AND channel = 'desktop'",
+                rusqlite::params![speaker_id, speaker_label, color_i64, id],
+            );
+        }
+    }
+
+    pub fn reassign_speaker_in_meeting(
+        &self,
+        meeting_id: i64,
+        from_speaker_id: Option<i64>,
+        from_label: &str,
+        from_is_unknown: bool,
+        to_speaker_id: Option<i64>,
+        to_label: &str,
+        to_color: Option<u32>,
+    ) {
+        let color_i64 = to_color.map(|c| c as i64);
+        if let Some(fid) = from_speaker_id {
+            let _ = self.conn.execute(
+                "UPDATE transcript_segments
+                 SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+                 WHERE meeting_id = ?4 AND channel = 'desktop' AND speaker_id = ?5",
+                rusqlite::params![to_speaker_id, to_label, color_i64, meeting_id, fid],
+            );
+        } else if from_is_unknown {
+            let _ = self.conn.execute(
+                "UPDATE transcript_segments
+                 SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+                 WHERE meeting_id = ?4 AND channel = 'desktop' AND speaker_id IS NULL AND speaker_color IS NULL",
+                rusqlite::params![to_speaker_id, to_label, color_i64, meeting_id],
+            );
+        } else {
+            let _ = self.conn.execute(
+                "UPDATE transcript_segments
+                 SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+                 WHERE meeting_id = ?4 AND channel = 'desktop' AND speaker_id IS NULL AND speaker_label = ?5",
+                rusqlite::params![to_speaker_id, to_label, color_i64, meeting_id, from_label],
+            );
+        }
+    }
+
+    pub fn reassign_speaker_everywhere(
+        &self,
+        from_speaker_id: i64,
+        to_speaker_id: Option<i64>,
+        to_label: &str,
+        to_color: Option<u32>,
+    ) {
+        let color_i64 = to_color.map(|c| c as i64);
+        let _ = self.conn.execute(
+            "UPDATE transcript_segments
+             SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
+             WHERE channel = 'desktop' AND speaker_id = ?4",
+            rusqlite::params![to_speaker_id, to_label, color_i64, from_speaker_id],
+        );
     }
 
     // ---------- Tabs ----------

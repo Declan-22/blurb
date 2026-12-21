@@ -1,4 +1,4 @@
-//! Standalone isolated LLM worker (`blurb-llm`) backed by `llama-cpp-2` (Vulkan / Metal).
+//! Standalone isolated LLM worker (`komma-llm`) backed by `llama-cpp-2` (Vulkan / Metal).
 //! Runs in its own short-lived process so its `ggml` symbols never collide with `transcribe-cpp`
 //! and 100% of GPU VRAM + CPU RAM is reclaimed by the OS the instant generation finishes.
 //!
@@ -54,12 +54,15 @@ fn main() {
         }
     };
 
+    emit_status("Loading local model…");
+
     // Offload all layers to Vulkan GPU on Windows (or Metal on macOS), falling back to CPU.
     let gpu_params = LlamaModelParams::default().with_n_gpu_layers(99);
     let model = match LlamaModel::load_from_file(&backend, &model_path, &gpu_params) {
         Ok(m) => m,
         Err(gpu_err) => {
-            eprintln!("[blurb-llm] GPU load failed ({gpu_err}), falling back to CPU");
+            eprintln!("[komma-llm] GPU load failed ({gpu_err}), falling back to CPU");
+            emit_status("Loading model on CPU…");
             let cpu_params = LlamaModelParams::default().with_n_gpu_layers(0);
             match LlamaModel::load_from_file(&backend, &model_path, &cpu_params) {
                 Ok(m) => m,
@@ -70,6 +73,8 @@ fn main() {
             }
         }
     };
+
+    emit_status("Preparing notes & transcript…");
 
     let vocab = model.vocab();
     let max_ctx: u32 = 8192;
@@ -103,11 +108,12 @@ fn main() {
     // Shed temporary Vulkan shader-compile & GGUF mmap staging pages right after GPU upload
     trim_working_set();
 
-    emit_status("Reading notes & transcript…");
+    emit_status("Reading transcript · 0%");
 
     let mut batch = LlamaBatch::new(n_batch as usize, 1);
     let total_prompt = tokens.len();
     let mut offset = 0usize;
+    let mut last_pct = 0usize;
     while offset < total_prompt {
         let end = (offset + n_batch as usize).min(total_prompt);
         batch.clear();
@@ -124,9 +130,16 @@ fn main() {
             std::process::exit(1);
         }
         offset = end;
+        let pct = ((offset * 100) / total_prompt.max(1)).min(100);
+        if pct >= last_pct + 4 || offset == total_prompt {
+            last_pct = pct;
+            emit_status(&format!("Reading transcript · {pct}%"));
+        }
     }
     // Shed prompt-prefill scratch buffers from Windows Working Set before token streaming
     trim_working_set();
+
+    emit_status("Drafting enhanced notes…");
 
     let mut sampler = LlamaSampler::chain_simple([
         LlamaSampler::penalties(vocab.n_tokens(), 256, 1.15, 0.1, 0.1),
@@ -158,7 +171,7 @@ fn main() {
                 if !s.is_empty() {
                     if first_token {
                         first_token = false;
-                        emit_status("");
+                        emit_status("Writing enhanced notes…");
                     }
                     if stdout.write_all(s.as_bytes()).is_err() || stdout.flush().is_err() {
                         break;

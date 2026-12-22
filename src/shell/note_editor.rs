@@ -15,8 +15,17 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use crate::events::{
+    EventSchedule, format_checklist_markdown, format_event_markdown, parse_event_line,
+    strip_trailing_schedule,
+};
 use crate::icons::{ICON_SLASH_BULLET, ICON_SLASH_CHECKLIST, ICON_SLASH_HEADING};
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
+
+const EVENT_CALENDAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M16 2v4M8 2v4m5-2h-2C7.229 4 5.343 4 4.172 5.172S3 8.229 3 12v2c0 3.771 0 5.657 1.172 6.828S7.229 22 11 22h2c3.771 0 5.657 0 6.828-1.172S21 17.771 21 14v-2c0-3.771 0-5.657-1.172-6.828S16.771 4 13 4M3 10h18" />
+</svg>"#;
 
 const BULLET_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -34,6 +43,7 @@ pub enum SlashCommand {
     Heading2,
     BulletList,
     Checkbox,
+    Event,
 }
 
 impl SlashCommand {
@@ -43,6 +53,7 @@ impl SlashCommand {
             Self::Heading2 => "Heading 2",
             Self::BulletList => "Bullet List",
             Self::Checkbox => "Checkbox",
+            Self::Event => "Event",
         }
     }
 
@@ -51,12 +62,19 @@ impl SlashCommand {
             Self::Heading | Self::Heading2 => ICON_SLASH_HEADING,
             Self::BulletList => ICON_SLASH_BULLET,
             Self::Checkbox => ICON_SLASH_CHECKLIST,
+            Self::Event => EVENT_CALENDAR_SVG,
         }
     }
 
     pub fn filtered(query: &str) -> Vec<SlashCommand> {
         let q = query.trim().to_ascii_lowercase();
-        let all = [Self::Heading, Self::Heading2, Self::BulletList, Self::Checkbox];
+        let all = [
+            Self::Heading,
+            Self::Heading2,
+            Self::BulletList,
+            Self::Checkbox,
+            Self::Event,
+        ];
         if q.is_empty() {
             return all.to_vec();
         }
@@ -65,6 +83,7 @@ impl SlashCommand {
                 cmd.label().to_ascii_lowercase().contains(&q)
                     || (*cmd == Self::Heading && q == "h1")
                     || (*cmd == Self::Heading2 && q == "h2")
+                    || (*cmd == Self::Event && (q.starts_with("cal") || q.starts_with("date")))
             })
             .collect()
     }
@@ -179,6 +198,7 @@ pub enum BlockKind {
     Heading2,
     Bullet,
     Checklist { checked: bool },
+    Event { checked: Option<bool> },
 }
 
 impl BlockKind {
@@ -196,8 +216,13 @@ pub struct NoteBlock {
     pub kind: BlockKind,
     pub indent: u8,
     pub text: String,
+    /// Optional text typed AFTER `@[date]` on the same line of an `Event` block
+    /// (kept separate from `text` so it is never treated as part of the event title).
+    pub trailing_text: String,
     /// Byte ranges within `text` rendered in bold (populated for enhanced notes).
     pub bold_ranges: Vec<std::ops::Range<usize>>,
+    /// Optional event date / time / range attached to `Event` blocks.
+    pub schedule: Option<EventSchedule>,
 }
 
 /// Strip matched `**bold**` markers from `raw`, returning `(plain_text, bold_byte_ranges)`.
@@ -269,7 +294,24 @@ impl NoteDoc {
                         .trim_start_matches('#')
                         .trim_start()
                         .to_string(),
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
+                    schedule: None,
+                });
+            } else if let Some(rest) = trimmed
+                .strip_prefix("@event ")
+                .or_else(|| trimmed.strip_prefix("- @event "))
+            {
+                let (ev_checked, title, schedule, trailing_text) = parse_event_line(rest);
+                blocks.push(NoteBlock {
+                    kind: BlockKind::Event {
+                        checked: ev_checked,
+                    },
+                    indent,
+                    text: title,
+                    trailing_text,
+                    bold_ranges: Vec::new(),
+                    schedule,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- [x] ")
@@ -277,21 +319,27 @@ impl NoteDoc {
                 .or_else(|| trimmed.strip_prefix("[x] "))
                 .or_else(|| trimmed.strip_prefix("[X] "))
             {
+                let (text, schedule) = strip_trailing_schedule(rest);
                 blocks.push(NoteBlock {
                     kind: BlockKind::Checklist { checked: true },
                     indent,
-                    text: rest.to_string(),
+                    text,
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
+                    schedule,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- [ ] ")
                 .or_else(|| trimmed.strip_prefix("[ ] "))
             {
+                let (text, schedule) = strip_trailing_schedule(rest);
                 blocks.push(NoteBlock {
                     kind: BlockKind::Checklist { checked: false },
                     indent,
-                    text: rest.to_string(),
+                    text,
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
+                    schedule,
                 });
             } else if let Some(rest) = trimmed
                 .strip_prefix("- ")
@@ -301,14 +349,18 @@ impl NoteDoc {
                     kind: BlockKind::Bullet,
                     indent,
                     text: rest.to_string(),
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
+                    schedule: None,
                 });
             } else {
                 blocks.push(NoteBlock {
                     kind: BlockKind::Paragraph,
                     indent: 0,
                     text: line.to_string(),
+                    trailing_text: String::new(),
                     bold_ranges: Vec::new(),
+                    schedule: None,
                 });
             }
         }
@@ -317,7 +369,9 @@ impl NoteDoc {
                 kind: BlockKind::Paragraph,
                 indent: 0,
                 text: String::new(),
+                trailing_text: String::new(),
                 bold_ranges: Vec::new(),
+                schedule: None,
             });
         }
         let last = blocks.len() - 1;
@@ -357,8 +411,20 @@ impl NoteDoc {
                     BlockKind::Heading => format!("# {}", b.text),
                     BlockKind::Heading2 => format!("## {}", b.text),
                     BlockKind::Bullet => format!("{pad}- {}", b.text),
-                    BlockKind::Checklist { checked: true } => format!("{pad}[x] {}", b.text),
-                    BlockKind::Checklist { checked: false } => format!("{pad}[ ] {}", b.text),
+                    BlockKind::Checklist { checked } => {
+                        format_checklist_markdown(&pad, checked, &b.text, b.schedule.as_ref())
+                    }
+                    BlockKind::Event { checked } => {
+                        format!(
+                            "{pad}{}",
+                            format_event_markdown(
+                                checked,
+                                &b.text,
+                                b.schedule.as_ref(),
+                                &b.trailing_text,
+                            )
+                        )
+                    }
                 }
             })
             .collect::<Vec<_>>()
@@ -512,6 +578,12 @@ impl NoteDoc {
             SlashCommand::Heading2 => BlockKind::Heading2,
             SlashCommand::BulletList => BlockKind::Bullet,
             SlashCommand::Checkbox => BlockKind::Checklist { checked: false },
+            SlashCommand::Event => {
+                if b.schedule.is_none() {
+                    b.schedule = Some(EventSchedule::on_date(chrono::Local::now().date_naive()));
+                }
+                BlockKind::Event { checked: None }
+            }
         };
         self.cursor_block = block_idx;
         self.cursor_col = start_col;
@@ -536,9 +608,18 @@ impl NoteDoc {
 
     pub fn toggle_checkbox(&mut self, idx: usize) -> bool {
         if let Some(b) = self.blocks.get_mut(idx) {
-            if let BlockKind::Checklist { checked } = &mut b.kind {
-                *checked = !*checked;
-                return true;
+            match &mut b.kind {
+                BlockKind::Checklist { checked } => {
+                    *checked = !*checked;
+                    return true;
+                }
+                BlockKind::Event {
+                    checked: Some(checked),
+                } => {
+                    *checked = !*checked;
+                    return true;
+                }
+                _ => {}
             }
         }
         false
@@ -550,7 +631,9 @@ impl NoteDoc {
                 kind: BlockKind::Paragraph,
                 indent: 0,
                 text: String::new(),
+                trailing_text: String::new(),
                 bold_ranges: Vec::new(),
+                schedule: None,
             });
             self.cursor_block = 0;
             self.cursor_col = 0;
@@ -603,6 +686,14 @@ impl NoteDoc {
                 b.kind = BlockKind::Checklist { checked: false };
                 self.cursor_col = 0;
                 return true;
+            } else if prefix == "@event" {
+                b.text.drain(..byte_idx);
+                b.kind = BlockKind::Event { checked: None };
+                if b.schedule.is_none() {
+                    b.schedule = Some(EventSchedule::on_date(chrono::Local::now().date_naive()));
+                }
+                self.cursor_col = 0;
+                return true;
             }
         }
 
@@ -651,12 +742,18 @@ impl NoteDoc {
         let tail = cur.text.split_off(byte_idx);
         let next_indent = match cur.kind {
             BlockKind::Bullet | BlockKind::Checklist { .. } => cur.indent,
-            BlockKind::Heading | BlockKind::Heading2 | BlockKind::Paragraph => 0,
+            BlockKind::Heading
+            | BlockKind::Heading2
+            | BlockKind::Paragraph
+            | BlockKind::Event { .. } => 0,
         };
         let next_kind = match cur.kind {
             BlockKind::Bullet => BlockKind::Bullet,
             BlockKind::Checklist { .. } => BlockKind::Checklist { checked: false },
-            BlockKind::Heading | BlockKind::Heading2 | BlockKind::Paragraph => BlockKind::Paragraph,
+            BlockKind::Heading
+            | BlockKind::Heading2
+            | BlockKind::Paragraph
+            | BlockKind::Event { .. } => BlockKind::Paragraph,
         };
         self.cursor_block += 1;
         self.cursor_col = 0;
@@ -666,7 +763,9 @@ impl NoteDoc {
                 kind: next_kind,
                 indent: next_indent,
                 text: tail,
+                trailing_text: String::new(),
                 bold_ranges: Vec::new(),
+                schedule: None,
             },
         );
         true
@@ -793,6 +892,7 @@ pub fn render_block_editor(
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     slash_menu: Option<&SlashMenuState>,
     search_query: &str,
+    trailing_event_block: Option<usize>,
 ) -> AnyElement {
     let t_copy = *t;
 
@@ -807,24 +907,33 @@ pub fn render_block_editor(
             let is_active = is_editor_focused && idx == doc.cursor_block;
             let sel_cols = doc.block_selection_cols(idx);
             let bounds_for_paint = block_text_bounds.clone();
+            let in_trailing = trailing_event_block == Some(idx);
             let text_inner = render_block_text(
                 &block.text,
                 &block.bold_ranges,
-                is_active.then_some(doc.cursor_col),
+                (is_active && !in_trailing).then_some(doc.cursor_col),
                 sel_cols,
                 caret_visible,
                 block.kind.heading_level(),
-                matches!(block.kind, BlockKind::Checklist { checked: true }),
+                matches!(
+                    block.kind,
+                    BlockKind::Checklist { checked: true }
+                        | BlockKind::Event {
+                            checked: Some(true)
+                        }
+                ),
                 false,
                 search_query,
                 &t_copy,
             );
             // Record `(origin_x, top_y, bottom_y)` for pixel-accurate hit-testing even when
-            // dragging into the outer margins.
+            // dragging into the outer margins. On Event blocks, shrink-wrap text so the inline
+            // `@date` pill sits immediately after the typed event title with tight natural spacing.
+            let is_event_block = matches!(block.kind, BlockKind::Event { .. });
             let text_with_caret = div()
                 .relative()
-                .flex_1()
-                .min_w(px(0.))
+                .when(!is_event_block, |el| el.flex_1().min_w(px(0.)))
+                .when(is_event_block && block.text.is_empty(), |el| el.min_w(rem(2.)))
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -981,18 +1090,18 @@ pub fn render_block_editor(
                         .child(
                             div()
                                 .id(format!("chk-{idx}"))
-                                .mt(rem(4.))
-                                .w(rem(15.))
-                                .h(rem(15.))
-                                .rounded(rem(4.))
+                                .mt(rem(0.5))
+                                .ml(rem(-3.5))
+                                .mr(rem(-3.5))
+                                .w(rem(22.))
+                                .h(rem(22.))
+                                .rounded(rem(6.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .bg(rgba(bg_col))
-                                .border_1()
-                                .border_color(rgba(border_col))
+                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                 .on_hover({
                                     let root = root.clone();
                                     let hov_key = hov_key.clone();
@@ -1015,18 +1124,171 @@ pub fn render_block_editor(
                                         cx.stop_propagation();
                                     }
                                 })
-                                .when(check_k > 0.01, |el| {
+                                .child(
+                                    div()
+                                        .w(rem(15.))
+                                        .h(rem(15.))
+                                        .rounded(rem(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(bg_col))
+                                        .border(px(if checked { 1.0 } else { 2.0 }))
+                                        .border_color(rgba(border_col))
+                                        .when(check_k > 0.01, |el| {
+                                            el.child(
+                                                svg()
+                                                    .data(TODO_CHECK_SVG)
+                                                    .w(rem(11.))
+                                                    .h(rem(11.))
+                                                    .opacity(check_k)
+                                                    .text_color(rgba(t_copy.bg_elevated)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(text_with_caret)
+                        .into_any_element()
+                }
+
+                BlockKind::Event { checked } => {
+                    let mut row = div()
+                        .id(format!("block-{idx}"))
+                        .relative()
+                        .w_full()
+                        .pl(rem(indent_px))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(2.))
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, on_block_down)
+                        .on_mouse_move(on_block_move);
+
+                    if let Some(is_checked) = checked {
+                        let hov_key = format!("chk-hov-{idx}");
+                        let val_key = format!("chk-val-{idx}");
+                        let hover_k = fades.get(&hov_key).copied().unwrap_or(0.0);
+                        let check_k = fades
+                            .get(&val_key)
+                            .copied()
+                            .unwrap_or(if is_checked { 1.0 } else { 0.0 });
+                        let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, hover_k);
+                        let bg_col = lerp_rgb(unchecked_bg, t_copy.text_primary, check_k);
+                        let border_col =
+                            lerp_rgb(t_copy.border_strong, t_copy.text_primary, check_k);
+                        row = row.child(
+                            div()
+                                .id(format!("chk-{idx}"))
+                                .ml(rem(-3.5))
+                                .mr(rem(-2.))
+                                .w(rem(22.))
+                                .h(rem(22.))
+                                .rounded(rem(6.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                .on_hover({
+                                    let root = root.clone();
+                                    let hov_key = hov_key.clone();
+                                    move |hovered, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                &hov_key,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, {
+                                    let root = root.clone();
+                                    move |_, _, cx| {
+                                        let _ = root.update(cx, |r, cx| {
+                                            r.toggle_note_checkbox(idx, cx)
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .w(rem(15.))
+                                        .h(rem(15.))
+                                        .rounded(rem(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(bg_col))
+                                        .border(px(if is_checked { 1.0 } else { 2.0 }))
+                                        .border_color(rgba(border_col))
+                                        .when(check_k > 0.01, |el| {
+                                            el.child(
+                                                svg()
+                                                    .data(TODO_CHECK_SVG)
+                                                    .w(rem(11.))
+                                                    .h(rem(11.))
+                                                    .opacity(check_k)
+                                                    .text_color(rgba(t_copy.bg_elevated)),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+
+                    let root_trail = root.clone();
+                    let show_trail_caret =
+                        in_trailing && is_active && is_editor_focused && caret_visible;
+                    let trailing_text = block.trailing_text.clone();
+
+                    row.child(text_with_caret)
+                        .child(render_event_chip(
+                            &t_copy,
+                            root.clone(),
+                            idx,
+                            false,
+                            block.schedule.as_ref(),
+                            fades,
+                        ))
+                        // Clickable trailing area AFTER `@[date]` on the same line (not part of event title)
+                        .child(
+                            div()
+                                .id(format!("evt-trail-{idx}"))
+                                .flex_1()
+                                .min_w(rem(16.))
+                                .min_h(rem(22.))
+                                .pl(rem(2.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root_trail.update(cx, |r, cx| {
+                                        r.focus_event_trailing(idx, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .when(!trailing_text.is_empty(), |el| {
                                     el.child(
-                                        svg()
-                                            .data(TODO_CHECK_SVG)
-                                            .w(rem(11.))
-                                            .h(rem(11.))
-                                            .opacity(check_k)
-                                            .text_color(rgba(t_copy.bg_elevated)),
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .text_size(rem(14.5))
+                                            .line_height(rem(22.))
+                                            .text_color(rgba(t_copy.text_primary))
+                                            .child(trailing_text),
+                                    )
+                                })
+                                .when(show_trail_caret, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(rem(17.))
+                                            .bg(rgba(t_copy.text_primary)),
                                     )
                                 }),
                         )
-                        .child(text_with_caret)
                         .into_any_element()
                 }
 
@@ -1452,7 +1714,9 @@ fn estimate_enhanced_block_height_rem(b: &NoteBlock, col_w_rem: f32, vis_idx: us
         return 56.0;
     }
     let indent_rem = match b.kind {
-        BlockKind::Bullet | BlockKind::Checklist { .. } => 26.0 + b.indent as f32 * 20.0,
+        BlockKind::Bullet | BlockKind::Checklist { .. } | BlockKind::Event { .. } => {
+            26.0 + b.indent as f32 * 20.0
+        }
         _ => 8.0,
     };
     let inner_w = (col_w_rem - indent_rem).max(160.0);
@@ -1526,7 +1790,7 @@ pub fn render_enhanced_view(
     status_text: Option<&str>,
     hovered_bullet: Option<usize>,
     search_query: &str,
-    _fades: &HashMap<String, f32>,
+    fades: &HashMap<String, f32>,
     window: &Window,
 ) -> AnyElement {
     let t_copy = *t;
@@ -1763,10 +2027,10 @@ pub fn render_enhanced_view(
                         )
                     };
 
+                    let is_event_block = matches!(b.kind, BlockKind::Event { .. });
                     let text_el = div()
                         .relative()
-                        .flex_1()
-                        .min_w(px(0.))
+                        .when(!is_event_block, |el| el.flex_1().min_w(px(0.)))
                         .child(
                             canvas(
                                 |_, _, _| {},
@@ -1878,36 +2142,178 @@ pub fn render_enhanced_view(
                                 .gap(rem(9.))
                                 .child(
                                     div()
-                                        .mt(rem(4.))
-                                        .w(rem(14.))
-                                        .h(rem(14.))
-                                        .rounded(rem(4.))
+                                        .id(format!("enh-chk-box-{idx}"))
+                                        .mt(rem(0.5))
+                                        .ml(rem(-4.))
+                                        .mr(rem(-4.))
+                                        .w(rem(22.))
+                                        .h(rem(22.))
+                                        .rounded(rem(6.))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(rgba(if checked {
-                                            t_copy.text_primary
-                                        } else {
-                                            0x00000000
-                                        }))
-                                        .border_1()
-                                        .border_color(rgba(if checked {
-                                            t_copy.text_primary
-                                        } else {
-                                            t_copy.border_strong
-                                        }))
-                                        .when(checked, |el| {
-                                            el.child(
-                                                svg()
-                                                    .data(TODO_CHECK_SVG)
-                                                    .w(rem(10.))
-                                                    .h(rem(10.))
-                                                    .text_color(rgba(t_copy.bg_elevated)),
-                                            )
-                                        }),
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_enhanced_checkbox(idx, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .rounded(rem(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(rgba(if checked {
+                                                    t_copy.text_primary
+                                                } else {
+                                                    0x00000000
+                                                }))
+                                                .border(px(if checked { 1.0 } else { 2.0 }))
+                                                .border_color(rgba(if checked {
+                                                    t_copy.text_primary
+                                                } else {
+                                                    t_copy.border_strong
+                                                }))
+                                                .when(checked, |el| {
+                                                    el.child(
+                                                        svg()
+                                                            .data(TODO_CHECK_SVG)
+                                                            .w(rem(10.))
+                                                            .h(rem(10.))
+                                                            .text_color(rgba(t_copy.bg_elevated)),
+                                                    )
+                                                }),
+                                        ),
                                 )
                                 .child(text_el)
+                                .when(is_hovered, |el| {
+                                    if let Some(q) = grounded {
+                                        el.child(render_quote_popover(&t_copy, q))
+                                    } else {
+                                        el
+                                    }
+                                })
+                                .into_any_element()
+                        }
+                        BlockKind::Event { checked } => {
+                            let grounded = if is_enhancing {
+                                None
+                            } else {
+                                enhanced_grounded.get(idx).and_then(|g| g.as_ref())
+                            };
+                            let is_hovered = hovered_bullet == Some(idx) && grounded.is_some();
+                            let root_h = root.clone();
+                            let mut row = div()
+                                .id(format!("enh-evt-{idx}"))
+                                .relative()
+                                .pl(rem(b.indent as f32 * 20.0))
+                                .py(rem(2.))
+                                .pr(rem(6.))
+                                .rounded(rem(6.))
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, on_down)
+                                .on_mouse_move(on_move)
+                                .when(grounded.is_some(), |el| {
+                                    el.hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.set_hovered_enhanced_bullet(
+                                                    if *hovered { Some(idx) } else { None },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(6.));
+
+                            if let Some(is_checked) = checked {
+                                row = row.child(
+                                    div()
+                                        .id(format!("enh-evt-chk-{idx}"))
+                                        .ml(rem(-4.))
+                                        .mr(rem(-2.))
+                                        .w(rem(22.))
+                                        .h(rem(22.))
+                                        .rounded(rem(6.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_enhanced_checkbox(idx, cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .rounded(rem(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(rgba(if is_checked {
+                                                    t_copy.text_primary
+                                                } else {
+                                                    0x00000000
+                                                }))
+                                                .border(px(if is_checked { 1.0 } else { 2.0 }))
+                                                .border_color(rgba(if is_checked {
+                                                    t_copy.text_primary
+                                                } else {
+                                                    t_copy.border_strong
+                                                }))
+                                                .when(is_checked, |el| {
+                                                    el.child(
+                                                        svg()
+                                                            .data(TODO_CHECK_SVG)
+                                                            .w(rem(10.))
+                                                            .h(rem(10.))
+                                                            .text_color(rgba(t_copy.bg_elevated)),
+                                                    )
+                                                }),
+                                        ),
+                                );
+                            }
+
+                            row.child(text_el)
+                                .child(render_event_chip(
+                                    &t_copy,
+                                    root.clone(),
+                                    idx,
+                                    true,
+                                    b.schedule.as_ref(),
+                                    fades,
+                                ))
+                                .when(!b.trailing_text.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .pl(rem(2.))
+                                            .font_family(FONT_UI)
+                                            .text_size(rem(14.5))
+                                            .line_height(rem(22.))
+                                            .text_color(rgba(t_copy.text_primary))
+                                            .child(b.trailing_text.clone()),
+                                    )
+                                })
                                 .when(is_hovered, |el| {
                                     if let Some(q) = grounded {
                                         el.child(render_quote_popover(&t_copy, q))
@@ -2068,5 +2474,65 @@ fn render_quote_popover(t: &Theme, q: &crate::enhance::GroundedQuote) -> AnyElem
     .with_priority(1080)
     .into_any_element()
 }
+
+/// Inline muted `@[date]` container sitting directly beside an Event block's title.
+/// Exact same `14.5px` / `22px` baseline as surrounding note text; transparent when idle,
+/// smoothly fades to `bg_hover` on hover, and opens the compact Notion-style Calendar popover on click.
+fn render_event_chip(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    block_idx: usize,
+    is_enhanced: bool,
+    schedule: Option<&EventSchedule>,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let today = chrono::Local::now().date_naive();
+    let label = match schedule {
+        Some(s) => format!("@{}", s.format_chip(today)),
+        None => "@date".to_string(),
+    };
+    let chip_key = format!(
+        "evt-chip-{}-{block_idx}",
+        if is_enhanced { "enh" } else { "raw" }
+    );
+    let hov = fades.get(&chip_key).copied().unwrap_or(0.0);
+    let bg = with_alpha(t.bg_hover, hov);
+    let fg = lerp_rgb(t.text_muted, t.text_secondary, hov);
+    let root_h = root.clone();
+    let key_h = chip_key.clone();
+
+    div()
+        .id(chip_key)
+        .px(rem(4.))
+        .rounded(rem(5.))
+        .bg(rgba(bg))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .cursor_pointer()
+        .on_hover(move |hovered, _, cx| {
+            let _ = root_h.update(cx, |r, cx| {
+                r.animate_fade(&key_h, if *hovered { 1.0 } else { 0.0 }, cx);
+            });
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = root.update(cx, |r, cx| {
+                r.open_event_modal_for_current_note_block(block_idx, is_enhanced, cx);
+            });
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(rem(14.5))
+                .line_height(rem(22.))
+                .whitespace_nowrap()
+                .text_color(rgba(fg))
+                .child(label),
+        )
+        .into_any_element()
+}
+
 
 

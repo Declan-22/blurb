@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod diarize;
 mod enhance;
+mod events;
 mod filled_icons;
 mod icons;
 mod models;

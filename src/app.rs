@@ -22,6 +22,12 @@ pub fn run() {
 
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
 
+        let saved_scale = store
+            .get("ui.scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|s| s.clamp(0.85, 1.25))
+            .unwrap_or(1.0);
+
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -34,6 +40,7 @@ pub fn run() {
                 ..Default::default()
             },
             move |window, cx| {
+                window.set_rem_size(px(16.0 * saved_scale));
                 let view = cx.new(move |cx| RootView::new(cx, store));
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);

@@ -16,9 +16,13 @@ use gpui::{
     point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
+use super::calendar_ui::{
+    EventModalState, compute_home_events_height, render_home_coming_up,
+};
 use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
+use super::event_popover::render_event_popover;
 use super::modals::{
     CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState, DeleteTarget,
     SpeakerMergeModalState, SpeakerMergeScope, SpeakerMergeTarget, render_create_modal,
@@ -29,6 +33,7 @@ use super::note_editor::{
     render_block_editor, render_enhanced_view, shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
+use super::settings_modal::{UI_SCALE_STEPS, render_settings_modal};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
@@ -45,6 +50,9 @@ use crate::diarize::{
     save_speaker_sample_wav,
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession};
+use crate::events::{
+    EventSchedule, EventSource, HomeEventItem, collect_home_items, update_note_markdown_block,
+};
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
     ICON_SPARK, ICON_STOP, ICON_TRANSCRIPT, icon_by_name,
@@ -54,8 +62,8 @@ use crate::models::{
     WESPEAKER_RESNET34_ID,
 };
 use crate::persist::{
-    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, Store,
-    TabRecord, TabTarget, TranscriptSegment,
+    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord,
+    StandaloneEventRecord, Store, TabRecord, TabTarget, TranscriptSegment,
 };
 use crate::theme::{
     self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
@@ -253,6 +261,23 @@ pub struct RootView {
 
     // Speaker diarization & voiceprint profile state
     speakers: Vec<SpeakerProfileRecord>,
+
+    // Offline Events & Home Calendar state
+    standalone_events: Vec<StandaloneEventRecord>,
+    home_scheduled_cache: Vec<HomeEventItem>,
+    home_events_dirty: bool,
+    home_calendar_date: chrono::NaiveDate,
+    home_week_prev_start: Option<chrono::NaiveDate>,
+    home_week_slide_dir: f32,
+    pub event_modal: Option<EventModalState>,
+    /// Stage while editing an inline Event block:
+    /// 0 = typing event name before `@date`, 1 = inside `@date` modal, 2 = after `@date` on same line.
+    event_edit_stage: u8,
+    event_edit_block: Option<usize>,
+
+    // Settings modal & persisted UI scale
+    settings_modal_open: bool,
+    ui_scale: f32,
     diarize_enabled: bool,
     open_speaker_clips_id: Option<i64>,
     last_speaker_clips_id: Option<i64>,
@@ -336,6 +361,14 @@ impl RootView {
             .get("audio.output_device")
             .filter(|s| !s.trim().is_empty());
 
+        let standalone_events = store.list_standalone_events();
+        let home_calendar_date = chrono::Local::now().date_naive();
+        let ui_scale = store
+            .get("ui.scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|s| s.clamp(0.85, 1.25))
+            .unwrap_or(1.0);
+
         let mut view = Self {
             focus: cx.focus_handle(),
             store,
@@ -378,6 +411,17 @@ impl RootView {
             create_modal: None,
             delete_modal: None,
             speaker_merge_modal: None,
+            standalone_events,
+            home_scheduled_cache: Vec::new(),
+            home_events_dirty: true,
+            home_calendar_date,
+            home_week_prev_start: None,
+            home_week_slide_dir: 1.0,
+            event_modal: None,
+            event_edit_stage: 0,
+            event_edit_block: None,
+            settings_modal_open: false,
+            ui_scale,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
             toolbar_tooltip_hover: None,
@@ -645,6 +689,8 @@ impl RootView {
                                 0.24
                             } else if k.starts_with("tr-chk-val-") {
                                 0.26
+                            } else if k == "home-wk-slide" || k == "home-ev-h" {
+                                0.30
                             } else {
                                 0.44
                             };
@@ -653,8 +699,11 @@ impl RootView {
                                 || k == "tab-left-fade"
                                 || k.starts_with("vtab-exp-")
                                 || k.starts_with("tr-chk-val-")
+                                || k == "home-wk-slide"
                             {
-                                0.006
+                                0.01
+                            } else if k == "home-ev-h" {
+                                0.6
                             } else {
                                 0.02
                             };
@@ -1366,8 +1415,54 @@ impl RootView {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        // Settings opens the Local Models & preferences view for now.
-        self.open_or_focus(TabTarget::Models, cx);
+        self.settings_modal_open = !self.settings_modal_open;
+        self.menu_open = false;
+        self.active_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_modal_open {
+            self.settings_modal_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if theme::mode(cx) != mode {
+            theme::state::set_mode(mode, cx);
+            self.store.set(
+                "theme.mode",
+                match mode {
+                    ThemeMode::Dark => "dark",
+                    ThemeMode::Light => "light",
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let clamped = scale.clamp(UI_SCALE_STEPS[0], UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1]);
+        self.ui_scale = clamped;
+        self.store.set("ui.scale", &format!("{clamped:.2}"));
+        cx.notify();
+    }
+
+    pub fn step_ui_scale(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let cur_idx = UI_SCALE_STEPS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                ((**a - self.ui_scale).abs())
+                    .partial_cmp(&((**b - self.ui_scale).abs()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(3);
+        let next_idx = (cur_idx as i32 + delta)
+            .clamp(0, (UI_SCALE_STEPS.len() - 1) as i32) as usize;
+        self.set_ui_scale(UI_SCALE_STEPS[next_idx], cx);
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -1983,6 +2078,9 @@ impl RootView {
         if self.focus_target == FocusTarget::Title {
             self.commit_placeholder_title_if_empty();
         }
+        // Clicking the event title before `@[date]` exits trailing-text mode
+        self.event_edit_stage = 0;
+        self.event_edit_block = None;
         self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
         self.slash_menu = None;
@@ -2301,7 +2399,12 @@ impl RootView {
         if self.note_doc.toggle_checkbox(idx) {
             let now_checked = matches!(
                 self.note_doc.blocks.get(idx).map(|b| &b.kind),
-                Some(super::note_editor::BlockKind::Checklist { checked: true })
+                Some(
+                    super::note_editor::BlockKind::Checklist { checked: true }
+                        | super::note_editor::BlockKind::Event {
+                            checked: Some(true)
+                        }
+                )
             );
             let val_key = format!("chk-val-{idx}");
             // Seed starting point so the fade smoothly animates 0 -> 1 or 1 -> 0.
@@ -2314,6 +2417,328 @@ impl RootView {
             self.save_active_notes();
             cx.notify();
         }
+    }
+
+    pub fn toggle_enhanced_checkbox(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) else {
+            return;
+        };
+        let now_checked = !matches!(
+            self.enhanced_doc.blocks.get(idx).map(|b| &b.kind),
+            Some(
+                super::note_editor::BlockKind::Checklist { checked: true }
+                    | super::note_editor::BlockKind::Event {
+                        checked: Some(true)
+                    }
+            )
+        );
+        let updated = update_note_markdown_block(
+            &m.enhanced_notes,
+            idx,
+            None,
+            None,
+            Some(Some(now_checked)),
+        );
+        m.enhanced_notes = updated.clone();
+        self.store.update_meeting_enhanced_notes(mid, &updated);
+        self.enhanced_doc = NoteDoc::from_enhanced_markdown(&updated);
+        cx.notify();
+    }
+
+    pub fn set_home_calendar_date(&mut self, date: chrono::NaiveDate, cx: &mut Context<Self>) {
+        use chrono::Datelike;
+        let old_date = self.home_calendar_date;
+        let old_dow = old_date.weekday().num_days_from_monday();
+        let new_dow = date.weekday().num_days_from_monday();
+        let changed_week = (old_date - date).num_days().abs() >= 7
+            || old_date.iso_week() != date.iso_week();
+        if changed_week {
+            let old_week_start = old_date - chrono::Duration::days(old_dow as i64);
+            self.home_week_prev_start = Some(old_week_start);
+            self.home_week_slide_dir = if date > old_date { 1.0 } else { -1.0 };
+            self.fades.insert("home-wk-slide".to_string(), 0.0);
+            self.animate_fade("home-wk-slide", 1.0, cx);
+        }
+        self.home_calendar_date = date;
+        for i in 0..7u32 {
+            let key = format!("home-wk-sel-{i}");
+            self.fades
+                .entry(key.clone())
+                .or_insert(if i == old_dow { 1.0 } else { 0.0 });
+            self.animate_fade(&key, if i == new_dow { 1.0 } else { 0.0 }, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn shift_home_calendar_day(&mut self, delta_days: i64, cx: &mut Context<Self>) {
+        let next = self.home_calendar_date + chrono::Duration::days(delta_days);
+        self.set_home_calendar_date(next, cx);
+    }
+
+    pub fn open_event_modal(
+        &mut self,
+        source: EventSource,
+        title: String,
+        schedule: Option<EventSchedule>,
+        checkable: bool,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut st = EventModalState::from_item(source, title, schedule, checkable, checked);
+        st.progress = 1.0;
+        self.event_modal = Some(st);
+        cx.notify();
+    }
+
+    pub fn focus_event_trailing(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        self.focus_target = FocusTarget::Notes;
+        self.slash_menu = None;
+        if let Some(b) = self.note_doc.blocks.get(block_idx) {
+            let len = b.text.chars().count();
+            self.note_doc.set_cursor(block_idx, len, false);
+            self.event_edit_block = Some(block_idx);
+            self.event_edit_stage = 2;
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn open_event_modal_for_current_note_block(
+        &mut self,
+        block_idx: usize,
+        is_enhanced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        let doc = if is_enhanced {
+            &self.enhanced_doc
+        } else {
+            &self.note_doc
+        };
+        let Some(b) = doc.blocks.get(block_idx) else {
+            return;
+        };
+        let (checkable, checked) = match b.kind {
+            super::note_editor::BlockKind::Checklist { checked } => (true, checked),
+            super::note_editor::BlockKind::Event { checked } => {
+                (checked.is_some(), checked.unwrap_or(false))
+            }
+            _ => (false, false),
+        };
+        let anchor = if is_enhanced {
+            self.enhanced_text_bounds
+                .borrow()
+                .get(&block_idx)
+                .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+        } else {
+            self.block_text_bounds
+                .borrow()
+                .get(&block_idx)
+                .map(|&(x, _, w, bottom)| (x + w + 4.0, bottom + 4.0))
+        };
+        let mut st = EventModalState::from_item(
+            EventSource::NoteBlock {
+                meeting_id: mid,
+                is_enhanced,
+                block_idx,
+            },
+            b.text.clone(),
+            b.schedule.clone(),
+            checkable,
+            checked,
+        );
+        st.anchor = anchor;
+        st.progress = 1.0;
+        self.event_modal = Some(st);
+        cx.notify();
+    }
+
+    pub fn close_event_modal(&mut self, cx: &mut Context<Self>) {
+        self.event_modal = None;
+        cx.notify();
+    }
+
+    pub fn save_event_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.event_modal.take() else {
+            return;
+        };
+        let title = modal.title.trim().to_string();
+        let sched = modal.to_schedule();
+        let tag_str = sched.as_ref().map(|s| s.to_tag_string()).unwrap_or_default();
+
+        match modal.source {
+            None => {
+                if !title.is_empty() {
+                    self.store.create_standalone_event(
+                        &title,
+                        &tag_str,
+                        modal.checkable,
+                        modal.checked,
+                    );
+                    self.standalone_events = self.store.list_standalone_events();
+                }
+            }
+            Some(EventSource::Standalone(id)) => {
+                let final_title = if title.is_empty() {
+                    "Untitled event".to_string()
+                } else {
+                    title
+                };
+                self.store.update_standalone_event(
+                    id,
+                    &final_title,
+                    &tag_str,
+                    modal.checkable,
+                    modal.checked,
+                );
+                self.standalone_events = self.store.list_standalone_events();
+            }
+            Some(EventSource::NoteBlock {
+                meeting_id,
+                is_enhanced,
+                block_idx,
+            }) => {
+                let new_title_opt = if title.is_empty() {
+                    None
+                } else {
+                    Some(title.as_str())
+                };
+                let new_checked_opt = if modal.checkable {
+                    Some(modal.checked)
+                } else {
+                    None
+                };
+                if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    if is_enhanced {
+                        let updated = update_note_markdown_block(
+                            &m.enhanced_notes,
+                            block_idx,
+                            new_title_opt,
+                            Some(sched.as_ref()),
+                            Some(new_checked_opt),
+                        );
+                        m.enhanced_notes = updated.clone();
+                        self.store.update_meeting_enhanced_notes(meeting_id, &updated);
+                        if self.active_meeting_id == Some(meeting_id) {
+                            self.enhanced_doc = NoteDoc::from_enhanced_markdown(&updated);
+                        }
+                    } else {
+                        let updated = update_note_markdown_block(
+                            &m.raw_notes,
+                            block_idx,
+                            new_title_opt,
+                            Some(sched.as_ref()),
+                            Some(new_checked_opt),
+                        );
+                        m.raw_notes = updated.clone();
+                        self.store.update_meeting_raw_notes(meeting_id, &updated);
+                        if self.active_meeting_id == Some(meeting_id) {
+                            self.note_doc = NoteDoc::from_markdown(&updated);
+                            self.note_doc.set_cursor(
+                                block_idx,
+                                self.note_doc
+                                    .blocks
+                                    .get(block_idx)
+                                    .map(|b| b.text.chars().count())
+                                    .unwrap_or(0),
+                                false,
+                            );
+                            self.event_edit_block = Some(block_idx);
+                            self.event_edit_stage = 2;
+                        }
+                    }
+                }
+            }
+        }
+        self.home_events_dirty = true;
+        cx.notify();
+    }
+
+    pub fn delete_event_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.event_modal.take() {
+            if let Some(EventSource::Standalone(id)) = modal.source {
+                self.store.delete_standalone_event(id);
+                self.standalone_events = self.store.list_standalone_events();
+            }
+        }
+        self.home_events_dirty = true;
+        cx.notify();
+    }
+
+    pub fn open_event_modal_source_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.event_modal.take() {
+            if let Some(EventSource::NoteBlock { meeting_id, .. }) = modal.source {
+                self.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_home_event_checked(&mut self, source: &EventSource, cx: &mut Context<Self>) {
+        match *source {
+            EventSource::Standalone(id) => {
+                if let Some(ev) = self.standalone_events.iter().find(|e| e.id == id).cloned() {
+                    self.store.update_standalone_event(
+                        ev.id,
+                        &ev.title,
+                        &ev.schedule_tag,
+                        ev.checkable,
+                        !ev.checked,
+                    );
+                    self.standalone_events = self.store.list_standalone_events();
+                }
+            }
+            EventSource::NoteBlock {
+                meeting_id,
+                is_enhanced,
+                block_idx,
+            } => {
+                if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
+                    let src = if is_enhanced {
+                        &m.enhanced_notes
+                    } else {
+                        &m.raw_notes
+                    };
+                    let currently_checked = src
+                        .lines()
+                        .nth(block_idx)
+                        .map(|l| {
+                            let t = l.trim_start();
+                            t.starts_with("- [x] ")
+                                || t.starts_with("- [X] ")
+                                || t.starts_with("[x] ")
+                                || t.starts_with("[X] ")
+                        })
+                        .unwrap_or(false);
+                    let updated = update_note_markdown_block(
+                        src,
+                        block_idx,
+                        None,
+                        None,
+                        Some(Some(!currently_checked)),
+                    );
+                    if is_enhanced {
+                        m.enhanced_notes = updated.clone();
+                        self.store.update_meeting_enhanced_notes(meeting_id, &updated);
+                        if self.active_meeting_id == Some(meeting_id) {
+                            self.enhanced_doc = NoteDoc::from_enhanced_markdown(&updated);
+                        }
+                    } else {
+                        m.raw_notes = updated.clone();
+                        self.store.update_meeting_raw_notes(meeting_id, &updated);
+                        if self.active_meeting_id == Some(meeting_id) {
+                            self.note_doc = NoteDoc::from_markdown(&updated);
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub fn toggle_transcript(&mut self, cx: &mut Context<Self>) {
@@ -3149,6 +3574,9 @@ impl RootView {
         if self.focus_target == FocusTarget::Title {
             self.commit_placeholder_title_if_empty();
         }
+        // Clicking the event title before `@[date]` exits trailing-text mode
+        self.event_edit_stage = 0;
+        self.event_edit_block = None;
         self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
         self.close_menu(cx);
@@ -4410,6 +4838,43 @@ impl RootView {
             return;
         }
 
+        if self.settings_modal_open {
+            if key == "escape" {
+                self.close_settings(cx);
+            }
+            return;
+        }
+
+        if self.event_modal.is_some() {
+            match key {
+                "escape" => {
+                    self.event_edit_stage = 0;
+                    self.event_edit_block = None;
+                    self.close_event_modal(cx);
+                }
+                "enter" | "tab" => self.save_event_modal(cx),
+                "backspace" => {
+                    if let Some(m) = self.event_modal.as_mut() {
+                        m.title.pop();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if !mods.control && !mods.platform && !mods.alt {
+                        if let Some(ch) = key_char {
+                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                if let Some(m) = self.event_modal.as_mut() {
+                                    m.title.push_str(ch);
+                                }
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         if self.delete_modal.is_some() {
             match key {
                 "escape" => self.close_delete_modal(cx),
@@ -4920,6 +5385,71 @@ impl RootView {
                 let typed_slash = key_char == Some("/");
                 let col_before = self.note_doc.cursor_col;
                 let block_before = self.note_doc.cursor_block;
+
+                // Inline Event block flow:
+                // - Stage 0 (before `@date`): typing edits event title; 1st Enter / Tab opens date popover
+                // - Stage 1 (popover open): 2nd Enter / Tab saves & moves cursor AFTER `@date` on same line (Stage 2)
+                // - Stage 2 (after `@date` on same line): typing edits `trailing_text` (NOT event title);
+                //   3rd Enter moves to the next line.
+                let on_event_block = matches!(
+                    self.note_doc.blocks.get(block_before).map(|b| &b.kind),
+                    Some(super::note_editor::BlockKind::Event { .. })
+                );
+                if on_event_block {
+                    let stage = if self.event_edit_block == Some(block_before) {
+                        self.event_edit_stage
+                    } else {
+                        0
+                    };
+                    if stage == 0 && (key == "enter" || key == "tab") {
+                        self.event_edit_block = Some(block_before);
+                        self.event_edit_stage = 1;
+                        self.open_event_modal_for_current_note_block(block_before, false, cx);
+                        return;
+                    } else if stage == 2 {
+                        if key == "enter" {
+                            self.event_edit_stage = 0;
+                            self.event_edit_block = None;
+                            // Fall through to `note_doc.enter()` to start next line
+                        } else if key == "tab" {
+                            return;
+                        } else if key == "backspace" {
+                            if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
+                                if b.trailing_text.pop().is_some() {
+                                    self.save_active_notes();
+                                } else {
+                                    // Empty trailing text -> step back before `@date`
+                                    self.event_edit_stage = 0;
+                                    self.event_edit_block = None;
+                                }
+                            }
+                            self.reset_caret_blink();
+                            cx.notify();
+                            return;
+                        } else if key == "left" || key == "home" {
+                            self.event_edit_stage = 0;
+                            self.event_edit_block = None;
+                            self.reset_caret_blink();
+                            cx.notify();
+                            return;
+                        } else if !mods.control && !mods.platform && !mods.alt {
+                            if let Some(ch) = key_char {
+                                if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                    if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
+                                        b.trailing_text.push_str(ch);
+                                    }
+                                    self.save_active_notes();
+                                    self.reset_caret_blink();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if self.event_edit_block.is_some() {
+                    self.event_edit_stage = 0;
+                    self.event_edit_block = None;
+                }
 
                 let changed = match key {
                     "tab" => self.note_doc.indent_current(mods.shift),
@@ -6226,6 +6756,9 @@ impl RootView {
                                             self.block_text_bounds.clone(),
                                             self.slash_menu.as_ref(),
                                             &self.transcript_search_query,
+                                            (self.event_edit_stage == 2)
+                                                .then_some(self.event_edit_block)
+                                                .flatten(),
                                         ),
                                         NoteViewMode::Enhanced => render_enhanced_view(
                                             t,
@@ -6806,6 +7339,25 @@ impl Render for RootView {
             self.animate_fade("folder-picker-fade", fp_target, cx);
         }
 
+        let target_rem = px(16.0 * self.ui_scale);
+        if (window.rem_size().as_f32() - target_rem.as_f32()).abs() > 0.01 {
+            window.set_rem_size(target_rem);
+        }
+
+        let sm_target = if self.settings_modal_open { 1.0 } else { 0.0 };
+        let cur_sm_target = self
+            .fade_targets
+            .get("settings-modal-fade")
+            .copied()
+            .unwrap_or_else(|| self.fade("settings-modal-fade"));
+        if (cur_sm_target - sm_target).abs() > 0.001 {
+            self.fades
+                .entry("settings-modal-fade".to_string())
+                .or_insert(if sm_target > 0.5 { 0.0 } else { 1.0 });
+            self.animate_fade("settings-modal-fade", sm_target, cx);
+        }
+        let settings_modal_progress = self.fade("settings-modal-fade");
+
         let rm_target = if self.audio_settings_open { 1.0 } else { 0.0 };
         let cur_rm_target = self
             .fade_targets
@@ -6847,16 +7399,96 @@ impl Render for RootView {
             self.animate_fade("tr-diarize-vis", diarize_vis_target, cx);
         }
 
-        let main_content: AnyElement = match active_target {
-            Some(TabTarget::Home) | None => render_collection_page(
-                &t,
-                root.clone(),
-                CollectionKind::Home,
+        let on_home = matches!(active_target, Some(TabTarget::Home) | None);
+        if !on_home {
+            // Mark events cache dirty so returning to Home picks up any edits made in notes/folders/spaces,
+            // and reset all Home hover fades so nothing stays stuck hovered on return.
+            self.home_events_dirty = true;
+            let is_home_hover = |k: &String| {
+                k.starts_with("home-evt-row-")
+                    || k.starts_with("home-wk-day-")
+                    || k == "home-wk-prev"
+                    || k == "home-wk-next"
+                    || k == "home-cal-today"
+                    || k == "home-cal-new"
+                    || k == "home-cal-empty-add"
+            };
+            self.fades.retain(|k, _| !is_home_hover(k));
+            self.fade_targets.retain(|k, _| !is_home_hover(k));
+        }
+
+        if (on_home || self.event_modal.is_some()) && self.home_events_dirty {
+            let (scheduled, _todos) = collect_home_items(
                 &self.meetings,
-                &self.page_scroll,
-                0.0,
-                &self.fades,
-            ),
+                &self.standalone_events,
+                &self.spaces,
+                &self.folders,
+            );
+            self.home_scheduled_cache = scheduled;
+            self.home_events_dirty = false;
+        }
+
+        if on_home {
+            let today_target = if self.home_calendar_date != chrono::Local::now().date_naive() {
+                1.0
+            } else {
+                0.0
+            };
+            let cur_today_target = self
+                .fade_targets
+                .get("home-today-vis")
+                .copied()
+                .unwrap_or_else(|| self.fade("home-today-vis"));
+            if (cur_today_target - today_target).abs() > 0.001 {
+                self.fades
+                    .entry("home-today-vis".to_string())
+                    .or_insert(if today_target > 0.5 { 0.0 } else { 1.0 });
+                self.animate_fade("home-today-vis", today_target, cx);
+            }
+
+            let target_ev_h = compute_home_events_height(
+                self.home_calendar_date,
+                &self.home_scheduled_cache,
+            );
+            if !self.fades.contains_key("home-ev-h") {
+                self.fades.insert("home-ev-h".to_string(), target_ev_h);
+            } else {
+                let cur_target = self
+                    .fade_targets
+                    .get("home-ev-h")
+                    .copied()
+                    .unwrap_or_else(|| self.fades.get("home-ev-h").copied().unwrap_or(target_ev_h));
+                if (cur_target - target_ev_h).abs() > 0.5 {
+                    self.animate_fade("home-ev-h", target_ev_h, cx);
+                }
+            }
+        }
+
+        let main_content: AnyElement = match active_target {
+            Some(TabTarget::Home) | None => {
+                let coming_up = render_home_coming_up(
+                    &t,
+                    root.clone(),
+                    self.home_calendar_date,
+                    self.home_week_prev_start,
+                    self.home_week_slide_dir,
+                    &self.home_scheduled_cache,
+                    &self.fades,
+                );
+                render_collection_page(
+                    &t,
+                    root.clone(),
+                    CollectionKind::Home {
+                        header: Some(coming_up),
+                        spaces: &self.spaces,
+                        folders: &self.folders,
+                    },
+                    &self.meetings,
+                    &self.page_scroll,
+                    0.0,
+                    &self.fades,
+                )
+            }
             Some(TabTarget::Models) => render_models_page(
                 &t,
                 root.clone(),
@@ -6906,7 +7538,11 @@ impl Render for RootView {
                     render_collection_page(
                         &t,
                         root.clone(),
-                        CollectionKind::Home,
+                        CollectionKind::Home {
+                            header: None,
+                            spaces: &self.spaces,
+                            folders: &self.folders,
+                        },
                         &self.meetings,
                         &self.page_scroll,
                         0.0,
@@ -6941,7 +7577,11 @@ impl Render for RootView {
                     render_collection_page(
                         &t,
                         root.clone(),
-                        CollectionKind::Home,
+                        CollectionKind::Home {
+                            header: None,
+                            spaces: &self.spaces,
+                            folders: &self.folders,
+                        },
                         &self.meetings,
                         &self.page_scroll,
                         0.0,
@@ -6956,7 +7596,11 @@ impl Render for RootView {
                     render_collection_page(
                         &t,
                         root.clone(),
-                        CollectionKind::Home,
+                        CollectionKind::Home {
+                            header: None,
+                            spaces: &self.spaces,
+                            folders: &self.folders,
+                        },
                         &self.meetings,
                         &self.page_scroll,
                         0.0,
@@ -7280,6 +7924,24 @@ impl Render for RootView {
                     &t,
                     root.clone(),
                     modal,
+                    &self.fades,
+                ))
+            })
+            .when_some(self.event_modal.as_ref(), |el, modal| {
+                el.child(render_event_popover(
+                    &t,
+                    root.clone(),
+                    modal,
+                    window,
+                ))
+            })
+            .when(self.settings_modal_open || settings_modal_progress > 0.01, |el| {
+                el.child(render_settings_modal(
+                    &t,
+                    root.clone(),
+                    theme::mode(cx),
+                    self.ui_scale,
+                    settings_modal_progress,
                     &self.fades,
                 ))
             })

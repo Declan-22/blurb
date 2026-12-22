@@ -73,13 +73,12 @@ fn quarter_circle_to(
 
 /// `left_curve_k` in `[0.0, 1.0]` smoothly morphs the bottom-left convex corner:
 /// `1.0` = full convex curve, `0.0` = straight vertical edge flush with the sidebar border.
-fn folder_tab_shape(bg: u32, left_curve_k: f32) -> impl gpui::IntoElement {
+fn folder_tab_shape(bg: u32, left_curve_k: f32, curve_px: f32) -> impl gpui::IntoElement {
     let k = left_curve_k.clamp(0.0, 1.0);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let scale = window.rem_size().as_f32() / 16.0;
-            let curve = gpui::px(FOLDER_RADIUS * scale);
+            let curve = gpui::px(curve_px);
             let left_curve = curve * k;
             let (top, bottom) = (bounds.top(), bounds.bottom());
             let (left, right) = (bounds.left(), bounds.right());
@@ -130,8 +129,8 @@ fn folder_tab_shape(bg: u32, left_curve_k: f32) -> impl gpui::IntoElement {
     .absolute()
     .top_0()
     .bottom_0()
-    .left(rem(-FOLDER_RADIUS))
-    .right(rem(-FOLDER_RADIUS))
+    .left(px(-curve_px))
+    .right(px(-curve_px))
 }
 
 fn folder_tab_outline(
@@ -139,13 +138,13 @@ fn folder_tab_outline(
     draw_left: bool,
     open_bottom: bool,
     left_curve_k: f32,
+    curve_px: f32,
 ) -> impl gpui::IntoElement {
     let k = left_curve_k.clamp(0.0, 1.0);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let scale = window.rem_size().as_f32() / 16.0;
-            let curve = gpui::px(FOLDER_RADIUS * scale);
+            let curve = gpui::px(curve_px);
             let left_curve = curve * k;
             let (top, bottom) = (bounds.top(), bounds.bottom());
             let (left, right) = (bounds.left(), bounds.right());
@@ -210,8 +209,8 @@ fn folder_tab_outline(
     .absolute()
     .top_0()
     .bottom_0()
-    .left(rem(-FOLDER_RADIUS))
-    .right(rem(-FOLDER_RADIUS))
+    .left(px(-curve_px))
+    .right(px(-curve_px))
 }
 
 // ---------- Top bar ----------
@@ -805,6 +804,8 @@ impl gpui::RenderOnce for TabBar {
                 0.0
             }
         };
+        let ui_scale = window.rem_size().as_f32() / 16.0;
+        let curve_px = (FOLDER_RADIUS * ui_scale).round();
         let vp_width_ref = tab_viewport_width.clone();
 
         div()
@@ -958,6 +959,7 @@ impl gpui::RenderOnce for TabBar {
                                     .h(rem(TOP_BAR_HEIGHT - 6.))
                                     .mt(rem(6.))
                                     .mb(px(0.))
+                                    .when(i > 0, |el| el.ml(px(-1.)))
                                     .min_w(rem(84.))
                                     .max_w(rem(TAB_MAX_WIDTH))
                                     .flex_shrink_0()
@@ -996,7 +998,7 @@ impl gpui::RenderOnce for TabBar {
                                         }
                                     })
                                     .child(
-                                        deferred(folder_tab_shape(tab_bg, 1.0))
+                                        deferred(folder_tab_shape(tab_bg, 1.0, curve_px))
                                             .with_priority(base_z),
                                     )
                                     .child(
@@ -1005,6 +1007,7 @@ impl gpui::RenderOnce for TabBar {
                                             true,
                                             is_active,
                                             1.0,
+                                            curve_px,
                                         ))
                                         .with_priority(base_z + 1),
                                     )

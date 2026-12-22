@@ -92,6 +92,17 @@ pub struct TranscriptSegment {
     pub text: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct StandaloneEventRecord {
+    pub id: i64,
+    pub title: String,
+    /// Canonical `EventSchedule::to_tag_string()` (or empty string if undated todo).
+    pub schedule_tag: String,
+    pub checkable: bool,
+    pub checked: bool,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TabTarget {
     Home,
@@ -211,6 +222,14 @@ impl Store {
                  kind     TEXT NOT NULL,
                  ref_id   INTEGER NOT NULL DEFAULT 0,
                  pinned   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS standalone_events (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 title        TEXT NOT NULL,
+                 schedule_tag TEXT NOT NULL DEFAULT '',
+                 checkable    INTEGER NOT NULL DEFAULT 0,
+                 checked      INTEGER NOT NULL DEFAULT 0,
+                 created_at   INTEGER NOT NULL DEFAULT 0
              );",
         )
         .expect("init komma db");
@@ -888,6 +907,79 @@ impl Store {
                 if tab.pinned { 1i64 } else { 0i64 },
             ]);
         }
+    }
+
+    pub fn list_standalone_events(&self) -> Vec<StandaloneEventRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, title, schedule_tag, checkable, checked, created_at
+             FROM standalone_events
+             ORDER BY created_at DESC, id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(StandaloneEventRecord {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                schedule_tag: r.get(2)?,
+                checkable: r.get::<_, i64>(3)? != 0,
+                checked: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn create_standalone_event(
+        &self,
+        title: &str,
+        schedule_tag: &str,
+        checkable: bool,
+        checked: bool,
+    ) -> i64 {
+        let now = Local::now().timestamp();
+        let _ = self.conn.execute(
+            "INSERT INTO standalone_events (title, schedule_tag, checkable, checked, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                title,
+                schedule_tag,
+                if checkable { 1i64 } else { 0i64 },
+                if checked { 1i64 } else { 0i64 },
+                now
+            ],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_standalone_event(
+        &self,
+        id: i64,
+        title: &str,
+        schedule_tag: &str,
+        checkable: bool,
+        checked: bool,
+    ) {
+        let _ = self.conn.execute(
+            "UPDATE standalone_events
+             SET title = ?1, schedule_tag = ?2, checkable = ?3, checked = ?4
+             WHERE id = ?5",
+            rusqlite::params![
+                title,
+                schedule_tag,
+                if checkable { 1i64 } else { 0i64 },
+                if checked { 1i64 } else { 0i64 },
+                id
+            ],
+        );
+    }
+
+    pub fn delete_standalone_event(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM standalone_events WHERE id = ?1", [id]);
     }
 }
 

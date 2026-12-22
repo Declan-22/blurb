@@ -221,7 +221,7 @@ impl EnhanceSession {
                 return;
             }
 
-            let cleaned = clean_model_output(&full_text, &meeting_title);
+            let cleaned = clean_model_output(&full_text, &meeting_title, created_at);
             push(EnhanceEvent::Finished(cleaned));
         });
 
@@ -514,8 +514,15 @@ fn normalize_heading_key(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn clean_model_output(raw: &str, meeting_title: &str) -> String {
-    normalize_enhanced_markdown(raw, meeting_title)
+fn clean_model_output(raw: &str, meeting_title: &str, created_at: i64) -> String {
+    use chrono::{Local, TimeZone};
+    let normalized = normalize_enhanced_markdown(raw, meeting_title);
+    let ref_date = Local
+        .timestamp_opt(created_at, 0)
+        .single()
+        .unwrap_or_else(Local::now)
+        .date_naive();
+    crate::events::annotate_enhanced_markdown_dates(&normalized, ref_date)
 }
 
 /// Format a millisecond offset as `MM:SS`.
@@ -530,7 +537,8 @@ pub const KOMMA_SYSTEM_PROMPT: &str = "\
 You turn spoken transcripts and optional rough notes into clean, well-structured Markdown notes.\n\
 - Headings: Use `## Heading` for major topics and `### Subheading` when a section has multiple distinct subtopics. Never use `# ` or predetermined boilerplate headers—derive every heading purely from the content (plus any headings from the rough notes).\n\
 - Bullets: Write complete, readable 1-2 sentence `- ` bullets that preserve concrete examples, analogies, names, numbers, dates, and decisions. Use `  - ` (max 1 level of nesting) only for supporting details or expanding a user's rough note.\n\
-- Checklists: Use `- [ ] Task` strictly inside `## Action Items` or `## Next Steps` when real tasks or commitments exist (prefix with `**Owner:**` when known, e.g. `**Me:**` or `**Jake:**`). Omit action sections entirely if no tasks were mentioned.\n\
+- Checklists: Use `- [ ] Task` strictly inside `## Action Items` or `## Next Steps` when real tasks or commitments exist (prefix with `**Owner:**` when known, e.g. `**Me:**` or `**Jake:**`). If a task has an explicit due date or time, append `@{YYYY-MM-DD}` or `@{YYYY-MM-DD HH:MM-HH:MM}` (or `@{YYYY-MM-DD..YYYY-MM-DD}` for a range). Omit action sections entirely if no tasks were mentioned.\n\
+- Events: When the transcript mentions a concrete scheduled meeting, exam, appointment, launch window, or calendar event with a resolved date, emit an `@event [YYYY-MM-DD]` or `@event [YYYY-MM-DD HH:MM-HH:MM]` (or `@event [YYYY-MM-DD..YYYY-MM-DD]`) line followed by a short title (e.g. `@event [2026-12-24 14:00-15:00] Design review with Alex`).\n\
 - Emphasis: Use `**bold**` selectively for short lead-ins (`**Grading Criteria:**`), task owners, and key terms—never bold whole sentences.\n\
 - Style: Write strictly in 3rd-person or impersonal note style (never use `I`, `me`, `my`, `we`, `us`, `our`, `you`, `your` in note prose). Never include verbatim speech quotes or Markdown tables.\n\
 - Dates & Noise: Resolve explicit relative dates using the provided recording Date (e.g. \"Thursday, Dec 17\") without inventing unstated dates. Strip filler words, false starts, and banter, and keep only final decisions when speakers self-correct.";

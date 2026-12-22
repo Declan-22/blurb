@@ -71,7 +71,11 @@ fn format_meeting_time(timestamp_secs: i64) -> String {
 }
 
 pub enum CollectionKind<'a> {
-    Home,
+    Home {
+        header: Option<AnyElement>,
+        spaces: &'a [SpaceRecord],
+        folders: &'a [FolderRecord],
+    },
     Space(&'a SpaceRecord, usize),
     Folder(&'a FolderRecord, &'a str),
 }
@@ -103,9 +107,20 @@ pub fn render_collection_page(
         .flex()
         .flex_col();
 
+    let is_home = matches!(kind, CollectionKind::Home { .. });
+    let (home_spaces, home_folders): (&[SpaceRecord], &[FolderRecord]) = match &kind {
+        CollectionKind::Home {
+            spaces, folders, ..
+        } => (spaces, folders),
+        _ => (&[], &[]),
+    };
     match kind {
-        CollectionKind::Home => {
-            // Home has NO header, NO icon, NO subtitle — literally just the compact notes list.
+        CollectionKind::Home {
+            header: coming_up, ..
+        } => {
+            if let Some(el) = coming_up {
+                inner = inner.child(el);
+            }
         }
         CollectionKind::Folder(fl, _space_name) => {
             let tag = t.tag_color(fl.color);
@@ -308,12 +323,13 @@ pub fn render_collection_page(
         }
     }
 
-    let allow_row_delete = !matches!(kind, CollectionKind::Home);
+    let allow_row_delete = !is_home;
 
-    // Compact grouped notes list
+    // Compact grouped notes list (on Home, inset by 18px + inner 8px = 26px to align with "Upcoming" header)
     let list = div()
         .mt(rem(12.))
         .w_full()
+        .when(is_home, |el| el.px(rem(18.)))
         .flex()
         .flex_col()
         .gap(rem(14.))
@@ -366,6 +382,20 @@ pub fn render_collection_page(
                         fades.get(&row_del_key).copied().unwrap_or(0.0)
                     } else {
                         0.0
+                    };
+                    let note_badge: Option<(&'static [u8], u32)> = if is_home {
+                        if let Some(fl) = m
+                            .folder_id
+                            .and_then(|fid| home_folders.iter().find(|f| f.id == fid))
+                        {
+                            Some((icon_by_name(&fl.icon), t_copy.tag_color(fl.color).fg))
+                        } else if let Some(sp) = home_spaces.iter().find(|s| s.id == m.space_id) {
+                            Some((icon_by_name(&sp.icon), t_copy.tag_color(sp.color).fg))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     };
 
                     div()
@@ -462,10 +492,27 @@ pub fn render_collection_page(
                                 .child(
                                     div()
                                         .opacity((1.0 - row_fade).clamp(0.0, 1.0))
-                                        .font_family(FONT_UI)
-                                        .text_size(rem(12.))
-                                        .text_color(rgba(t_copy.text_muted))
-                                        .child(time_str),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(6.))
+                                        .when_some(note_badge, |el, (ic, col)| {
+                                            el.child(
+                                                svg()
+                                                    .data(ic)
+                                                    .w(rem(13.))
+                                                    .h(rem(13.))
+                                                    .flex_shrink_0()
+                                                    .text_color(rgba(col)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(rem(12.))
+                                                .text_color(rgba(t_copy.text_muted))
+                                                .child(time_str),
+                                        ),
                                 )
                                 .when(allow_row_delete && row_fade > 0.01, |el| {
                                     let root_h = root.clone();

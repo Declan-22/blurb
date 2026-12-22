@@ -1,13 +1,16 @@
 pub mod actions;
+pub mod calendar_ui;
 pub mod chrome;
 pub mod context_menu;
 pub mod dropdown;
+pub mod event_popover;
 pub mod math_render;
 pub mod menu;
 pub mod modals;
 pub mod note_editor;
 pub mod pages;
 pub mod root;
+pub mod settings_modal;
 pub mod sidebar;
 pub mod speakers_page;
 pub mod tooltip;

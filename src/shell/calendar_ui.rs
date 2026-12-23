@@ -1452,9 +1452,16 @@ pub fn render_event_modal(
     deferred(
         div()
             .id("event-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(with_alpha(0x000000ff, 0.36 * p)))
+            .bg(rgba(with_alpha(
+                0x000000ff,
+                (if t.is_dark() { 0.22 } else { 0.12 }) * p,
+            )))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -1467,7 +1474,7 @@ pub fn render_event_modal(
                     .id("event-modal-card")
                     .w(rem(660.))
                     .rounded(rem(16.))
-                    .bg(rgba(t.bg_elevated))
+                    .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_color))
                     .opacity(p)

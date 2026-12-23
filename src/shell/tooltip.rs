@@ -4,7 +4,7 @@
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, FontWeight, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style, Window, deferred,
-    div, point, prelude::*, px, rgba,
+    div, point, prelude::*, px, rgba, svg,
 };
 
 use crate::theme::{Theme, rem};
@@ -61,6 +61,86 @@ pub fn render_anchored_tooltip(
                     .child(key),
             )
         })
+        .into_any_element();
+
+    deferred(AdaptiveTooltip { pill })
+        .with_priority(1100)
+        .into_any_element()
+}
+
+/// Compact two-line tooltip with a centered secondary badge line (`icon + text`) below the primary label.
+pub fn render_anchored_tooltip_with_badge(
+    label: &'static str,
+    badge_icon: &'static [u8],
+    badge_label: &'static str,
+    badge_icon_color: u32,
+    progress: f32,
+    t: &Theme,
+) -> AnyElement {
+    let bg = if t.is_dark() { t.bg_hover } else { t.bg_elevated };
+    let pill = div()
+        .opacity(progress.clamp(0.0, 1.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(rem(2.))
+        .px(rem(10.))
+        .py(rem(5.))
+        .rounded(rem(8.))
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgba(crate::theme::with_alpha(t.border_color, 0.85)))
+        .shadow(vec![gpui::BoxShadow {
+            color: rgba(crate::theme::with_alpha(
+                0x000000ff,
+                if t.is_dark() { 0.14 } else { 0.05 },
+            ))
+            .into(),
+            offset: gpui::Point {
+                x: px(0.),
+                y: px(1.),
+            },
+            blur_radius: px(3.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+        .child(
+            div()
+                .font_family(crate::theme::FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rem(12.5))
+                .line_height(rem(16.))
+                .text_color(rgba(t.text_primary))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(rem(4.))
+                .child(
+                    svg()
+                        .data(badge_icon)
+                        .mt(px(1.))
+                        .w(rem(10.))
+                        .h(rem(10.))
+                        .flex_shrink_0()
+                        .text_color(rgba(badge_icon_color)),
+                )
+                .child(
+                    div()
+                        .font_family(crate::theme::FONT_UI)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(rem(11.5))
+                        .line_height(rem(14.))
+                        .text_color(rgba(t.text_secondary))
+                        .whitespace_nowrap()
+                        .child(badge_label),
+                ),
+        )
         .into_any_element();
 
     deferred(AdaptiveTooltip { pill })

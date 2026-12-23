@@ -19,7 +19,11 @@ use crate::events::{
     EventSchedule, format_checklist_markdown, format_event_markdown, parse_event_line,
     strip_trailing_schedule,
 };
-use crate::icons::{ICON_SLASH_BULLET, ICON_SLASH_CHECKLIST, ICON_SLASH_HEADING};
+use crate::icons::{
+    ICON_SLASH_BULLET, ICON_SLASH_CHECKLIST, ICON_SLASH_HEADING, ICON_SPEAKERS,
+    speaker_icon_by_name,
+};
+use crate::persist::SpeakerProfileRecord;
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 const EVENT_CALENDAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -44,6 +48,7 @@ pub enum SlashCommand {
     BulletList,
     Checkbox,
     Event,
+    Speaker,
 }
 
 impl SlashCommand {
@@ -54,6 +59,7 @@ impl SlashCommand {
             Self::BulletList => "Bullet List",
             Self::Checkbox => "Checkbox",
             Self::Event => "Event",
+            Self::Speaker => "Speaker",
         }
     }
 
@@ -63,6 +69,7 @@ impl SlashCommand {
             Self::BulletList => ICON_SLASH_BULLET,
             Self::Checkbox => ICON_SLASH_CHECKLIST,
             Self::Event => EVENT_CALENDAR_SVG,
+            Self::Speaker => ICON_SPEAKERS,
         }
     }
 
@@ -74,6 +81,7 @@ impl SlashCommand {
             Self::BulletList,
             Self::Checkbox,
             Self::Event,
+            Self::Speaker,
         ];
         if q.is_empty() {
             return all.to_vec();
@@ -84,6 +92,8 @@ impl SlashCommand {
                     || (*cmd == Self::Heading && q == "h1")
                     || (*cmd == Self::Heading2 && q == "h2")
                     || (*cmd == Self::Event && (q.starts_with("cal") || q.starts_with("date")))
+                    || (*cmd == Self::Speaker
+                        && (q.starts_with("sp") || q.starts_with("person") || q.starts_with('@')))
             })
             .collect()
     }
@@ -93,6 +103,13 @@ impl SlashCommand {
 pub struct SlashMenuState {
     pub block_idx: usize,
     pub slash_col: usize,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeakerPickerState {
+    pub block_idx: usize,
+    pub col: usize,
     pub selected: usize,
 }
 
@@ -473,11 +490,32 @@ impl NoteDoc {
 
     pub fn selected_text(&self) -> Option<String> {
         let ((sb, sc), (eb, ec)) = self.selection_range()?;
+        let format_event_suffix = |b: &NoteBlock| -> String {
+            if !matches!(b.kind, BlockKind::Event { .. }) {
+                return String::new();
+            }
+            let mut s = String::new();
+            if let Some(sched) = b.schedule.as_ref() {
+                let today = chrono::Local::now().date_naive();
+                s.push_str(" @");
+                s.push_str(&sched.format_chip(today));
+            }
+            if !b.trailing_text.is_empty() {
+                s.push(' ');
+                s.push_str(&b.trailing_text);
+            }
+            s
+        };
         if sb == eb {
             let b = self.blocks.get(sb)?;
+            let char_len = b.text.chars().count();
             let s = Self::byte_index_at(&b.text, sc);
             let e = Self::byte_index_at(&b.text, ec);
-            return Some(b.text[s..e].to_string());
+            let mut out = b.text[s..e].to_string();
+            if ec >= char_len {
+                out.push_str(&format_event_suffix(b));
+            }
+            return Some(out);
         }
         let mut parts = Vec::new();
         for idx in sb..=eb {
@@ -486,12 +524,21 @@ impl NoteDoc {
             };
             if idx == sb {
                 let s = Self::byte_index_at(&b.text, sc);
-                parts.push(b.text[s..].to_string());
+                let mut part = b.text[s..].to_string();
+                part.push_str(&format_event_suffix(b));
+                parts.push(part);
             } else if idx == eb {
+                let char_len = b.text.chars().count();
                 let e = Self::byte_index_at(&b.text, ec);
-                parts.push(b.text[..e].to_string());
+                let mut part = b.text[..e].to_string();
+                if ec >= char_len {
+                    part.push_str(&format_event_suffix(b));
+                }
+                parts.push(part);
             } else {
-                parts.push(b.text.clone());
+                let mut part = b.text.clone();
+                part.push_str(&format_event_suffix(b));
+                parts.push(part);
             }
         }
         Some(parts.join("\n"))
@@ -573,18 +620,19 @@ impl NoteDoc {
         let s_byte = Self::byte_index_at(&b.text, start_col);
         let e_byte = Self::byte_index_at(&b.text, end_col);
         b.text.drain(s_byte..e_byte);
-        b.kind = match cmd {
-            SlashCommand::Heading => BlockKind::Heading,
-            SlashCommand::Heading2 => BlockKind::Heading2,
-            SlashCommand::BulletList => BlockKind::Bullet,
-            SlashCommand::Checkbox => BlockKind::Checklist { checked: false },
+        match cmd {
+            SlashCommand::Heading => b.kind = BlockKind::Heading,
+            SlashCommand::Heading2 => b.kind = BlockKind::Heading2,
+            SlashCommand::BulletList => b.kind = BlockKind::Bullet,
+            SlashCommand::Checkbox => b.kind = BlockKind::Checklist { checked: false },
             SlashCommand::Event => {
                 if b.schedule.is_none() {
                     b.schedule = Some(EventSchedule::on_date(chrono::Local::now().date_naive()));
                 }
-                BlockKind::Event { checked: None }
+                b.kind = BlockKind::Event { checked: None };
             }
-        };
+            SlashCommand::Speaker => {}
+        }
         self.cursor_block = block_idx;
         self.cursor_col = start_col;
         self.anchor = None;
@@ -886,11 +934,13 @@ pub fn render_block_editor(
     t: &Theme,
     root: WeakEntity<RootView>,
     doc: &NoteDoc,
+    speakers: &[SpeakerProfileRecord],
     is_editor_focused: bool,
     caret_visible: bool,
     fades: &HashMap<String, f32>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     slash_menu: Option<&SlashMenuState>,
+    speaker_picker: Option<&SpeakerPickerState>,
     search_query: &str,
     trailing_event_block: Option<usize>,
 ) -> AnyElement {
@@ -908,24 +958,42 @@ pub fn render_block_editor(
             let sel_cols = doc.block_selection_cols(idx);
             let bounds_for_paint = block_text_bounds.clone();
             let in_trailing = trailing_event_block == Some(idx);
-            let text_inner = render_block_text(
-                &block.text,
-                &block.bold_ranges,
-                (is_active && !in_trailing).then_some(doc.cursor_col),
-                sel_cols,
-                caret_visible,
-                block.kind.heading_level(),
-                matches!(
-                    block.kind,
-                    BlockKind::Checklist { checked: true }
-                        | BlockKind::Event {
-                            checked: Some(true)
-                        }
-                ),
-                false,
-                search_query,
-                &t_copy,
+            let block_checked = matches!(
+                block.kind,
+                BlockKind::Checklist { checked: true }
+                    | BlockKind::Event {
+                        checked: Some(true)
+                    }
             );
+            let text_inner = if !is_active && sel_cols.is_none() && has_speaker_chips(&block.text) {
+                render_text_with_speaker_chips(
+                    idx,
+                    &block.text,
+                    &block.bold_ranges,
+                    block.kind.heading_level(),
+                    block_checked,
+                    false,
+                    search_query,
+                    speakers,
+                    fades,
+                    &t_copy,
+                    root.clone(),
+                )
+            } else {
+                render_block_text(
+                    &block.text,
+                    &block.bold_ranges,
+                    (is_active && !in_trailing).then_some(doc.cursor_col),
+                    sel_cols,
+                    caret_visible,
+                    block.kind.heading_level(),
+                    block_checked,
+                    false,
+                    search_query,
+                    speakers,
+                    &t_copy,
+                )
+            };
             // Record `(origin_x, top_y, bottom_y)` for pixel-accurate hit-testing even when
             // dragging into the outer margins. On Event blocks, shrink-wrap text so the inline
             // `@date` pill sits immediately after the typed event title with tight natural spacing.
@@ -1004,6 +1072,18 @@ pub fn render_block_editor(
                         &items,
                         sm.selected.min(items.len() - 1),
                     ))
+                })
+                .or_else(|| {
+                    let sp = speaker_picker.filter(|p| p.block_idx == idx)?;
+                    if speakers.is_empty() {
+                        return None;
+                    }
+                    Some(render_speaker_picker(
+                        &t_copy,
+                        root.clone(),
+                        speakers,
+                        sp.selected.min(speakers.len() - 1),
+                    ))
                 });
 
             let indent_levels = block.indent as usize;
@@ -1072,8 +1152,9 @@ pub fn render_block_editor(
                         .unwrap_or(if checked { 1.0 } else { 0.0 });
 
                     let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, hover_k);
-                    let bg_col = lerp_rgb(unchecked_bg, t_copy.text_primary, check_k);
-                    let border_col = lerp_rgb(t_copy.border_strong, t_copy.text_primary, check_k);
+                    let checked_bg = lerp_rgb(t_copy.text_secondary, t_copy.text_primary, hover_k * 0.35);
+                    let bg_col = lerp_rgb(unchecked_bg, checked_bg, check_k);
+                    let border_col = lerp_rgb(t_copy.border_strong, checked_bg, check_k);
 
                     div()
                         .id(format!("block-{idx}"))
@@ -1095,13 +1176,11 @@ pub fn render_block_editor(
                                 .mr(rem(-3.5))
                                 .w(rem(22.))
                                 .h(rem(22.))
-                                .rounded(rem(6.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                 .on_hover({
                                     let root = root.clone();
                                     let hov_key = hov_key.clone();
@@ -1128,7 +1207,7 @@ pub fn render_block_editor(
                                     div()
                                         .w(rem(15.))
                                         .h(rem(15.))
-                                        .rounded(rem(4.))
+                                        .rounded(rem(5.5))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1139,8 +1218,8 @@ pub fn render_block_editor(
                                             el.child(
                                                 svg()
                                                     .data(TODO_CHECK_SVG)
-                                                    .w(rem(11.))
-                                                    .h(rem(11.))
+                                                    .w(rem(9.5))
+                                                    .h(rem(9.5))
                                                     .opacity(check_k)
                                                     .text_color(rgba(t_copy.bg_elevated)),
                                             )
@@ -1156,7 +1235,11 @@ pub fn render_block_editor(
                         .id(format!("block-{idx}"))
                         .relative()
                         .w_full()
-                        .pl(rem(indent_px))
+                        .pl(rem(if checked.is_some() {
+                            4.0 + indent_px
+                        } else {
+                            indent_px
+                        }))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1174,23 +1257,22 @@ pub fn render_block_editor(
                             .copied()
                             .unwrap_or(if is_checked { 1.0 } else { 0.0 });
                         let unchecked_bg = lerp_rgb(t_copy.bg_sunken, t_copy.bg_active, hover_k);
-                        let bg_col = lerp_rgb(unchecked_bg, t_copy.text_primary, check_k);
-                        let border_col =
-                            lerp_rgb(t_copy.border_strong, t_copy.text_primary, check_k);
+                        let checked_bg = lerp_rgb(t_copy.text_secondary, t_copy.text_primary, hover_k * 0.35);
+                        let bg_col = lerp_rgb(unchecked_bg, checked_bg, check_k);
+                        let border_col = lerp_rgb(t_copy.border_strong, checked_bg, check_k);
                         row = row.child(
                             div()
                                 .id(format!("chk-{idx}"))
+                                .mt(rem(0.5))
                                 .ml(rem(-3.5))
-                                .mr(rem(-2.))
+                                .mr(rem(3.5))
                                 .w(rem(22.))
                                 .h(rem(22.))
-                                .rounded(rem(6.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                 .on_hover({
                                     let root = root.clone();
                                     let hov_key = hov_key.clone();
@@ -1217,7 +1299,7 @@ pub fn render_block_editor(
                                     div()
                                         .w(rem(15.))
                                         .h(rem(15.))
-                                        .rounded(rem(4.))
+                                        .rounded(rem(5.5))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1228,8 +1310,8 @@ pub fn render_block_editor(
                                             el.child(
                                                 svg()
                                                     .data(TODO_CHECK_SVG)
-                                                    .w(rem(11.))
-                                                    .h(rem(11.))
+                                                    .w(rem(9.5))
+                                                    .h(rem(9.5))
                                                     .opacity(check_k)
                                                     .text_color(rgba(t_copy.bg_elevated)),
                                             )
@@ -1250,6 +1332,7 @@ pub fn render_block_editor(
                             idx,
                             false,
                             block.schedule.as_ref(),
+                            sel_cols.is_some_and(|(_, e)| e >= block.text.chars().count()),
                             fades,
                         ))
                         // Clickable trailing area AFTER `@[date]` on the same line (not part of event title)
@@ -1306,7 +1389,7 @@ pub fn render_block_editor(
                     .on_mouse_move(on_block_move)
                     .child(
                         div()
-                            .mt(rem(8.))
+                            .mt(rem(7.))
                             .w(rem(12.))
                             .flex()
                             .items_center()
@@ -1396,6 +1479,7 @@ fn render_slash_menu(
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_between()
                     .gap(rem(8.))
                     .on_mouse_down(MouseButton::Left, {
                         let root = root.clone();
@@ -1405,25 +1489,456 @@ fn render_slash_menu(
                         }
                     })
                     .child(
-                        svg()
-                            .data(cmd.icon())
-                            .w(rem(14.))
-                            .h(rem(14.))
-                            .flex_shrink_0()
-                            .text_color(rgba(t_copy.text_secondary)),
-                    )
-                    .child(
                         div()
-                            .text_sm()
-                            .font_family(FONT_UI)
-                            .font_weight(WEIGHT_MEDIUM)
-                            .text_color(rgba(t_copy.text_primary))
-                            .child(cmd.label()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(8.))
+                            .child(
+                                svg()
+                                    .data(cmd.icon())
+                                    .w(rem(14.))
+                                    .h(rem(14.))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(t_copy.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family(FONT_UI)
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(cmd.label()),
+                            ),
                     )
+                    .when(i < 9, |el| {
+                        el.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(rem(11.))
+                                .text_color(rgba(t_copy.text_muted))
+                                .child(format!("{}", i + 1)),
+                        )
+                    })
             })),
     )
     .with_priority(980)
     .into_any_element()
+}
+
+/// Inline speaker picker dropdown shown after choosing `/speaker` in a note.
+fn render_speaker_picker(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    speakers: &[SpeakerProfileRecord],
+    selected: usize,
+) -> AnyElement {
+    let t_copy = *t;
+    deferred(
+        div()
+            .id("speaker-picker-menu")
+            .occlude()
+            .absolute()
+            .top(rem(28.))
+            .left_0()
+            .w(rem(210.))
+            .max_h(rem(220.))
+            .overflow_y_scroll()
+            .px(rem(PANEL_PADDING_X))
+            .py(rem(PANEL_PADDING_Y))
+            .gap(rem(2.))
+            .rounded(rem(10.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .shadow(vec![t.shadow_lg()])
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(speakers.iter().enumerate().map(|(i, sp)| {
+                let is_sel = i == selected;
+                let acc = t_copy.speaker_accent(sp.color_idx);
+                let sp_name = sp.name.clone();
+                let sp_icon = speaker_icon_by_name(&sp.icon);
+                div()
+                    .id(format!("speaker-pick-{}", sp.id))
+                    .h(rem(ENTRY_HEIGHT))
+                    .px(rem(6.))
+                    .rounded(rem(8.))
+                    .cursor_pointer()
+                    .bg(rgba(if is_sel { t_copy.bg_hover } else { 0x00000000 }))
+                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .on_mouse_down(MouseButton::Left, {
+                        let root = root.clone();
+                        let name = sp_name.clone();
+                        move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| r.insert_speaker_chip(&name, cx));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(8.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .w(rem(16.))
+                                    .h(rem(16.))
+                                    .rounded(rem(5.))
+                                    .bg(rgba(acc.bg))
+                                    .border_1()
+                                    .border_color(rgba(acc.border))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .data(sp_icon)
+                                            .w(rem(10.))
+                                            .h(rem(10.))
+                                            .text_color(rgba(acc.text)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family(FONT_UI)
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(sp_name),
+                            ),
+                    )
+                    .when(i < 9, |el| {
+                        el.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(rem(11.))
+                                .text_color(rgba(t_copy.text_muted))
+                                .child(format!("{}", i + 1)),
+                        )
+                    })
+            })),
+    )
+    .with_priority(980)
+    .into_any_element()
+}
+
+enum SpeakerSpan<'a> {
+    Text(&'a str, usize),
+    Speaker(&'a str, usize),
+}
+
+pub fn has_speaker_chips(text: &str) -> bool {
+    if let Some(pos) = text.find("@speaker[") {
+        let rest = &text[pos + 9..];
+        if let Some(end) = rest.find(']') {
+            return !rest[..end].trim().is_empty();
+        }
+    }
+    false
+}
+
+/// Maps a mouse click `(rel_x, rel_y)` on an inactive block rendered with inline speaker chips
+/// back to the exact character column in the raw `@speaker[Name]` markdown string.
+pub fn col_for_pos_in_speaker_chip_block(
+    window: &mut Window,
+    raw_text: &str,
+    heading_level: u8,
+    rel_x: f32,
+    rel_y: f32,
+    wrap_w: f32,
+) -> usize {
+    let spans = split_speaker_chips(raw_text);
+    let mut vis_text = String::with_capacity(raw_text.len());
+    let mut vis_to_raw: Vec<usize> = Vec::with_capacity(raw_text.len() + 1);
+    let mut raw_col = 0usize;
+
+    for span in spans {
+        match span {
+            SpeakerSpan::Text(slice, _) => {
+                for ch in slice.chars() {
+                    vis_text.push(ch);
+                    vis_to_raw.push(raw_col);
+                    raw_col += 1;
+                }
+            }
+            SpeakerSpan::Speaker(name, byte_start) => {
+                let raw_start = raw_col;
+                // Advance raw_col across `@speaker[...]` (exact token length in raw_text)
+                let rest = &raw_text[byte_start + 9..];
+                let token_bytes = 9 + rest.find(']').map(|e| e + 1).unwrap_or(0);
+                let token_chars = raw_text[byte_start..byte_start + token_bytes].chars().count();
+                let raw_end = raw_start + token_chars;
+                raw_col = raw_end;
+
+                // Visual chip approximation: ~26px chrome (padding + icon + gap) + name
+                let visual_chip = format!("   {name}  ");
+                let vlen = visual_chip.chars().count();
+                let mid = vlen / 2;
+                for (i, ch) in visual_chip.chars().enumerate() {
+                    vis_text.push(ch);
+                    vis_to_raw.push(if i < mid { raw_start } else { raw_end });
+                }
+            }
+        }
+    }
+    vis_to_raw.push(raw_col);
+
+    let vis_col = col_for_pos_in_block(window, &vis_text, heading_level, rel_x, rel_y, wrap_w);
+    vis_to_raw
+        .get(vis_col)
+        .copied()
+        .unwrap_or(raw_col)
+}
+
+fn split_speaker_chips(text: &str) -> Vec<SpeakerSpan<'_>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        if let Some(rel) = text[i..].find("@speaker[") {
+            let start = i + rel;
+            let after = start + 9;
+            if let Some(end_rel) = text[after..].find(']') {
+                let end = after + end_rel;
+                let name = text[after..end].trim();
+                if !name.is_empty() && !name.contains('[') && !name.contains('\n') {
+                    if start > i {
+                        out.push(SpeakerSpan::Text(&text[i..start], i));
+                    }
+                    out.push(SpeakerSpan::Speaker(name, start));
+                    i = end + 1;
+                    continue;
+                }
+            }
+            out.push(SpeakerSpan::Text(&text[i..after], i));
+            i = after;
+        } else {
+            out.push(SpeakerSpan::Text(&text[i..], i));
+            break;
+        }
+    }
+    out
+}
+
+fn find_speaker_chip_ranges(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        if let Some(rel) = text[i..].find("@speaker[") {
+            let start = i + rel;
+            let after = start + 9;
+            if let Some(end_rel) = text[after..].find(']') {
+                let end = after + end_rel;
+                let name = text[after..end].trim();
+                if !name.is_empty() && !name.contains('[') && !name.contains('\n') {
+                    out.push((start..end + 1, name.to_string()));
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i = after;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn render_speaker_chip(
+    name: &str,
+    block_idx: usize,
+    chip_idx: usize,
+    speakers: &[SpeakerProfileRecord],
+    fades: &HashMap<String, f32>,
+    t: &Theme,
+    root: WeakEntity<RootView>,
+) -> AnyElement {
+    let matched = speakers
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name));
+    let (base_bg, border, fg, icon) = if let Some(sp) = matched {
+        let acc = t.speaker_accent(sp.color_idx);
+        (acc.bg, acc.border, acc.text, Some(speaker_icon_by_name(&sp.icon)))
+    } else {
+        (t.bg_hover, t.border_subtle, t.text_secondary, None)
+    };
+    let hov_key = format!("spk-chip-hov-{block_idx}-{chip_idx}");
+    let hov = fades.get(&hov_key).copied().unwrap_or(0.0);
+    let bg = lerp_rgb(base_bg, t.text_primary, hov * 0.10);
+    let name_owned = name.to_string();
+    let root_h = root.clone();
+
+    div()
+        .id(format!("spk-chip-{block_idx}-{chip_idx}-{name}"))
+        .h(rem(20.))
+        .px(rem(5.5))
+        .rounded(rem(6.))
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgba(border))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(rem(4.))
+        .on_hover(move |hovered, _, cx| {
+            let _ = root_h.update(cx, |r, cx| {
+                r.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
+            });
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = root.update(cx, |r, cx| r.open_speaker_from_chip(&name_owned, cx));
+            cx.stop_propagation();
+        })
+        .when_some(icon, |el, ic| {
+            el.child(
+                svg()
+                    .data(ic)
+                    .w(rem(11.))
+                    .h(rem(11.))
+                    .flex_shrink_0()
+                    .text_color(rgba(fg)),
+            )
+        })
+        .when(icon.is_none(), |el| {
+            el.child(
+                div()
+                    .w(rem(6.))
+                    .h(rem(6.))
+                    .rounded_full()
+                    .bg(rgba(fg))
+                    .flex_shrink_0(),
+            )
+        })
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rem(12.5))
+                .line_height(rem(16.))
+                .text_color(rgba(fg))
+                .child(name.to_string()),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_with_speaker_chips(
+    block_idx: usize,
+    text: &str,
+    bold_ranges: &[std::ops::Range<usize>],
+    heading_level: u8,
+    is_checked: bool,
+    is_muted: bool,
+    search_query: &str,
+    speakers: &[SpeakerProfileRecord],
+    fades: &HashMap<String, f32>,
+    t: &Theme,
+    root: WeakEntity<RootView>,
+) -> AnyElement {
+    let (font_size_px, line_h_px, weight) = match heading_level {
+        1 => (17.5, 26.0, FontWeight::BOLD),
+        2 => (15.0, 23.0, FontWeight::SEMIBOLD),
+        _ => (14.5, 22.0, FontWeight::NORMAL),
+    };
+    let color = if is_muted || is_checked {
+        t.text_secondary
+    } else {
+        t.text_primary
+    };
+    let spans = split_speaker_chips(text);
+    let mut chip_counter = 0usize;
+
+    div()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(rem(line_h_px))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .font_family(FONT_UI)
+        .font_weight(weight)
+        .text_size(rem(font_size_px))
+        .line_height(rem(line_h_px))
+        .text_color(rgba(color))
+        .children(spans.into_iter().map(|span| match span {
+            SpeakerSpan::Speaker(name, _) => {
+                let idx = chip_counter;
+                chip_counter += 1;
+                render_speaker_chip(name, block_idx, idx, speakers, fades, t, root.clone())
+            }
+            SpeakerSpan::Text(slice, offset) => {
+                let mut local_bold: Vec<std::ops::Range<usize>> = Vec::new();
+                if heading_level == 0 {
+                    for br in bold_ranges {
+                        let s = br.start.max(offset);
+                        let e = br.end.min(offset + slice.len());
+                        if s < e {
+                            local_bold.push((s - offset)..(e - offset));
+                        }
+                    }
+                }
+                let local_search = find_ascii_ci_ranges(slice, search_query);
+                if local_bold.is_empty() && local_search.is_empty() {
+                    div().child(slice.to_string()).into_any_element()
+                } else {
+                    let mut bounds =
+                        Vec::with_capacity(local_bold.len() * 2 + local_search.len() * 2);
+                    for r in &local_bold {
+                        bounds.push(r.start);
+                        bounds.push(r.end);
+                    }
+                    for r in &local_search {
+                        bounds.push(r.start);
+                        bounds.push(r.end);
+                    }
+                    bounds.sort_unstable();
+                    bounds.dedup();
+                    let mut highlights = Vec::new();
+                    for pair in bounds.windows(2) {
+                        let (a, b) = (pair[0], pair[1]);
+                        if a >= b {
+                            continue;
+                        }
+                        let in_b = local_bold.iter().any(|r| r.start <= a && b <= r.end);
+                        let in_s = local_search.iter().any(|r| r.start <= a && b <= r.end);
+                        if in_b || in_s {
+                            highlights.push((
+                                a..b,
+                                HighlightStyle {
+                                    font_weight: if in_b {
+                                        Some(FontWeight::SEMIBOLD)
+                                    } else {
+                                        None
+                                    },
+                                    background_color: if in_s {
+                                        Some(rgba(t.selection).into())
+                                    } else {
+                                        None
+                                    },
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    StyledText::new(slice.to_string())
+                        .with_highlights(highlights)
+                        .into_any_element()
+                }
+            }
+        }))
+        .into_any_element()
 }
 
 fn find_ascii_ci_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
@@ -1460,6 +1975,7 @@ fn render_block_text(
     is_checked: bool,
     is_muted: bool,
     search_query: &str,
+    speakers: &[SpeakerProfileRecord],
     t: &Theme,
 ) -> AnyElement {
     let (font_size_px, line_h_px, caret_h_px, weight) = match heading_level {
@@ -1515,11 +2031,18 @@ fn render_block_text(
                 Vec::new()
             };
             let has_search = !search_ranges.is_empty();
+            let spk_ranges = if display_text.contains("@speaker[") {
+                find_speaker_chip_ranges(&display_text)
+            } else {
+                Vec::new()
+            };
+            let has_spk = !spk_ranges.is_empty();
 
-            let text_content: AnyElement = if valid_sel.is_some() || has_bold || has_search {
-                // Build sorted, non-overlapping highlight intervals combining bold + selection + find matches
-                let mut bounds =
-                    Vec::with_capacity(bold_ranges.len() * 2 + search_ranges.len() * 2 + 2);
+            let text_content: AnyElement = if valid_sel.is_some() || has_bold || has_search || has_spk {
+                // Build sorted, non-overlapping highlight intervals combining bold + selection + find + speaker chips
+                let mut bounds = Vec::with_capacity(
+                    bold_ranges.len() * 2 + search_ranges.len() * 2 + spk_ranges.len() * 2 + 2,
+                );
                 if has_bold {
                     for r in bold_ranges {
                         if r.start < r.end && r.end <= display_text.len() {
@@ -1530,6 +2053,14 @@ fn render_block_text(
                 }
                 if has_search {
                     for r in &search_ranges {
+                        if r.start < r.end && r.end <= display_text.len() {
+                            bounds.push(r.start);
+                            bounds.push(r.end);
+                        }
+                    }
+                }
+                if has_spk {
+                    for (r, _) in &spk_ranges {
                         if r.start < r.end && r.end <= display_text.len() {
                             bounds.push(r.start);
                             bounds.push(r.end);
@@ -1553,8 +2084,29 @@ fn render_block_text(
                     let in_sel = valid_sel.is_some_and(|(s, e)| s <= a && b <= e);
                     let in_search =
                         has_search && search_ranges.iter().any(|r| r.start <= a && b <= r.end);
-                    if in_bold || in_sel || in_search {
+                    let spk_hit = spk_ranges
+                        .iter()
+                        .find(|(r, _)| r.start <= a && b <= r.end)
+                        .map(|(_, name)| name.as_str());
+                    if in_bold || in_sel || in_search || spk_hit.is_some() {
+                        let (spk_fg, spk_bg) = if let Some(name) = spk_hit {
+                            if let Some(sp) = speakers
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(name))
+                            {
+                                let acc = t.speaker_accent(sp.color_idx);
+                                (Some(rgba(acc.text).into()), Some(rgba(acc.bg).into()))
+                            } else {
+                                (
+                                    Some(rgba(t.text_secondary).into()),
+                                    Some(rgba(t.bg_hover).into()),
+                                )
+                            }
+                        } else {
+                            (None, None)
+                        };
                         let style = HighlightStyle {
+                            color: if in_sel { None } else { spk_fg },
                             font_weight: if in_bold {
                                 Some(FontWeight::SEMIBOLD)
                             } else {
@@ -1563,7 +2115,7 @@ fn render_block_text(
                             background_color: if in_sel || in_search {
                                 Some(rgba(sel_color).into())
                             } else {
-                                None
+                                spk_bg
                             },
                             ..Default::default()
                         };
@@ -1778,6 +2330,7 @@ pub fn render_enhanced_view(
     root: WeakEntity<RootView>,
     enhanced_markdown: &str,
     enhanced_doc: &NoteDoc,
+    speakers: &[SpeakerProfileRecord],
     enhanced_from_user: &[bool],
     enhanced_grounded: &[Option<crate::enhance::GroundedQuote>],
     enhanced_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
@@ -1988,6 +2541,20 @@ pub fn render_enhanced_view(
                                 search_query,
                                 &t_copy,
                             )
+                        } else if has_speaker_chips(&b.text) && sel_cols.is_none() {
+                            render_text_with_speaker_chips(
+                                idx,
+                                &b.text,
+                                &b.bold_ranges,
+                                heading_level,
+                                is_checked,
+                                is_ai_muted,
+                                search_query,
+                                speakers,
+                                fades,
+                                &t_copy,
+                                root.clone(),
+                            )
                         } else {
                             render_block_text(
                                 &b.text,
@@ -1999,6 +2566,7 @@ pub fn render_enhanced_view(
                                 is_checked,
                                 is_ai_muted,
                                 search_query,
+                                speakers,
                                 &t_copy,
                             )
                         }
@@ -2012,6 +2580,20 @@ pub fn render_enhanced_view(
                             search_query,
                             &t_copy,
                         )
+                    } else if has_speaker_chips(&b.text) && sel_cols.is_none() {
+                        render_text_with_speaker_chips(
+                            idx,
+                            &b.text,
+                            &b.bold_ranges,
+                            heading_level,
+                            is_checked,
+                            is_ai_muted,
+                            search_query,
+                            speakers,
+                            fades,
+                            &t_copy,
+                            root.clone(),
+                        )
                     } else {
                         render_block_text(
                             &b.text,
@@ -2023,6 +2605,7 @@ pub fn render_enhanced_view(
                             is_checked,
                             is_ai_muted,
                             search_query,
+                            speakers,
                             &t_copy,
                         )
                     };
@@ -2148,13 +2731,11 @@ pub fn render_enhanced_view(
                                         .mr(rem(-4.))
                                         .w(rem(22.))
                                         .h(rem(22.))
-                                        .rounded(rem(6.))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                         .on_mouse_down(MouseButton::Left, {
                                             let root = root.clone();
                                             move |_, _, cx| {
@@ -2166,20 +2747,27 @@ pub fn render_enhanced_view(
                                         })
                                         .child(
                                             div()
-                                                .w(rem(14.))
-                                                .h(rem(14.))
-                                                .rounded(rem(4.))
+                                                .w(rem(15.))
+                                                .h(rem(15.))
+                                                .rounded(rem(5.5))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(rgba(if checked {
-                                                    t_copy.text_primary
+                                                    t_copy.text_secondary
                                                 } else {
                                                     0x00000000
                                                 }))
+                                                .hover(|s| {
+                                                    s.bg(rgba(if checked {
+                                                        t_copy.text_secondary
+                                                    } else {
+                                                        t_copy.bg_active
+                                                    }))
+                                                })
                                                 .border(px(if checked { 1.0 } else { 2.0 }))
                                                 .border_color(rgba(if checked {
-                                                    t_copy.text_primary
+                                                    t_copy.text_secondary
                                                 } else {
                                                     t_copy.border_strong
                                                 }))
@@ -2187,8 +2775,8 @@ pub fn render_enhanced_view(
                                                     el.child(
                                                         svg()
                                                             .data(TODO_CHECK_SVG)
-                                                            .w(rem(10.))
-                                                            .h(rem(10.))
+                                                            .w(rem(9.5))
+                                                            .h(rem(9.5))
                                                             .text_color(rgba(t_copy.bg_elevated)),
                                                     )
                                                 }),
@@ -2215,7 +2803,11 @@ pub fn render_enhanced_view(
                             let mut row = div()
                                 .id(format!("enh-evt-{idx}"))
                                 .relative()
-                                .pl(rem(b.indent as f32 * 20.0))
+                                .pl(rem(if checked.is_some() {
+                                    4.0 + b.indent as f32 * 20.0
+                                } else {
+                                    b.indent as f32 * 20.0
+                                }))
                                 .py(rem(2.))
                                 .pr(rem(6.))
                                 .rounded(rem(6.))
@@ -2243,16 +2835,14 @@ pub fn render_enhanced_view(
                                     div()
                                         .id(format!("enh-evt-chk-{idx}"))
                                         .ml(rem(-4.))
-                                        .mr(rem(-2.))
+                                        .mr(rem(-1.))
                                         .w(rem(22.))
                                         .h(rem(22.))
-                                        .rounded(rem(6.))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                         .on_mouse_down(MouseButton::Left, {
                                             let root = root.clone();
                                             move |_, _, cx| {
@@ -2264,20 +2854,27 @@ pub fn render_enhanced_view(
                                         })
                                         .child(
                                             div()
-                                                .w(rem(14.))
-                                                .h(rem(14.))
-                                                .rounded(rem(4.))
+                                                .w(rem(15.))
+                                                .h(rem(15.))
+                                                .rounded(rem(5.5))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(rgba(if is_checked {
-                                                    t_copy.text_primary
+                                                    t_copy.text_secondary
                                                 } else {
                                                     0x00000000
                                                 }))
+                                                .hover(|s| {
+                                                    s.bg(rgba(if is_checked {
+                                                        t_copy.text_secondary
+                                                    } else {
+                                                        t_copy.bg_active
+                                                    }))
+                                                })
                                                 .border(px(if is_checked { 1.0 } else { 2.0 }))
                                                 .border_color(rgba(if is_checked {
-                                                    t_copy.text_primary
+                                                    t_copy.text_secondary
                                                 } else {
                                                     t_copy.border_strong
                                                 }))
@@ -2285,8 +2882,8 @@ pub fn render_enhanced_view(
                                                     el.child(
                                                         svg()
                                                             .data(TODO_CHECK_SVG)
-                                                            .w(rem(10.))
-                                                            .h(rem(10.))
+                                                            .w(rem(9.5))
+                                                            .h(rem(9.5))
                                                             .text_color(rgba(t_copy.bg_elevated)),
                                                     )
                                                 }),
@@ -2301,6 +2898,7 @@ pub fn render_enhanced_view(
                                     idx,
                                     true,
                                     b.schedule.as_ref(),
+                                    sel_cols.is_some_and(|(_, e)| e >= b.text.chars().count()),
                                     fades,
                                 ))
                                 .when(!b.trailing_text.is_empty(), |el| {
@@ -2358,7 +2956,7 @@ pub fn render_enhanced_view(
                                 .gap(rem(9.))
                                 .child(
                                     div()
-                                        .mt(rem(8.))
+                                        .mt(rem(7.))
                                         .w(rem(12.))
                                         .flex()
                                         .items_center()
@@ -2447,7 +3045,7 @@ fn render_quote_popover(t: &Theme, q: &crate::enhance::GroundedQuote) -> AnyElem
             .px(rem(10.))
             .py(rem(8.))
             .rounded(rem(9.))
-            .bg(rgba(t.bg_elevated))
+            .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_strong))
             .shadow(vec![t.shadow_lg()])
@@ -2484,6 +3082,7 @@ fn render_event_chip(
     block_idx: usize,
     is_enhanced: bool,
     schedule: Option<&EventSchedule>,
+    is_selected: bool,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let today = chrono::Local::now().date_naive();
@@ -2496,8 +3095,16 @@ fn render_event_chip(
         if is_enhanced { "enh" } else { "raw" }
     );
     let hov = fades.get(&chip_key).copied().unwrap_or(0.0);
-    let bg = with_alpha(t.bg_hover, hov);
-    let fg = lerp_rgb(t.text_muted, t.text_secondary, hov);
+    let bg = if is_selected {
+        t.selection
+    } else {
+        with_alpha(t.bg_hover, hov)
+    };
+    let fg = if is_selected {
+        t.text_primary
+    } else {
+        lerp_rgb(t.text_muted, t.text_secondary, hov)
+    };
     let root_h = root.clone();
     let key_h = chip_key.clone();
 

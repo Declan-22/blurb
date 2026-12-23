@@ -29,7 +29,8 @@ use super::modals::{
     render_delete_confirm_modal, render_speaker_merge_modal,
 };
 use super::note_editor::{
-    ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, col_for_pos_in_block,
+    ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, SpeakerPickerState,
+    col_for_pos_in_block, col_for_pos_in_speaker_chip_block, has_speaker_chips,
     render_block_editor, render_enhanced_view, shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
@@ -41,7 +42,7 @@ use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
     render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
-    render_transcript_page, render_transcript_selection_pill,
+    render_transcript_jump_pill, render_transcript_page, render_transcript_selection_pill,
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
@@ -188,6 +189,7 @@ pub struct RootView {
     note_doc: NoteDoc,
     note_selecting: bool,
     slash_menu: Option<SlashMenuState>,
+    speaker_picker: Option<SpeakerPickerState>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     title_cursor: usize,
     title_anchor: Option<usize>,
@@ -235,6 +237,10 @@ pub struct RootView {
     sidebar_scroll: ScrollHandle,
     autoscroll: Option<AutoScrollState>,
     transcript_scroll_pending: bool,
+    transcript_last_scroll_y: f32,
+    /// `Some(-1)` = Jump to top, `Some(1)` = Jump to bottom, `None` = hidden.
+    transcript_jump_dir: Option<i8>,
+    transcript_jump_last_dir: i8,
     transcript_ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
     transcript_row_heights: Rc<RefCell<HashMap<i64, f32>>>,
     sticky_ts_last_idx: Cell<Option<usize>>,
@@ -278,6 +284,10 @@ pub struct RootView {
     // Settings modal & persisted UI scale
     settings_modal_open: bool,
     ui_scale: f32,
+    hide_tab_bar: bool,
+    /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
+    /// its tab without typing a title/notes or recording anything, it is auto-deleted.
+    untouched_new_meeting_id: Option<i64>,
     diarize_enabled: bool,
     open_speaker_clips_id: Option<i64>,
     last_speaker_clips_id: Option<i64>,
@@ -368,6 +378,7 @@ impl RootView {
             .and_then(|v| v.parse::<f32>().ok())
             .map(|s| s.clamp(0.85, 1.25))
             .unwrap_or(1.0);
+        let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -422,6 +433,8 @@ impl RootView {
             event_edit_block: None,
             settings_modal_open: false,
             ui_scale,
+            hide_tab_bar,
+            untouched_new_meeting_id: None,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
             toolbar_tooltip_hover: None,
@@ -437,6 +450,7 @@ impl RootView {
             note_doc: NoteDoc::from_markdown(""),
             note_selecting: false,
             slash_menu: None,
+            speaker_picker: None,
             block_text_bounds: Rc::new(RefCell::new(HashMap::new())),
             title_cursor: 0,
             title_anchor: None,
@@ -482,6 +496,9 @@ impl RootView {
             sidebar_scroll: ScrollHandle::new(),
             autoscroll: None,
             transcript_scroll_pending: false,
+            transcript_last_scroll_y: 0.0,
+            transcript_jump_dir: None,
+            transcript_jump_last_dir: 1,
             transcript_ts_marks: Rc::new(RefCell::new(HashMap::new())),
             transcript_row_heights: Rc::new(RefCell::new(HashMap::new())),
             sticky_ts_last_idx: Cell::new(None),
@@ -689,6 +706,8 @@ impl RootView {
                                 0.24
                             } else if k.starts_with("tr-chk-val-") {
                                 0.26
+                            } else if k == "tr-jump-pill" {
+                                0.28
                             } else if k == "home-wk-slide" || k == "home-ev-h" {
                                 0.30
                             } else {
@@ -697,6 +716,7 @@ impl RootView {
                             let eps = if k == "tb-folder-btn"
                                 || k == "rec-pill-exp"
                                 || k == "tab-left-fade"
+                                || k == "tr-jump-pill"
                                 || k.starts_with("vtab-exp-")
                                 || k.starts_with("tr-chk-val-")
                                 || k == "home-wk-slide"
@@ -787,12 +807,38 @@ impl RootView {
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
         if self.menu_open {
             self.menu_open = false;
-            self.active_menu = None;
             self.hovered_entry = None;
-            self.menu_animation = 0.0;
             self.clear_fades_with_prefix("menu-entry-");
             self.clear_fades_with_prefix("submenu-");
             cx.notify();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(12))
+                        .await;
+                    let mut done = false;
+                    let alive = this
+                        .update(cx, |root, cx| {
+                            if root.menu_open {
+                                done = true;
+                                return;
+                            }
+                            if root.menu_animation < 0.01 {
+                                root.menu_animation = 0.0;
+                                root.active_menu = None;
+                                done = true;
+                            } else {
+                                root.menu_animation *= 0.66;
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive || done {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
     }
 
@@ -838,11 +884,16 @@ impl RootView {
 
     pub fn total_tabs_width(&self) -> f32 {
         let map = self.tab_widths.borrow();
-        16.0 + self
-            .tabs
-            .iter()
-            .map(|t| map.get(&t.meeting_id).copied().unwrap_or(TAB_FALLBACK_WIDTH))
-            .sum::<f32>()
+        let count = self.tabs.len();
+        let overlap = if count > 1 { (count - 1) as f32 } else { 0.0 };
+        let strip_pad = (28.0 * self.ui_scale).ceil();
+        strip_pad
+            + self
+                .tabs
+                .iter()
+                .map(|t| map.get(&t.meeting_id).copied().unwrap_or(TAB_FALLBACK_WIDTH))
+                .sum::<f32>()
+            - overlap
     }
 
     fn max_tab_scroll(&self, viewport_w: f32) -> f32 {
@@ -966,11 +1017,60 @@ impl RootView {
         }
     }
 
+    /// If `leaving_mid` is a freshly created note with zero edits (no title, no notes,
+    /// no enhanced notes, no transcript, not currently recording), delete it and remove its tab.
+    fn cleanup_untouched_meeting(&mut self, leaving_mid: i64) -> bool {
+        if self.untouched_new_meeting_id != Some(leaving_mid) {
+            return false;
+        }
+        self.untouched_new_meeting_id = None;
+        if self.recording_meeting_id == Some(leaving_mid) {
+            return false;
+        }
+        let is_empty = self
+            .meetings
+            .iter()
+            .find(|m| m.id == leaving_mid)
+            .is_some_and(|m| {
+                m.title.trim().is_empty()
+                    && m.raw_notes.trim().is_empty()
+                    && m.enhanced_notes.trim().is_empty()
+                    && self.store.segments_for_meeting(leaving_mid).is_empty()
+            });
+        if !is_empty {
+            return false;
+        }
+        self.store.delete_meeting(leaving_mid);
+        self.meetings.retain(|m| m.id != leaving_mid);
+        if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == leaving_mid) {
+            self.tabs.remove(pos);
+            if self.tabs.is_empty() {
+                self.active_tab = 0;
+            } else if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if pos < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.persist_tabs();
+        }
+        true
+    }
+
     pub fn activate_tab(&mut self, tab_id: i64, cx: &mut Context<Self>) {
+        let prev_mid = if self.active_page.is_none() {
+            self.tabs.get(self.active_tab).map(|t| t.meeting_id)
+        } else {
+            None
+        };
+        if prev_mid != Some(tab_id) {
+            if let Some(pmid) = prev_mid {
+                self.cleanup_untouched_meeting(pmid);
+            }
+        }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.active_tab = idx;
             self.active_page = None;
-            self.menu_open = false;
+            self.close_menu(cx);
             self.icon_picker_open = false;
             self.sync_active_meeting();
             self.animate_center_tab(tab_id, cx);
@@ -1122,6 +1222,14 @@ impl RootView {
     }
 
     pub fn close_tab_by_id(&mut self, tab_id: i64, cx: &mut Context<Self>) {
+        if self.cleanup_untouched_meeting(tab_id) {
+            if self.tabs.is_empty() {
+                self.active_page = Some(TabTarget::Home);
+            }
+            self.sync_active_meeting();
+            cx.notify();
+            return;
+        }
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == tab_id && m.title.trim().is_empty()) {
             m.title = "Untitled meeting".into();
             self.store.update_meeting_title(tab_id, "Untitled meeting");
@@ -1429,7 +1537,14 @@ impl RootView {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if theme::mode(cx) != mode {
+        let prev = theme::mode(cx);
+        if prev != mode {
+            let from = if prev == ThemeMode::Dark { 1.0 } else { 0.0 };
+            let to = if mode == ThemeMode::Dark { 1.0 } else { 0.0 };
+            self.fades
+                .entry("settings-theme-pos".to_string())
+                .or_insert(from);
+            self.animate_fade("settings-theme-pos", to, cx);
             theme::state::set_mode(mode, cx);
             self.store.set(
                 "theme.mode",
@@ -1447,6 +1562,21 @@ impl RootView {
         self.ui_scale = clamped;
         self.store.set("ui.scale", &format!("{clamped:.2}"));
         cx.notify();
+    }
+
+    pub fn set_hide_tab_bar(&mut self, hide: bool, cx: &mut Context<Self>) {
+        if self.hide_tab_bar != hide {
+            let from = if self.hide_tab_bar { 1.0 } else { 0.0 };
+            let to = if hide { 1.0 } else { 0.0 };
+            self.fades
+                .entry("settings-hide-tabs-pos".to_string())
+                .or_insert(from);
+            self.animate_fade("settings-hide-tabs-pos", to, cx);
+            self.hide_tab_bar = hide;
+            self.store
+                .set("ui.hide_tab_bar", if hide { "1" } else { "0" });
+            cx.notify();
+        }
     }
 
     pub fn step_ui_scale(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -1511,6 +1641,16 @@ impl RootView {
     pub fn open_or_focus(&mut self, target: TabTarget, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.icon_picker_open = false;
+        let prev_mid = if self.active_page.is_none() {
+            self.tabs.get(self.active_tab).map(|t| t.meeting_id)
+        } else {
+            None
+        };
+        if let Some(pmid) = prev_mid {
+            if target != TabTarget::Meeting(pmid) {
+                self.cleanup_untouched_meeting(pmid);
+            }
+        }
         match target {
             TabTarget::Meeting(mid) => {
                 self.active_page = None;
@@ -1579,6 +1719,7 @@ impl RootView {
         );
         self.meetings = self.store.meetings();
         self.open_or_focus(TabTarget::Meeting(mid), cx);
+        self.untouched_new_meeting_id = Some(mid);
         self.focus_target = FocusTarget::Title;
         self.title_cursor = 0;
         self.title_anchor = None;
@@ -2055,11 +2196,65 @@ impl RootView {
         if let Some(sm) = self.slash_menu.take() {
             let prev = self.note_doc.to_markdown();
             if self.note_doc.apply_slash_command(sm.block_idx, sm.slash_col, cmd) {
-                self.undo_stack.push(prev);
-                self.redo_stack.clear();
-                self.save_active_notes();
+                if cmd == SlashCommand::Speaker {
+                    if !self.speakers.is_empty() {
+                        self.speaker_picker = Some(SpeakerPickerState {
+                            block_idx: sm.block_idx,
+                            col: self.note_doc.cursor_col,
+                            selected: 0,
+                        });
+                    } else {
+                        self.note_doc.insert_str("@speaker[]");
+                        if self.note_doc.cursor_col > 0 {
+                            self.note_doc.cursor_col -= 1;
+                        }
+                        self.undo_stack.push(prev);
+                        self.redo_stack.clear();
+                        self.save_active_notes();
+                    }
+                } else {
+                    self.undo_stack.push(prev);
+                    self.redo_stack.clear();
+                    self.save_active_notes();
+                }
             }
             self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn insert_speaker_chip(&mut self, name: &str, cx: &mut Context<Self>) {
+        let prev = self.note_doc.to_markdown();
+        if let Some(sp) = self.speaker_picker.take() {
+            self.note_doc.cursor_block = sp.block_idx.min(self.note_doc.blocks.len().saturating_sub(1));
+            let max_col = self.note_doc.blocks[self.note_doc.cursor_block]
+                .text
+                .chars()
+                .count();
+            self.note_doc.cursor_col = sp.col.min(max_col);
+            self.note_doc.anchor = None;
+        }
+        self.note_doc.insert_str(&format!("@speaker[{name}] "));
+        self.undo_stack.push(prev);
+        self.redo_stack.clear();
+        self.save_active_notes();
+        self.focus_target = FocusTarget::Notes;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn open_speaker_from_chip(&mut self, name: &str, cx: &mut Context<Self>) {
+        let matched_id = self
+            .speakers
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .map(|s| s.id);
+        self.open_or_focus(TabTarget::Speakers, cx);
+        if let Some(sp_id) = matched_id {
+            self.open_speaker_clips_id = Some(sp_id);
+            self.last_speaker_clips_id = Some(sp_id);
+            self.fades.insert("sp-clips-pop".to_string(), 0.0);
+            self.animate_fade("sp-clips-pop", 1.0, cx);
             cx.notify();
         }
     }
@@ -2075,6 +2270,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_rendered_chips = (self.focus_target != FocusTarget::Notes
+            || self.note_doc.cursor_block != idx)
+            && self.note_doc.block_selection_cols(idx).is_none();
         if self.focus_target == FocusTarget::Title {
             self.commit_placeholder_title_if_empty();
         }
@@ -2084,6 +2282,7 @@ impl RootView {
         self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
         self.slash_menu = None;
+        self.speaker_picker = None;
         self.close_menu(cx);
         if double_click {
             self.note_doc.select_block(idx);
@@ -2096,14 +2295,27 @@ impl RootView {
                     .get(&idx)
                     .copied()
                     .unwrap_or((click_x, click_y, 0.0, click_y));
-                col_for_pos_in_block(
-                    window,
-                    &b.text,
-                    b.kind.heading_level(),
-                    (click_x - ox).max(0.0),
-                    (click_y - oy).max(0.0),
-                    w,
-                )
+                let rel_x = (click_x - ox).max(0.0);
+                let rel_y = (click_y - oy).max(0.0);
+                if was_rendered_chips && has_speaker_chips(&b.text) {
+                    col_for_pos_in_speaker_chip_block(
+                        window,
+                        &b.text,
+                        b.kind.heading_level(),
+                        rel_x,
+                        rel_y,
+                        w,
+                    )
+                } else {
+                    col_for_pos_in_block(
+                        window,
+                        &b.text,
+                        b.kind.heading_level(),
+                        rel_x,
+                        rel_y,
+                        w,
+                    )
+                }
             } else {
                 0
             };
@@ -5340,6 +5552,59 @@ impl RootView {
                 if self.view_mode != NoteViewMode::MyNotes {
                     return;
                 }
+                // Intercept navigation & Enter/Escape while the `/speaker` picker is open.
+                if let Some(sp) = self.speaker_picker.clone() {
+                    let count = self.speakers.len();
+                    if count == 0 {
+                        self.speaker_picker = None;
+                    } else {
+                        match key {
+                            "escape" => {
+                                self.speaker_picker = None;
+                                cx.notify();
+                                return;
+                            }
+                            "up" => {
+                                if let Some(s) = self.speaker_picker.as_mut() {
+                                    s.selected = if s.selected == 0 {
+                                        count - 1
+                                    } else {
+                                        s.selected - 1
+                                    };
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "down" => {
+                                if let Some(s) = self.speaker_picker.as_mut() {
+                                    s.selected = (s.selected + 1) % count;
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "enter" | "tab" => {
+                                let name = self.speakers[sp.selected.min(count - 1)].name.clone();
+                                self.insert_speaker_chip(&name, cx);
+                                return;
+                            }
+                            k if k.len() == 1
+                                && k.as_bytes()[0].is_ascii_digit()
+                                && k != "0" =>
+                            {
+                                let idx = (k.as_bytes()[0] - b'1') as usize;
+                                if idx < count {
+                                    let name = self.speakers[idx].name.clone();
+                                    self.insert_speaker_chip(&name, cx);
+                                    return;
+                                }
+                                self.speaker_picker = None;
+                            }
+                            _ => {
+                                self.speaker_picker = None;
+                            }
+                        }
+                    }
+                }
                 // Intercept navigation & Enter/Escape while the `/` slash menu is open.
                 if let Some(sm) = self.slash_menu.clone() {
                     if let Some(query) = self.note_doc.slash_query(sm.block_idx, sm.slash_col) {
@@ -5372,6 +5637,18 @@ impl RootView {
                                 let cmd = items[sm.selected.min(items.len() - 1)];
                                 self.execute_slash_command(cmd, cx);
                                 return;
+                            }
+                            k if !items.is_empty()
+                                && !query.eq_ignore_ascii_case("h")
+                                && k.len() == 1
+                                && k.as_bytes()[0].is_ascii_digit()
+                                && k != "0" =>
+                            {
+                                let idx = (k.as_bytes()[0] - b'1') as usize;
+                                if idx < items.len() {
+                                    self.execute_slash_command(items[idx], cx);
+                                    return;
+                                }
                             }
                             _ => {}
                         }
@@ -6750,11 +7027,13 @@ impl RootView {
                                             t,
                                             root.clone(),
                                             &self.note_doc,
+                                            &self.speakers,
                                             self.focus_target == FocusTarget::Notes,
                                             self.caret_visible(),
                                             &self.fades,
                                             self.block_text_bounds.clone(),
                                             self.slash_menu.as_ref(),
+                                            self.speaker_picker.as_ref(),
                                             &self.transcript_search_query,
                                             (self.event_edit_stage == 2)
                                                 .then_some(self.event_edit_block)
@@ -6765,6 +7044,7 @@ impl RootView {
                                             root.clone(),
                                             &meeting.enhanced_notes,
                                             &self.enhanced_doc,
+                                            &self.speakers,
                                             &self.enhanced_from_user,
                                             &self.enhanced_grounded,
                                             self.enhanced_text_bounds.clone(),
@@ -6822,6 +7102,7 @@ impl RootView {
                                             self.note_col_width,
                                             pinned_ts_idx,
                                             self.transcript_scroll_pending,
+                                            self.diarize_enabled,
                                             window,
                                         ),
                                     }),
@@ -6939,8 +7220,42 @@ impl RootView {
                             ))
                         },
                     )
+                    // Floating "Jump to top" / "Jump to bottom" pill when scrolling in transcript
+                    .when(
+                        self.view_mode == NoteViewMode::Transcript
+                            && self.selected_segments.is_empty()
+                            && self.fade("tr-jump-pill") > 0.005,
+                        |el| {
+                            el.child(render_transcript_jump_pill(
+                                t,
+                                root.clone(),
+                                self.transcript_jump_last_dir < 0,
+                                self.fade("tr-jump-pill"),
+                                &self.fades,
+                            ))
+                        },
+                    )
             })
             .into_any_element()
+    }
+
+    pub fn jump_transcript_to_top(&mut self, cx: &mut Context<Self>) {
+        self.meeting_scroll.set_offset(point(px(0.), px(0.)));
+        self.transcript_last_scroll_y = 0.0;
+        self.transcript_jump_dir = None;
+        self.fades.remove("tr-jump-hov");
+        self.fade_targets.remove("tr-jump-hov");
+        cx.notify();
+    }
+
+    pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
+        self.meeting_scroll.set_offset(point(px(0.), px(-max_y)));
+        self.transcript_last_scroll_y = max_y;
+        self.transcript_jump_dir = None;
+        self.fades.remove("tr-jump-hov");
+        self.fade_targets.remove("tr-jump-hov");
+        cx.notify();
     }
 
     fn clear_tr_sel_pill_hovers(&mut self) {
@@ -7383,6 +7698,100 @@ impl Render for RootView {
         if (cur_tr_sel_target - tr_sel_target).abs() > 0.001 {
             self.animate_fade("tr-sel-pill", tr_sel_target, cx);
         }
+        // Track transcript scroll direction for "Jump to top" / "Jump to bottom" pill
+        let on_transcript = active_target.is_some_and(|t| matches!(t, TabTarget::Meeting(_)))
+            && self.view_mode == NoteViewMode::Transcript;
+        if on_transcript {
+            let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
+            let scroll_y = (-self.meeting_scroll.offset().y.as_f32()).clamp(0.0, max_y);
+            let dy = scroll_y - self.transcript_last_scroll_y;
+            self.transcript_last_scroll_y = scroll_y;
+            let prev_dir = self.transcript_jump_dir;
+            if max_y <= 140.0 || !self.selected_segments.is_empty() {
+                self.transcript_jump_dir = None;
+            } else {
+                // Only show "Jump to top" when actively scrolling UP away from the bottom,
+                // and only show "Jump to bottom" when actively scrolling DOWN away from the top.
+                if dy < -2.0 && scroll_y > 80.0 && scroll_y < max_y - 8.0 {
+                    self.transcript_jump_dir = Some(-1);
+                    self.transcript_jump_last_dir = -1;
+                } else if dy > 2.0 && scroll_y > 8.0 && scroll_y < max_y - 80.0 {
+                    self.transcript_jump_dir = Some(1);
+                    self.transcript_jump_last_dir = 1;
+                }
+                if self.transcript_jump_dir == Some(-1) && scroll_y <= 24.0 {
+                    self.transcript_jump_dir = None;
+                } else if self.transcript_jump_dir == Some(1) && scroll_y >= max_y - 24.0 {
+                    self.transcript_jump_dir = None;
+                }
+            }
+            // If flipping directly between top <-> bottom, restart pop-in from 0.0
+            if self.transcript_jump_dir.is_some() && self.transcript_jump_dir != prev_dir {
+                self.fades.insert("tr-jump-pill".to_string(), 0.0);
+                self.animate_fade("tr-jump-pill", 1.0, cx);
+            }
+        } else {
+            self.transcript_jump_dir = None;
+            let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
+            self.transcript_last_scroll_y =
+                (-self.meeting_scroll.offset().y.as_f32()).clamp(0.0, max_y);
+        }
+        let tr_jump_target = if on_transcript
+            && self.selected_segments.is_empty()
+            && self.transcript_jump_dir.is_some()
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let cur_tr_jump_target = self
+            .fade_targets
+            .get("tr-jump-pill")
+            .copied()
+            .unwrap_or_else(|| self.fade("tr-jump-pill"));
+        if (cur_tr_jump_target - tr_jump_target).abs() > 0.001 {
+            self.fades
+                .entry("tr-jump-pill".to_string())
+                .or_insert(if tr_jump_target > 0.5 { 0.0 } else { 1.0 });
+            self.animate_fade("tr-jump-pill", tr_jump_target, cx);
+        }
+
+        // Immediately clear stale `spk-chip-hov-*` fade state for any unmounted speaker chip
+        // (when leaving a note, switching to Transcript, focusing a block, or highlighting text)
+        // so hover overlays can never stick while still keeping smooth hover fades.
+        let on_note_view = active_target.is_some_and(|t| matches!(t, TabTarget::Meeting(_)))
+            && matches!(self.view_mode, NoteViewMode::MyNotes | NoteViewMode::Enhanced);
+        if !on_note_view {
+            self.clear_fades_with_prefix("spk-chip-hov-");
+        } else if self.view_mode == NoteViewMode::MyNotes {
+            let focused_blk = (self.focus_target == FocusTarget::Notes).then_some(self.note_doc.cursor_block);
+            let stale_prefixes: Vec<String> = self
+                .note_doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    focused_blk == Some(*i) || self.note_doc.block_selection_cols(*i).is_some()
+                })
+                .map(|(i, _)| format!("spk-chip-hov-{i}-"))
+                .collect();
+            for pfx in stale_prefixes {
+                self.clear_fades_with_prefix(&pfx);
+            }
+        } else if self.view_mode == NoteViewMode::Enhanced {
+            let stale_prefixes: Vec<String> = self
+                .enhanced_doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.enhanced_doc.block_selection_cols(*i).is_some())
+                .map(|(i, _)| format!("spk-chip-hov-{i}-"))
+                .collect();
+            for pfx in stale_prefixes {
+                self.clear_fades_with_prefix(&pfx);
+            }
+        }
+
         let diarize_vis_target = if active_target.is_some_and(|t| matches!(t, TabTarget::Meeting(_)))
             && self.view_mode == NoteViewMode::Transcript
         {
@@ -7842,6 +8251,7 @@ impl Render for RootView {
                 recording_id: self.recording_meeting_id,
                 sidebar_progress: self.sidebar_progress,
                 sidebar_width: animated_sidebar_w * scale,
+                hide_tab_bar: self.hide_tab_bar,
             })
             // Body: smoothly sliding left sidebar + main page/meeting canvas
             .child(
@@ -7885,7 +8295,7 @@ impl Render for RootView {
                     .child(main_content),
             )
             // Peeklet's `dropdown.rs` AppMenu overlay
-            .when(self.menu_open, |el| {
+            .when(self.menu_open || self.menu_animation > 0.01, |el| {
                 el.child(
                     deferred(AppMenu {
                         root: root.clone(),
@@ -7941,6 +8351,7 @@ impl Render for RootView {
                     root.clone(),
                     theme::mode(cx),
                     self.ui_scale,
+                    self.hide_tab_bar,
                     settings_modal_progress,
                     &self.fades,
                 ))

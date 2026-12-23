@@ -18,7 +18,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
-use super::tooltip::render_anchored_tooltip;
+use super::tooltip::{render_anchored_tooltip, render_anchored_tooltip_with_badge};
 use crate::icons::{
     ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_DIARIZE, ICON_MIC, ICON_MINIMIZE, ICON_SEARCH,
     ICON_SLIDERS, ICON_SPEAKERS, ICON_TRASH, speaker_icon_by_name,
@@ -28,6 +28,25 @@ use crate::models::{
 };
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord, TranscriptSegment};
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
+
+const EXPERIMENTAL_FLASK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none">
+		<path fill="currentColor" d="m3.88 16.5l1.58-2.08a2 2 0 0 1 1.72-.78l1.78.11a2 2 0 0 1 .43.08l4.64 1.36a2 2 0 0 0 1.26-.04l1.37-.51a2 2 0 0 1 2.46.92l1.17 2.15a2 2 0 0 1-.06 2.02l-1 1.6a2 2 0 0 1-1.7.93H6.64a2 2 0 0 1-1.81-1.16l-1.18-2.55a2 2 0 0 1 .23-2.05" opacity=".2" />
+		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8.66 2.2v5.03c0 1.24 0 1.86-.18 2.45a8 8 0 0 1-1.24 2.1l-3.11 4.5a3.82 3.82 0 0 0 3.14 6h9.46a3.82 3.82 0 0 0 3.14-6l-3.12-4.49a8 8 0 0 1-1.25-2.12c-.18-.58-.18-1.2-.18-2.45V2.21" />
+		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M5.36 14.65a6.5 6.5 0 0 1 3.76-1.08c1.87 0 4.12 1.39 5.95 1.39s2.68-.75 3.03-1.16M6.2 1.8h11.6" />
+	</g>
+</svg>"#;
+
+const JUMP_ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5.5V19m6-8s-4.419-6-6-6s-6 6-6 6" />
+</svg>"#;
+
+const JUMP_ARROW_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18.5V5m6 8s-4.419 6-6 6s-6-6-6-6" />
+</svg>"#;
 
 pub const DEFAULT_TRANSCRIPT_RAIL_WIDTH: f32 = 360.0;
 pub const MIN_TRANSCRIPT_RAIL_WIDTH: f32 = 260.0;
@@ -1812,9 +1831,11 @@ pub fn render_transcript_header_actions(
                                             .text_color(rgba(icon_c)),
                                     )
                                     .when(show_tt("tr-diarize") && dv_eased > 0.9, |tt_el| {
-                                        tt_el.child(render_anchored_tooltip(
+                                        tt_el.child(render_anchored_tooltip_with_badge(
                                             tt_label,
-                                            None,
+                                            EXPERIMENTAL_FLASK_SVG,
+                                            "Experimental",
+                                            t.accent,
                                             tooltip_progress,
                                             t,
                                         ))
@@ -2113,6 +2134,7 @@ pub fn render_transcript_page(
     col_w_rem: f32,
     pinned_ts_idx: Option<usize>,
     hidden_for_scroll: bool,
+    diarize_enabled: bool,
     window: &mut gpui::Window,
 ) -> AnyElement {
     let t_copy = *t;
@@ -2321,7 +2343,7 @@ pub fn render_transcript_page(
                 .enumerate()
                 .map(|(local_i, &(seg_idx, seg, ref ts_opt, _, est_h))| {
             let is_mic = seg.channel == SpeakerChannel::Mic;
-            let sp_acc = if !is_mic {
+            let sp_acc = if !is_mic && diarize_enabled {
                 seg.speaker_color.map(|c| t_copy.speaker_accent(c))
             } else {
                 None
@@ -2336,7 +2358,8 @@ pub fn render_transcript_page(
             let show_mic_header = is_mic && prev_seg.is_none_or(|p| p.channel != SpeakerChannel::Mic);
             let show_unknown_header = is_unknown
                 && prev_seg.is_none_or(|p| {
-                    p.channel != SpeakerChannel::Desktop || p.speaker_color.is_some()
+                    p.channel != SpeakerChannel::Desktop
+                        || (diarize_enabled && p.speaker_color.is_some())
                 });
             let show_named_header = sp_acc.is_some()
                 && !seg.speaker_label.is_empty()
@@ -2765,14 +2788,14 @@ pub fn render_transcript_selection_pill(
                 .shadow(vec![gpui::BoxShadow {
                     color: rgba(with_alpha(
                         0x000000ff,
-                        if t.is_dark() { 0.16 } else { 0.05 },
+                        if t.is_dark() { 0.10 } else { 0.035 },
                     ))
                     .into(),
                     offset: gpui::Point {
                         x: px(0.),
                         y: px(1.),
                     },
-                    blur_radius: px(3.),
+                    blur_radius: px(2.),
                     spread_radius: px(0.),
                     inset: false,
                 }])
@@ -2952,6 +2975,103 @@ pub fn render_transcript_selection_pill(
                                     clr_hov,
                                 ))),
                         ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Floating "Jump to top" / "Jump to bottom" pill that fades in when scrolling up or down
+/// inside a long transcript.
+pub fn render_transcript_jump_pill(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    to_top: bool,
+    progress: f32,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let p = progress.clamp(0.0, 1.0);
+    let hov = fades.get("tr-jump-hov").copied().unwrap_or(0.0);
+    let bg = lerp_rgb(t.bg_elevated, t.bg_canvas, hov);
+    let root_h = root.clone();
+    let root_c = root.clone();
+
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .when(to_top, |el| el.top(rem(14.0 - 8.0 * (1.0 - p))))
+        .when(!to_top, |el| el.bottom(rem(18.0 - 8.0 * (1.0 - p))))
+        .flex()
+        .flex_row()
+        .justify_center()
+        .opacity(p)
+        .child(
+            div()
+                .id("transcript-jump-pill")
+                .h(rem(28.))
+                .px(rem(9.))
+                .rounded(rem(10.))
+                .bg(rgba(bg))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .shadow(vec![gpui::BoxShadow {
+                    color: rgba(with_alpha(
+                        0x000000ff,
+                        if t.is_dark() { 0.10 } else { 0.035 },
+                    ))
+                    .into(),
+                    offset: gpui::Point {
+                        x: px(0.),
+                        y: px(1.),
+                    },
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(5.))
+                .on_hover(move |hovered, _, cx| {
+                    let _ = root_h.update(cx, |r, cx| {
+                        r.animate_fade("tr-jump-hov", if *hovered { 1.0 } else { 0.0 }, cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = root_c.update(cx, |r, cx| {
+                        if to_top {
+                            r.jump_transcript_to_top(cx);
+                        } else {
+                            r.jump_transcript_to_bottom(cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    svg()
+                        .data(if to_top {
+                            JUMP_ARROW_UP_SVG
+                        } else {
+                            JUMP_ARROW_DOWN_SVG
+                        })
+                        .w(rem(14.))
+                        .h(rem(14.))
+                        .flex_shrink_0()
+                        .text_color(rgba(t.text_primary)),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(rem(12.))
+                        .whitespace_nowrap()
+                        .text_color(rgba(t.text_primary))
+                        .child(if to_top {
+                            "Jump to top"
+                        } else {
+                            "Jump to bottom"
+                        }),
                 ),
         )
         .into_any_element()

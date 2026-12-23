@@ -273,7 +273,13 @@ pub fn render_create_modal(
             .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(with_alpha(0x000000ff, 0.36 * opacity)))
+            .bg(rgba(with_alpha(
+                0x000000ff,
+                (if t.is_dark() { 0.22 } else { 0.12 }) * opacity,
+            )))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -291,7 +297,7 @@ pub fn render_create_modal(
                     .w(rem(356.))
                     .p(rem(10.))
                     .rounded(rem(13.))
-                    .bg(rgba(t.bg_elevated))
+                    .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_color))
                     .shadow(vec![t.shadow_lg()])
@@ -1116,7 +1122,13 @@ pub fn render_delete_confirm_modal(
             .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(with_alpha(0x000000ff, 0.36 * opacity)))
+            .bg(rgba(with_alpha(
+                0x000000ff,
+                (if t.is_dark() { 0.22 } else { 0.12 }) * opacity,
+            )))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -1134,7 +1146,7 @@ pub fn render_delete_confirm_modal(
                     .w(rem(356.))
                     .p(rem(10.))
                     .rounded(rem(13.))
-                    .bg(rgba(t.bg_elevated))
+                    .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_color))
                     .shadow(vec![t.shadow_lg()])
@@ -1681,8 +1693,14 @@ pub fn render_speaker_merge_modal(
             .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(with_alpha(0x000000ff, 0.36 * eased)))
+            .bg(rgba(with_alpha(
+                0x000000ff,
+                (if t.is_dark() { 0.22 } else { 0.12 }) * eased,
+            )))
             .opacity(eased)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()

@@ -66,6 +66,10 @@ pub struct MeetingRecord {
     pub participant_count: i64,
     pub raw_notes: String,
     pub enhanced_notes: String,
+    /// Deduplicated recognized speaker names from this meeting's transcript, in order of appearance.
+    pub speaker_names: Vec<String>,
+    /// First non-empty transcript bubble text for snippet fallback.
+    pub first_transcript_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -166,8 +170,18 @@ impl Store {
             let _ = std::fs::rename(&old_db, &db_path);
         }
         let conn = rusqlite::Connection::open(&db_path).expect("open komma db");
+        // Enable incremental auto-vacuum so deleted rows actually shrink `komma.db` on disk.
+        // For existing databases created with auto_vacuum = 0 (NONE), a one-time VACUUM is
+        // required by SQLite for the new auto_vacuum mode to take effect.
+        let cur_av: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if cur_av != 2 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+        }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
+             PRAGMA incremental_vacuum;
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -430,10 +444,16 @@ impl Store {
         );
     }
 
+    /// Reclaims freed SQLite pages back to the OS immediately after deletions.
+    fn reclaim_space(&self) {
+        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
+    }
+
     pub fn delete_space(&self, id: i64) {
         let _ = self
             .conn
             .execute("DELETE FROM spaces WHERE id = ?1", rusqlite::params![id]);
+        self.reclaim_space();
     }
 
     // ---------- Folders ----------
@@ -503,6 +523,7 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM folders WHERE id = ?1", rusqlite::params![id]);
+        self.reclaim_space();
     }
 
     pub fn delete_meeting(&self, id: i64) {
@@ -513,11 +534,54 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM meetings WHERE id = ?1", rusqlite::params![id]);
+        self.reclaim_space();
     }
 
     // ---------- Meetings ----------
 
     pub fn meetings(&self) -> Vec<MeetingRecord> {
+        let mut speakers_by_meeting: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        if let Ok(mut sp_stmt) = self.conn.prepare(
+            "SELECT ts.meeting_id, sp.name
+             FROM transcript_segments ts
+             JOIN speaker_profiles sp ON sp.id = ts.speaker_id
+             WHERE TRIM(sp.name) != ''
+             ORDER BY ts.meeting_id, ts.start_ms ASC, ts.id ASC",
+        ) {
+            if let Ok(rows) = sp_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    let (mid, name) = row;
+                    let trimmed = name.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let entry = speakers_by_meeting.entry(mid).or_default();
+                        if !entry.iter().any(|existing| existing == &trimmed) {
+                            entry.push(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut first_bubble_by_meeting: std::collections::HashMap<i64, String> =
+            std::collections::HashMap::new();
+        if let Ok(mut tb_stmt) = self.conn.prepare(
+            "SELECT ts.meeting_id, ts.text
+             FROM transcript_segments ts
+             JOIN (
+                 SELECT meeting_id, MIN(id) AS first_id
+                 FROM transcript_segments
+                 WHERE TRIM(text) != ''
+                 GROUP BY meeting_id
+             ) first_seg ON first_seg.first_id = ts.id",
+        ) {
+            if let Ok(rows) = tb_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for (mid, text) in rows.flatten() {
+                    first_bubble_by_meeting.insert(mid, text);
+                }
+            }
+        }
+
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes
              FROM meetings ORDER BY created_at DESC",
@@ -525,8 +589,9 @@ impl Store {
             return Vec::new();
         };
         let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
             Ok(MeetingRecord {
-                id: r.get(0)?,
+                id,
                 space_id: r.get(1)?,
                 folder_id: r.get(2)?,
                 title: r.get(3)?,
@@ -535,10 +600,23 @@ impl Store {
                 participant_count: r.get(6)?,
                 raw_notes: r.get(7)?,
                 enhanced_notes: r.get(8)?,
+                speaker_names: Vec::new(),
+                first_transcript_text: String::new(),
             })
         });
         match rows {
-            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Ok(rows) => rows
+                .filter_map(Result::ok)
+                .map(|mut m| {
+                    if let Some(names) = speakers_by_meeting.remove(&m.id) {
+                        m.speaker_names = names;
+                    }
+                    if let Some(bubble) = first_bubble_by_meeting.remove(&m.id) {
+                        m.first_transcript_text = bubble;
+                    }
+                    m
+                })
+                .collect(),
             Err(_) => Vec::new(),
         }
     }
@@ -685,6 +763,7 @@ impl Store {
             "DELETE FROM speaker_profiles WHERE id = ?1",
             rusqlite::params![id],
         );
+        self.reclaim_space();
     }
 
     // ---------- Transcript Segments ----------
@@ -795,6 +874,7 @@ impl Store {
                 rusqlite::params![id],
             );
         }
+        self.reclaim_space();
     }
 
     pub fn reassign_segments_by_ids(
@@ -980,6 +1060,7 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM standalone_events WHERE id = ?1", [id]);
+        self.reclaim_space();
     }
 }
 

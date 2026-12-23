@@ -226,6 +226,7 @@ pub struct TopBar {
     pub recording_id: Option<i64>,
     pub sidebar_progress: f32,
     pub sidebar_width: f32,
+    pub hide_tab_bar: bool,
 }
 
 impl gpui::RenderOnce for TopBar {
@@ -235,6 +236,13 @@ impl gpui::RenderOnce for TopBar {
 
         let _ = scale;
         let sp = self.sidebar_progress.clamp(0.0, 1.0);
+        let hide_tabs = self.hide_tab_bar;
+        let top_bg = if hide_tabs { t.bg_canvas } else { t.bg_sunken };
+        let left_cluster_bg = if hide_tabs {
+            lerp_rgb(t.bg_canvas, t.bg_sunken, sp)
+        } else {
+            t.bg_sunken
+        };
 
         div()
             .id("top-bar")
@@ -244,7 +252,7 @@ impl gpui::RenderOnce for TopBar {
             .flex_row()
             .items_center()
             .relative()
-            .bg(rgba(t.bg_sunken))
+            .bg(rgba(top_bg))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, {
                 let root = self.root.clone();
@@ -252,15 +260,17 @@ impl gpui::RenderOnce for TopBar {
                     let _ = root.update(cx, |root, cx| root.close_menu(cx));
                 }
             })
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(1.))
-                    .bg(rgba(t.border_color)),
-            )
+            .when(!hide_tabs, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(rgba(t.border_color)),
+                )
+            })
             // Left control cluster in deferred layer (priority 800 > 603).
             // Subtract 1px when the sidebar is open so it stops just before the sidebar's
             // 1px `border_r_1` line — leaving the leftmost tab's left border uncropped and
@@ -288,12 +298,17 @@ impl gpui::RenderOnce for TopBar {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .bg(rgba(t.bg_sunken))
+                        .bg(rgba(left_cluster_bg))
                         .border_b_1()
-                        .border_color(rgba(lerp_rgb(t.border_color, t.bg_sunken, sp)))
+                        .border_color(rgba(if hide_tabs {
+                            left_cluster_bg
+                        } else {
+                            lerp_rgb(t.border_color, t.bg_sunken, sp)
+                        }))
                         .occlude()
                         .child(render_sidebar_button(
                             t,
+                            left_cluster_bg,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-sidebar"),
                             tb_tt_display.as_deref() == Some("tb-sidebar"),
@@ -303,6 +318,7 @@ impl gpui::RenderOnce for TopBar {
                             self.menu_open,
                             self.icon_animation,
                             t,
+                            left_cluster_bg,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-menu"),
                             tb_tt_display.as_deref() == Some("tb-menu"),
@@ -310,13 +326,14 @@ impl gpui::RenderOnce for TopBar {
                         ))
                         .child(render_settings_button(
                             t,
+                            left_cluster_bg,
                             self.root.clone(),
                             shell_fade(&self.root, cx, "tb-settings"),
                             tb_tt_display.as_deref() == Some("tb-settings"),
                             tb_tt_progress,
                         ))
                         // Pill divider stays right next to the buttons and fades out as the sidebar opens
-                        .when(1.0 - sp > 0.01, |el| {
+                        .when(!hide_tabs && 1.0 - sp > 0.01, |el| {
                             el.child(
                                 div()
                                     .w(rem(13.5 * (1.0 - sp)))
@@ -360,15 +377,26 @@ impl gpui::RenderOnce for TopBar {
                     .with_priority(805),
                 )
             })
-            .child(TabBar {
-                root: self.root.clone(),
-                tabs: self.tabs,
-                active: self.active,
-                hovered: self.hovered,
-                recording_id: self.recording_id,
-                sidebar_progress: sp,
+            .when(!hide_tabs, |el| {
+                el.child(TabBar {
+                    root: self.root.clone(),
+                    tabs: self.tabs,
+                    active: self.active,
+                    hovered: self.hovered,
+                    recording_id: self.recording_id,
+                    sidebar_progress: sp,
+                })
             })
-            .child(render_window_controls(t, window.is_maximized(), cx))
+            .when(hide_tabs, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+            })
+            .child(render_window_controls(t, hide_tabs, window.is_maximized(), cx))
     }
 }
 
@@ -376,6 +404,7 @@ fn render_menu_button(
     _menu_open: bool,
     animation: f32,
     t: crate::theme::Theme,
+    base_bg: u32,
     root: WeakEntity<RootView>,
     hover_fade: f32,
     show_tooltip: bool,
@@ -383,7 +412,7 @@ fn render_menu_button(
 ) -> AnyElement {
     let act = animation.clamp(0., 1.);
     let k = act.max(hover_fade);
-    let bg = crate::theme::lerp_rgb(t.bg_sunken, t.bg_active_hover, k);
+    let bg = crate::theme::lerp_rgb(base_bg, t.bg_active_hover, k);
 
     div()
         .id("app-menu-button")
@@ -437,6 +466,7 @@ fn render_menu_button(
 
 fn render_sidebar_button(
     t: crate::theme::Theme,
+    base_bg: u32,
     root: WeakEntity<RootView>,
     fade: f32,
     show_tooltip: bool,
@@ -454,7 +484,7 @@ fn render_sidebar_button(
         .rounded(rem(9.))
         .cursor_pointer()
         .bg(rgba(crate::theme::lerp_rgb(
-            t.bg_sunken,
+            base_bg,
             t.bg_active_hover,
             fade,
         )))
@@ -502,6 +532,7 @@ fn render_sidebar_button(
 
 fn render_settings_button(
     t: crate::theme::Theme,
+    base_bg: u32,
     root: WeakEntity<RootView>,
     fade: f32,
     show_tooltip: bool,
@@ -520,7 +551,7 @@ fn render_settings_button(
         .rounded(rem(9.))
         .cursor_pointer()
         .bg(rgba(crate::theme::lerp_rgb(
-            t.bg_sunken,
+            base_bg,
             t.bg_active_hover,
             fade,
         )))
@@ -557,8 +588,8 @@ fn render_settings_button(
         )
         .when(show_tooltip && tooltip_progress > 0.005, |el| {
             el.child(render_anchored_tooltip(
-                "Toggle Theme",
-                Some("Ctrl+Shift+T"),
+                "Settings",
+                None,
                 tooltip_progress,
                 &t,
             ))
@@ -566,7 +597,13 @@ fn render_settings_button(
         .into_any_element()
 }
 
-fn render_window_controls(t: crate::theme::Theme, is_maximized: bool, _cx: &App) -> AnyElement {
+fn render_window_controls(
+    t: crate::theme::Theme,
+    hide_tab_bar: bool,
+    is_maximized: bool,
+    _cx: &App,
+) -> AnyElement {
+    let ctrl_bg = if hide_tab_bar { t.bg_canvas } else { t.bg_sunken };
     let control = |id: &'static str,
                    area: gpui::WindowControlArea,
                    content: AnyElement,
@@ -615,7 +652,7 @@ fn render_window_controls(t: crate::theme::Theme, is_maximized: bool, _cx: &App)
                     .bottom(px(0.))
                     .left(px(0.))
                     .size(px(8.))
-                    .bg(rgba(t.bg_sunken))
+                    .bg(rgba(ctrl_bg))
                     .border_1()
                     .border_color(rgba(t.text_secondary)),
             )
@@ -641,9 +678,9 @@ fn render_window_controls(t: crate::theme::Theme, is_maximized: bool, _cx: &App)
                     .flex()
                     .flex_row()
                     .items_stretch()
-                    .bg(rgba(t.bg_sunken))
+                    .bg(rgba(ctrl_bg))
                     .border_b_1()
-                    .border_color(rgba(t.border_color))
+                    .border_color(rgba(if hide_tab_bar { ctrl_bg } else { t.border_color }))
                     .child(control(
                         "window-minimize",
                         gpui::WindowControlArea::Min,
@@ -893,7 +930,7 @@ impl gpui::RenderOnce for TabBar {
                             .flex_row()
                             .items_end()
                             .pl(rem(FOLDER_RADIUS + 4.0))
-                            .pr(rem(FOLDER_RADIUS))
+                            .pr(rem(FOLDER_RADIUS + 4.0))
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let root = self.root.clone();
                                 let root_right_click = self.root.clone();

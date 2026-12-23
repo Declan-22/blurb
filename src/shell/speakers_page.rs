@@ -351,11 +351,11 @@ pub fn render_speakers_page(
                             ),
                     )
                 })
-                // Separated note-list-style speaker rows
+                // Separated note-list-style speaker rows (bleed -8px each side so row px(8) aligns flush with header & Add Speaker)
                 .when(!speakers.is_empty(), |el| {
                     el.child(
                         div()
-                            .w_full()
+                            .mx(rem(-8.))
                             .flex()
                             .flex_col()
                             .gap(rem(2.))
@@ -695,7 +695,7 @@ fn render_voice_clips_popover(
             .w(rem(316.))
             .p(rem(10.))
             .rounded(rem(12.))
-            .bg(rgba(t.bg_elevated))
+            .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])

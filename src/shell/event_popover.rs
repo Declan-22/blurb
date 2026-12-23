@@ -97,7 +97,7 @@ pub fn render_event_popover(
                     .top(px(top_px))
                     .w(rem(264.))
                     .rounded(rem(12.))
-                    .bg(rgba(t.bg_elevated))
+                    .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_color))
                     .shadow(vec![BoxShadow {

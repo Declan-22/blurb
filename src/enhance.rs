@@ -411,7 +411,8 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
         // Preserve nested indentation for bullets/checklists (2 spaces per level, max 1 nested level)
         let indent_levels = (leading_spaces / 2).min(1);
         let indent_prefix = "  ".repeat(indent_levels);
-        normalized.push(format!("{indent_prefix}{trimmed}"));
+        let sanitized = sanitize_v3_punctuation_and_bold(trimmed);
+        normalized.push(format!("{indent_prefix}{sanitized}"));
     }
     // Drop any trailing empty heading(s) at the very end of the document
     while normalized
@@ -531,17 +532,62 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// Canonical komma v1 system prompt — kept 1:1 identical with the training dataset
+/// Replace stray em dashes / en dashes and accidental single-asterisk emphasis
+/// (`*word*` -> `**word**`) as a deterministic safety net for small local models.
+fn sanitize_v3_punctuation_and_bold(line: &str) -> String {
+    let mut s = line.replace(" \u{2014} ", ", ").replace('\u{2014}', ", ");
+    // En dash between digits/words -> ASCII hyphen, otherwise comma
+    s = s.replace(" \u{2013} ", ", ").replace('\u{2013}', "-");
+    // Fix single-asterisk emphasis `*phrase*` (not `**bold**` and not leading `* `) -> `**phrase**`
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let prev_star = i > 0 && bytes[i - 1] == b'*';
+            let next_star = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+            if !prev_star && !next_star && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+                // Find matching closing single `*` on this line
+                let mut j = i + 1;
+                let mut found = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'*' {
+                        let c_next_star = j + 1 < bytes.len() && bytes[j + 1] == b'*';
+                        if !c_next_star && j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
+                            found = Some(j);
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = found {
+                    out.push_str("**");
+                    out.push_str(&s[i + 1..end]);
+                    out.push_str("**");
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Canonical komma v3 system prompt — kept 1:1 identical with the v3 training dataset
 /// so there is zero training/inference prompt skew.
 pub const KOMMA_SYSTEM_PROMPT: &str = "\
 You turn spoken transcripts and optional rough notes into clean, well-structured Markdown notes.\n\
-- Headings: Use `## Heading` for major topics and `### Subheading` when a section has multiple distinct subtopics. Never use `# ` or predetermined boilerplate headers—derive every heading purely from the content (plus any headings from the rough notes).\n\
+- Headings: Use `## Heading` for major topics and `### Subheading` when a section has multiple distinct subtopics. Never use `# ` or boilerplate headers. If a `Template:` block is provided in the user prompt, follow its exact `##` headings and section instructions, and omit any section that has no relevant information in the input.\n\
 - Bullets: Write complete, readable 1-2 sentence `- ` bullets that preserve concrete examples, analogies, names, numbers, dates, and decisions. Use `  - ` (max 1 level of nesting) only for supporting details or expanding a user's rough note.\n\
-- Checklists: Use `- [ ] Task` strictly inside `## Action Items` or `## Next Steps` when real tasks or commitments exist (prefix with `**Owner:**` when known, e.g. `**Me:**` or `**Jake:**`). If a task has an explicit due date or time, append `@{YYYY-MM-DD}` or `@{YYYY-MM-DD HH:MM-HH:MM}` (or `@{YYYY-MM-DD..YYYY-MM-DD}` for a range). Omit action sections entirely if no tasks were mentioned.\n\
-- Events: When the transcript mentions a concrete scheduled meeting, exam, appointment, launch window, or calendar event with a resolved date, emit an `@event [YYYY-MM-DD]` or `@event [YYYY-MM-DD HH:MM-HH:MM]` (or `@event [YYYY-MM-DD..YYYY-MM-DD]`) line followed by a short title (e.g. `@event [2026-12-24 14:00-15:00] Design review with Alex`).\n\
-- Emphasis: Use `**bold**` selectively for short lead-ins (`**Grading Criteria:**`), task owners, and key terms—never bold whole sentences.\n\
-- Style: Write strictly in 3rd-person or impersonal note style (never use `I`, `me`, `my`, `we`, `us`, `our`, `you`, `your` in note prose). Never include verbatim speech quotes or Markdown tables.\n\
-- Dates & Noise: Resolve explicit relative dates using the provided recording Date (e.g. \"Thursday, Dec 17\") without inventing unstated dates. Strip filler words, false starts, and banter, and keep only final decisions when speakers self-correct.";
+- Checklists: Use `- [ ] Task` for undated action items or commitments inside `## Action Items` or `## Next Steps`. Omit action sections entirely if no tasks were mentioned.\n\
+- Events: When the transcript or rough notes mention a real upcoming meeting, deadline, appointment, or scheduled commitment, emit a standalone event line using exact Komma syntax: `@event [YYYY-MM-DD] Title`, `@event [YYYY-MM-DD HH:MM] Title`, `@event [YYYY-MM-DD HH:MM-HH:MM] Title`, `@event [YYYY-MM-DD..YYYY-MM-DD] Title`, or checkable `@event [ ] [YYYY-MM-DD] Title` (24-hour `HH:MM`). Resolve relative dates from the recording `Date:`. Never turn casual or historical dates into `@event` lines.\n\
+- Speakers: When a `Speakers:` list of recognized speakers is provided, reference those speakers inline as `@speaker[Exact Name]` for task owners, decisions, and key attributions. Never create `@speaker[...]` chips for `Unknown speaker`, `Me`, `Others`, or names not in `Speakers:`.\n\
+- Emphasis: Use `**double asterisks**` selectively for short bold lead-ins (`**Grading Criteria:**`) and key terms. Never use single `*asterisks*` for italics or emphasis, and never bold whole sentences.\n\
+- Punctuation: Never use em dashes or en dashes anywhere in your output. Use commas, colons, hyphens, or parentheses instead.\n\
+- Style & Noise: Write in 3rd-person or impersonal note style (avoid `I`, `me`, `my`, `we`, `us`, `our`, `you`, `your` in note prose). Never include verbatim speech quotes or Markdown tables. Strip filler words, false starts, and banter, and keep only final decisions when speakers self-correct.";
 
 fn format_recording_date(created_at: i64) -> String {
     use chrono::{Datelike, Local, TimeZone};
@@ -612,11 +658,34 @@ fn build_prompt_parts(
         ));
     }
 
+    // Collect deduplicated recognized speaker names from the transcript so the v3 model
+    // can emit `@speaker[Exact Name]` chips only for real recognized speakers.
+    let mut recognized_speakers: Vec<String> = Vec::new();
+    for seg in segments {
+        if seg.channel == SpeakerChannel::Desktop {
+            let lbl = seg.speaker_label.trim();
+            if !lbl.is_empty()
+                && lbl != "Others"
+                && lbl != "Unknown speaker"
+                && lbl != "Me"
+                && !recognized_speakers.iter().any(|s| s == lbl)
+            {
+                recognized_speakers.push(lbl.to_string());
+            }
+        }
+    }
+    let speakers_line = if recognized_speakers.is_empty() {
+        String::new()
+    } else {
+        format!("Speakers: {}\n", recognized_speakers.join(", "))
+    };
+
     let prefix = format!(
         "<|im_start|>system\n{KOMMA_SYSTEM_PROMPT}<|im_end|>\n\
          <|im_start|>user\n\
          Date: {date_str}\n\
          Title: {title_str}\n\
+         {speakers_line}\
          Rough Notes:\n{notes_str}{rough_directive}\n\n\
          Transcript:\n"
     );

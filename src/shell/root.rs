@@ -49,9 +49,9 @@ use super::transcript_card::{
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
-    DiarizerSync, EnrollEvent, SamplePlayer, VoiceEnrollSession, delete_all_speaker_samples,
-    delete_speaker_sample_wav, merge_speaker_embedding, move_speaker_samples,
-    save_speaker_sample_wav,
+    DiarizerSync, EnrollEvent, SamplePlayer, SpeakerSampleFile, VoiceEnrollSession,
+    delete_all_speaker_samples, delete_speaker_sample_wav, list_speaker_samples,
+    merge_speaker_embedding, move_speaker_samples, save_speaker_sample_wav,
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
@@ -273,9 +273,15 @@ pub struct RootView {
     selected_llm: String,
     model_download: Option<Arc<Mutex<DownloadProgress>>>,
     model_download_snapshot: Option<DownloadProgress>,
+    model_readiness: HashMap<String, bool>,
+    model_readiness_loaded: bool,
+    model_readiness_gen: u64,
 
     // Speaker diarization & voiceprint profile state
     speakers: Vec<SpeakerProfileRecord>,
+    speaker_clips_cache: HashMap<i64, Vec<SpeakerSampleFile>>,
+    speaker_clips_gen: HashMap<i64, u64>,
+    speaker_clips_popover_gen: u64,
 
     // Offline Events & Home Calendar state
     standalone_events: Vec<StandaloneEventRecord>,
@@ -558,7 +564,13 @@ impl RootView {
             selected_llm,
             model_download: None,
             model_download_snapshot: None,
+            model_readiness: HashMap::new(),
+            model_readiness_loaded: false,
+            model_readiness_gen: 0,
             speakers,
+            speaker_clips_cache: HashMap::new(),
+            speaker_clips_gen: HashMap::new(),
+            speaker_clips_popover_gen: 0,
             diarize_enabled,
             open_speaker_clips_id: None,
             last_speaker_clips_id: None,
@@ -585,6 +597,7 @@ impl RootView {
             if diarize_enabled { 1.0 } else { 0.0 },
         );
         view.sync_active_meeting();
+        view.refresh_model_readiness(cx);
         // Background tray command poller + live recording badge sync (20ms for instant popup spawn)
         cx.spawn(async move |this, cx| {
             loop {
@@ -2011,6 +2024,9 @@ impl RootView {
             }
             page => {
                 self.active_page = Some(page);
+                if page == TabTarget::Models {
+                    self.refresh_model_readiness(cx);
+                }
             }
         }
         self.sync_active_meeting();
@@ -2523,8 +2539,10 @@ impl RootView {
                 self.speakers = self.store.speakers();
                 self.open_speaker_clips_id = Some(sp_id);
                 self.last_speaker_clips_id = Some(sp_id);
+                self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
                 self.animate_fade("sp-clips-pop", 1.0, cx);
                 self.enroll_status = None;
+                self.refresh_speaker_clips(sp_id, true, cx);
             }
         }
         self.close_create_modal(cx);
@@ -2548,8 +2566,81 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn is_model_ready(&self, model_id: &str) -> bool {
+        self.model_readiness.get(model_id).copied().unwrap_or(false)
+    }
+
+    pub fn refresh_model_readiness(&mut self, cx: &mut Context<Self>) {
+        self.model_readiness_gen = self.model_readiness_gen.wrapping_add(1);
+        let task_gen = self.model_readiness_gen;
+        cx.spawn(async move |this, cx| {
+            let refreshed = cx
+                .background_executor()
+                .spawn(async move { models::probe_all_models_readiness() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if apply_model_readiness_snapshot(
+                    &mut root.model_readiness,
+                    &mut root.model_readiness_loaded,
+                    root.model_readiness_gen,
+                    task_gen,
+                    refreshed,
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_models_folder(&mut self, cx: &mut Context<Self>) {
+        models::open_models_folder();
+        self.refresh_model_readiness(cx);
+    }
+
+    pub fn refresh_speaker_clips(
+        &mut self,
+        speaker_id: i64,
+        require_open_popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next_gen = self
+            .speaker_clips_gen
+            .get(&speaker_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.speaker_clips_gen.insert(speaker_id, next_gen);
+        let popover_gen = self.speaker_clips_popover_gen;
+        cx.spawn(async move |this, cx| {
+            let refreshed = cx
+                .background_executor()
+                .spawn(async move { list_speaker_samples(speaker_id) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let speaker_exists = root.speakers.iter().any(|s| s.id == speaker_id);
+                if apply_speaker_clips_snapshot(
+                    &mut root.speaker_clips_cache,
+                    &root.speaker_clips_gen,
+                    root.open_speaker_clips_id,
+                    root.speaker_clips_popover_gen,
+                    speaker_id,
+                    next_gen,
+                    require_open_popover,
+                    popover_gen,
+                    speaker_exists,
+                    refreshed,
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn uninstall_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
         models::delete_model_files(model_id);
+        self.model_readiness.insert(model_id.to_string(), false);
         if self
             .model_download_snapshot
             .as_ref()
@@ -2558,6 +2649,7 @@ impl RootView {
             self.model_download_snapshot = None;
         }
         cx.notify();
+        self.refresh_model_readiness(cx);
     }
 
     // ---------- Meeting Editor & Transcript Controls ----------
@@ -2623,8 +2715,10 @@ impl RootView {
         if let Some(sp_id) = matched_id {
             self.open_speaker_clips_id = Some(sp_id);
             self.last_speaker_clips_id = Some(sp_id);
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.fades.insert("sp-clips-pop".to_string(), 0.0);
             self.animate_fade("sp-clips-pop", 1.0, cx);
+            self.refresh_speaker_clips(sp_id, true, cx);
             cx.notify();
         }
     }
@@ -3486,6 +3580,7 @@ impl RootView {
                         root.model_download_snapshot = snap;
                         if done {
                             root.model_download = None;
+                            root.refresh_model_readiness(cx);
                             cx.notify();
                             return false;
                         }
@@ -3741,10 +3836,20 @@ impl RootView {
                             }
                             if self.open_speaker_clips_id == Some(fid) {
                                 self.open_speaker_clips_id = None;
+                                self.speaker_clips_popover_gen =
+                                    self.speaker_clips_popover_gen.wrapping_add(1);
                             }
                             if self.last_speaker_clips_id == Some(fid) {
                                 self.last_speaker_clips_id = None;
                             }
+                            self.speaker_clips_cache.remove(&fid);
+                            let next_gen = self
+                                .speaker_clips_gen
+                                .get(&fid)
+                                .copied()
+                                .unwrap_or(0)
+                                .wrapping_add(1);
+                            self.speaker_clips_gen.insert(fid, next_gen);
                             self.store.reassign_speaker_everywhere(
                                 fid,
                                 Some(to_id),
@@ -3758,6 +3863,9 @@ impl RootView {
                             &merged_embs,
                             total_samples,
                         );
+                        if !from_ids.is_empty() {
+                            self.refresh_speaker_clips(to_id, false, cx);
+                        }
                     }
                 }
                 // Also reassign any non-saved (transcript-only or Unknown) groups in this note
@@ -3858,6 +3966,7 @@ impl RootView {
             let (ins, outs) = crate::audio::list_audio_devices();
             self.audio_inputs = ins;
             self.audio_outputs = outs;
+            self.refresh_model_readiness(cx);
             self.start_transcript_popover_fade(cx);
         }
         cx.notify();
@@ -3867,6 +3976,7 @@ impl RootView {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.audio_settings_open = false;
+            self.refresh_model_readiness(cx);
             self.start_transcript_popover_fade(cx);
         }
         cx.notify();
@@ -4959,6 +5069,9 @@ impl RootView {
                                         rec_mid, &name, new_id, color_idx,
                                     );
                                     root.speakers = root.store.speakers();
+                                    if !clips.is_empty() {
+                                        root.refresh_speaker_clips(new_id, false, cx);
+                                    }
                                     if let Some(session) = root.recording_session.as_ref() {
                                         let live_name = root
                                             .speakers
@@ -5231,14 +5344,17 @@ impl RootView {
         }
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         }
         if self.last_speaker_clips_id == Some(speaker_id) {
             self.last_speaker_clips_id = None;
         }
+        self.speaker_clips_cache.remove(&speaker_id);
         delete_all_speaker_samples(speaker_id);
         self.store.delete_speaker(speaker_id);
         self.speakers = self.store.speakers();
+        self.refresh_speaker_clips(speaker_id, false, cx);
         if let Some(session) = self.recording_session.as_ref() {
             session.push_diarizer_sync(DiarizerSync::DeleteProfile {
                 speaker_id,
@@ -5255,12 +5371,15 @@ impl RootView {
     pub fn toggle_speaker_clips_popover(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         } else {
             self.open_speaker_clips_id = Some(speaker_id);
             self.last_speaker_clips_id = Some(speaker_id);
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.fades.insert("sp-clips-pop".to_string(), 0.0);
             self.animate_fade("sp-clips-pop", 1.0, cx);
+            self.refresh_speaker_clips(speaker_id, true, cx);
         }
         cx.notify();
     }
@@ -5268,6 +5387,7 @@ impl RootView {
     pub fn close_speaker_clips_popover(&mut self, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id.is_some() {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
             cx.notify();
         }
@@ -5332,7 +5452,17 @@ impl RootView {
                 prev.stop();
             }
         }
+        let speaker_id = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .or(self.open_speaker_clips_id)
+            .or(self.last_speaker_clips_id);
         delete_speaker_sample_wav(&path);
+        if let Some(sp_id) = speaker_id {
+            self.refresh_speaker_clips(sp_id, false, cx);
+        }
         cx.notify();
     }
 
@@ -5428,6 +5558,7 @@ impl RootView {
                                     root.store.update_speaker_embeddings(sp_id, &embs, new_count);
                                     let _ = save_speaker_sample_wav(sp_id, &audio_clip);
                                     root.speakers = root.store.speakers();
+                                    root.refresh_speaker_clips(sp_id, false, cx);
                                     root.enroll_status =
                                         Some(format!("Voice clip saved for {name}."));
                                 }
@@ -7191,7 +7322,7 @@ impl RootView {
                             self.fade("tr-diarize-vis"),
                             self.diarize_enabled,
                             self.fade("tr-diarize-act"),
-                            models::is_model_downloaded(WESPEAKER_RESNET34_ID),
+                            self.is_model_ready(WESPEAKER_RESNET34_ID),
                             self.fade("tr-diarize-hov"),
                             self.diarize_menu_open,
                             &meeting.restricted_speaker_ids,
@@ -7387,6 +7518,7 @@ impl RootView {
                                         self.selected_input_device.as_deref(),
                                         self.selected_output_device.as_deref(),
                                         &self.selected_asr,
+                                        &self.model_readiness,
                                         self.fade("rec-modal-fade"),
                                     ))
                                 },
@@ -8641,6 +8773,7 @@ impl Render for RootView {
                 &self.selected_asr,
                 &self.selected_llm,
                 self.model_download_snapshot.as_ref(),
+                &self.model_readiness,
                 &self.fades,
                 self.toolbar_tooltip_display.as_deref(),
                 self.toolbar_tooltip_progress,
@@ -8659,6 +8792,8 @@ impl Render for RootView {
                 self.enroll_ui.as_ref(),
                 self.enroll_status.as_deref(),
                 self.model_download_snapshot.as_ref(),
+                &self.model_readiness,
+                &self.speaker_clips_cache,
                 &self.fades,
             ),
             Some(TabTarget::Space(sid)) => {
@@ -9515,3 +9650,362 @@ fn markdown_to_raw_text(md: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// Apply an asynchronously probed model readiness snapshot into the cache.
+/// Returns `true` iff `cx.notify()` should be called (initial load completed or snapshot changed).
+fn apply_model_readiness_snapshot(
+    cache: &mut HashMap<String, bool>,
+    loaded: &mut bool,
+    current_gen: u64,
+    task_gen: u64,
+    refreshed: HashMap<String, bool>,
+) -> bool {
+    if current_gen != task_gen {
+        return false;
+    }
+    let initial_load = !*loaded;
+    let changed = *cache != refreshed;
+    *loaded = true;
+    if changed {
+        *cache = refreshed;
+    }
+    initial_load || changed
+}
+
+/// Apply an asynchronously loaded speaker clips snapshot into the cache.
+/// Discards stale results if a popover-triggered load was superseded or the user closed/switched
+/// the popover before completion. Returns `true` iff `cx.notify()` should be called.
+#[allow(clippy::too_many_arguments)]
+fn apply_speaker_clips_snapshot(
+    cache: &mut HashMap<i64, Vec<SpeakerSampleFile>>,
+    speaker_gens: &HashMap<i64, u64>,
+    open_popover_id: Option<i64>,
+    current_popover_gen: u64,
+    speaker_id: i64,
+    task_speaker_gen: u64,
+    require_open_popover: bool,
+    task_popover_gen: u64,
+    speaker_exists: bool,
+    refreshed: Vec<SpeakerSampleFile>,
+) -> bool {
+    if require_open_popover
+        && (open_popover_id != Some(speaker_id) || current_popover_gen != task_popover_gen)
+    {
+        return false;
+    }
+    if speaker_gens.get(&speaker_id).copied() != Some(task_speaker_gen) {
+        return false;
+    }
+    if !speaker_exists {
+        return cache.remove(&speaker_id).is_some();
+    }
+    match cache.get(&speaker_id) {
+        None => {
+            cache.insert(speaker_id, refreshed);
+            true
+        }
+        Some(existing) if existing != &refreshed => {
+            cache.insert(speaker_id, refreshed);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sample_clip(name: &str, duration_secs: f32) -> SpeakerSampleFile {
+        SpeakerSampleFile {
+            path: PathBuf::from(format!("/tmp/speakers/1/{name}")),
+            filename: name.to_string(),
+            duration_secs,
+            peaks: vec![0.25; 34],
+        }
+    }
+
+    #[test]
+    fn model_readiness_notify_dedup_and_stale_discard() {
+        let mut cache = HashMap::new();
+        let mut loaded = false;
+
+        // Initial load notifies even when all values are false.
+        let mut snap1 = HashMap::new();
+        snap1.insert(PARAKEET_V3_ID.to_string(), false);
+        assert!(apply_model_readiness_snapshot(
+            &mut cache,
+            &mut loaded,
+            1,
+            1,
+            snap1.clone()
+        ));
+        assert!(loaded);
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&false));
+
+        // Identical subsequent refresh skips notification.
+        assert!(!apply_model_readiness_snapshot(
+            &mut cache,
+            &mut loaded,
+            2,
+            2,
+            snap1.clone()
+        ));
+
+        // Stale generation is discarded without mutating cache or notifying.
+        let mut stale = HashMap::new();
+        stale.insert(PARAKEET_V3_ID.to_string(), true);
+        assert!(!apply_model_readiness_snapshot(
+            &mut cache, &mut loaded, 3, 2, stale
+        ));
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&false));
+
+        // Fresh generation with changed readiness updates cache and notifies.
+        let mut snap2 = HashMap::new();
+        snap2.insert(PARAKEET_V3_ID.to_string(), true);
+        assert!(apply_model_readiness_snapshot(
+            &mut cache, &mut loaded, 3, 3, snap2
+        ));
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&true));
+    }
+
+    #[test]
+    fn speaker_clips_stale_popover_and_notify_dedup() {
+        let mut cache = HashMap::new();
+        let mut gens = HashMap::new();
+        gens.insert(10, 1);
+
+        let clip_a = vec![sample_clip("sample_1.wav", 2.0)];
+
+        // Popover closed before async load finished -> discarded.
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            2,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert!(cache.is_empty());
+
+        // User switched to another speaker before async load finished -> discarded.
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(20),
+            2,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert!(cache.is_empty());
+
+        // Matching open popover + generation -> initial load inserts and notifies.
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(10),
+            1,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert_eq!(cache.get(&10), Some(&clip_a));
+
+        // Identical refresh skips notify.
+        gens.insert(10, 2);
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(10),
+            1,
+            10,
+            2,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+
+        // Changed clip list updates cache and notifies (even when popover is closed for mutation refresh).
+        let clip_b = vec![
+            sample_clip("sample_1.wav", 2.0),
+            sample_clip("sample_2.wav", 3.5),
+        ];
+        gens.insert(10, 3);
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            5,
+            10,
+            3,
+            false,
+            5,
+            true,
+            clip_b.clone(),
+        ));
+        assert_eq!(cache.get(&10), Some(&clip_b));
+
+        // Deleted speaker cleans up cache entry and notifies.
+        gens.insert(10, 4);
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            5,
+            10,
+            4,
+            false,
+            5,
+            false,
+            Vec::new(),
+        ));
+        assert!(!cache.contains_key(&10));
+    }
+
+    #[test]
+    fn cached_reads_match_fs_and_perform_zero_probes_on_repeat() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let tmp_root = std::env::temp_dir().join(format!(
+            "komma_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        // SAFETY: serialized by ENV_LOCK across tests in this module.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &tmp_root);
+        }
+
+        // 1. Model readiness parity (including user-dropped .gguf for KOMMA_BRIEF_1_7B_ID).
+        let parakeet_dir = models::model_dir(PARAKEET_V3_ID);
+        std::fs::create_dir_all(&parakeet_dir).unwrap();
+        let parakeet_file = parakeet_dir.join(models::files_for_model(PARAKEET_V3_ID)[0].filename);
+        std::fs::write(&parakeet_file, b"gguf-bytes").unwrap();
+
+        let brief_dir = models::model_dir(KOMMA_BRIEF_1_7B_ID);
+        std::fs::create_dir_all(&brief_dir).unwrap();
+        let custom_gguf = brief_dir.join("my-custom-finetune.gguf");
+        std::fs::write(&custom_gguf, b"custom-gguf").unwrap();
+
+        let probed = models::probe_all_models_readiness();
+        for &id in models::ALL_MODEL_IDS {
+            assert_eq!(
+                probed.get(id).copied().unwrap_or(false),
+                models::is_model_downloaded(id),
+                "readiness mismatch for {id}"
+            );
+        }
+        assert_eq!(probed.get(PARAKEET_V3_ID), Some(&true));
+        assert_eq!(probed.get(KOMMA_BRIEF_1_7B_ID), Some(&true));
+        assert_eq!(probed.get(WESPEAKER_RESNET34_ID), Some(&false));
+
+        let mut readiness_cache = HashMap::new();
+        let mut readiness_loaded = false;
+        assert!(apply_model_readiness_snapshot(
+            &mut readiness_cache,
+            &mut readiness_loaded,
+            1,
+            1,
+            probed
+        ));
+
+        // 2. Speaker clips parity (exact WAV duration and 34-bar RMS peaks).
+        let speaker_id = 42;
+        let samples: Vec<f32> = (0..16_000)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let saved_wav = save_speaker_sample_wav(speaker_id, &samples).expect("save wav");
+        let direct_clips = list_speaker_samples(speaker_id);
+        assert_eq!(direct_clips.len(), 1);
+        assert_eq!(direct_clips[0].peaks.len(), 34);
+        assert!((direct_clips[0].duration_secs - 1.0).abs() < 0.01);
+
+        let mut clips_cache = HashMap::new();
+        let mut clips_gens = HashMap::new();
+        clips_gens.insert(speaker_id, 1);
+        assert!(apply_speaker_clips_snapshot(
+            &mut clips_cache,
+            &clips_gens,
+            Some(speaker_id),
+            1,
+            speaker_id,
+            1,
+            true,
+            1,
+            true,
+            direct_clips.clone(),
+        ));
+
+        // Remove underlying files on disk to prove repeated render-path cache reads perform zero
+        // filesystem probes and return the exact cached values until an explicit refresh runs.
+        let _ = std::fs::remove_file(&parakeet_file);
+        let _ = std::fs::remove_file(&custom_gguf);
+        let _ = std::fs::remove_file(&saved_wav);
+        assert!(!models::is_model_downloaded(PARAKEET_V3_ID));
+        assert!(list_speaker_samples(speaker_id).is_empty());
+
+        for _ in 0..100 {
+            assert!(readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
+            assert!(readiness_cache.get(KOMMA_BRIEF_1_7B_ID).copied().unwrap_or(false));
+            assert_eq!(clips_cache.get(&speaker_id), Some(&direct_clips));
+        }
+
+        // After explicit background refresh, caches reflect the updated disk state.
+        let refreshed_readiness = models::probe_all_models_readiness();
+        assert!(apply_model_readiness_snapshot(
+            &mut readiness_cache,
+            &mut readiness_loaded,
+            2,
+            2,
+            refreshed_readiness
+        ));
+        assert!(!readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
+        assert!(!readiness_cache.get(KOMMA_BRIEF_1_7B_ID).copied().unwrap_or(false));
+
+        clips_gens.insert(speaker_id, 2);
+        let refreshed_clips = list_speaker_samples(speaker_id);
+        assert!(apply_speaker_clips_snapshot(
+            &mut clips_cache,
+            &clips_gens,
+            Some(speaker_id),
+            1,
+            speaker_id,
+            2,
+            false,
+            1,
+            true,
+            refreshed_clips,
+        ));
+        assert!(clips_cache.get(&speaker_id).unwrap().is_empty());
+
+        // Cleanup env and temp dir.
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}
+

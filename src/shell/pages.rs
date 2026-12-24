@@ -20,8 +20,7 @@ use crate::icons::{
 };
 use crate::models::{
     COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, DownloadProgress, KOMMA_BRIEF_1_7B_ID,
-    KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID, WESPEAKER_RESNET34_ID, files_for_model, is_model_downloaded,
-    open_models_folder,
+    KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID, WESPEAKER_RESNET34_ID, files_for_model,
 };
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
 use crate::theme::{
@@ -1073,6 +1072,7 @@ pub fn render_models_page(
     selected_asr: &str,
     selected_llm: &str,
     download: Option<&DownloadProgress>,
+    model_readiness: &HashMap<String, bool>,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -1236,8 +1236,8 @@ pub fn render_models_page(
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             let _ = root_mf_c.update(cx, |r, cx| {
                                                 r.dismiss_toolbar_tooltip("models-folder-btn", cx);
+                                                r.open_models_folder(cx);
                                             });
-                                            open_models_folder();
                                             cx.stop_propagation();
                                         })
                                         .child(
@@ -1275,6 +1275,7 @@ pub fn render_models_page(
                     &asr_options,
                     selected_asr,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1287,6 +1288,7 @@ pub fn render_models_page(
                     &diarize_options,
                     WESPEAKER_RESNET34_ID,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1299,6 +1301,7 @@ pub fn render_models_page(
                     &llm_options,
                     selected_llm,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1335,6 +1338,7 @@ fn render_model_section(
     options: &[ModelRowSpec],
     selected_id: &str,
     download: Option<&DownloadProgress>,
+    model_readiness: &HashMap<String, bool>,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -1374,7 +1378,7 @@ fn render_model_section(
                     let root_act_h = root.clone();
                     let root_act_c = root.clone();
                     let is_downloadable = !files_for_model(id_str).is_empty();
-                    let downloaded = is_model_downloaded(id_str);
+                    let downloaded = model_readiness.get(id_str).copied().unwrap_or(false);
                     let dl_state = download.filter(|d| d.model_id == id_str);
                     let is_downloading = dl_state.is_some_and(|d| !d.done);
                     let dl_error = dl_state.and_then(|d| d.error.as_deref());

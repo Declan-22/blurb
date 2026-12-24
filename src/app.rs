@@ -43,6 +43,14 @@ pub fn run() {
             move |window, cx| {
                 window.set_rem_size(px(16.0 * saved_scale));
                 let view = cx.new(move |cx| RootView::new(cx, store));
+                view.update(cx, |_root, cx| {
+                    cx.observe_window_activation(window, |root, window, cx| {
+                        if window.is_window_active() {
+                            root.refresh_model_readiness(cx);
+                        }
+                    })
+                    .detach();
+                });
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
                 cx.set_global(RootHandle(view.downgrade()));

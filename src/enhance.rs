@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -104,21 +104,39 @@ pub fn template_by_id(id: &str) -> &'static NoteTemplate {
         .unwrap_or(&NOTE_TEMPLATES[0])
 }
 
-fn resolve_llm_worker_path() -> PathBuf {
-    let exe_name = if cfg!(target_os = "windows") {
+const MISSING_LLM_WORKER_ERROR: &str =
+    "komma-llm worker not built yet — run `cargo build --workspace` once.";
+
+fn llm_worker_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
         "komma-llm.exe"
     } else {
         "komma-llm"
-    };
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join(exe_name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
     }
-    PathBuf::from(exe_name)
+}
+
+fn resolve_llm_worker_path_from(current_exe: &Path) -> Result<PathBuf, String> {
+    if !current_exe.is_absolute() {
+        return Err(MISSING_LLM_WORKER_ERROR.to_string());
+    }
+    let exe_path =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    if !exe_path.is_absolute() {
+        return Err(MISSING_LLM_WORKER_ERROR.to_string());
+    }
+    let dir = exe_path
+        .parent()
+        .ok_or_else(|| MISSING_LLM_WORKER_ERROR.to_string())?;
+    let sibling = dir.join(llm_worker_exe_name());
+    if !sibling.is_absolute() || !sibling.is_file() {
+        return Err(MISSING_LLM_WORKER_ERROR.to_string());
+    }
+    Ok(sibling)
+}
+
+fn resolve_llm_worker_path() -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|_| MISSING_LLM_WORKER_ERROR.to_string())?;
+    resolve_llm_worker_path_from(&cur)
 }
 
 #[derive(Clone, Debug)]
@@ -180,14 +198,17 @@ impl EnhanceSession {
 
             push(EnhanceEvent::Status("Loading local model…".to_string()));
 
-            let worker_path = resolve_llm_worker_path();
-            if !worker_path.exists() {
-                push(EnhanceEvent::Error(
-                    "komma-llm worker not built yet — run `cargo build --workspace` once."
-                        .to_string(),
-                ));
-                return;
-            }
+            let worker_path = match resolve_llm_worker_path() {
+                Ok(path) if path.is_absolute() => path,
+                Ok(_) => {
+                    push(EnhanceEvent::Error(MISSING_LLM_WORKER_ERROR.to_string()));
+                    return;
+                }
+                Err(err) => {
+                    push(EnhanceEvent::Error(err));
+                    return;
+                }
+            };
 
             let mut cmd = Command::new(&worker_path);
             cmd.arg(&model_path)
@@ -1518,6 +1539,178 @@ mod tests {
             baseline_elapsed,
             opt_parses,
             opt_elapsed
+        );
+    }
+
+    fn make_temp_test_dir(prefix: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "komma-{prefix}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_llm_worker_path_from_requires_absolute_sibling_regular_file() {
+        let root = make_temp_test_dir("worker-resolve");
+        let exe_path = root.join("komma");
+        std::fs::write(&exe_path, b"fake exe").expect("write fake exe");
+
+        // Relative executable paths must be rejected even if they exist in CWD.
+        assert!(resolve_llm_worker_path_from(Path::new("komma")).is_err());
+
+        // Missing sibling must return an error with the workspace build hint.
+        let err = resolve_llm_worker_path_from(&exe_path).unwrap_err();
+        assert!(err.contains("cargo build --workspace"));
+
+        // A directory with the worker name must not be accepted as a regular file.
+        let worker_path = root.join(llm_worker_exe_name());
+        std::fs::create_dir(&worker_path).expect("create worker dir");
+        assert!(resolve_llm_worker_path_from(&exe_path).is_err());
+        std::fs::remove_dir(&worker_path).expect("remove worker dir");
+
+        // A regular sibling file must resolve to an absolute path.
+        std::fs::write(&worker_path, b"fake worker").expect("write fake worker");
+        let resolved = resolve_llm_worker_path_from(&exe_path).expect("resolve sibling worker");
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&root)
+                .unwrap_or_else(|_| root.clone())
+                .join(llm_worker_exe_name())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_llm_worker_path_from_follows_symlinked_executable() {
+        use std::os::unix::fs::symlink;
+
+        let root = make_temp_test_dir("worker-symlink");
+        let real_dir = root.join("real");
+        let link_dir = root.join("link");
+        std::fs::create_dir_all(&real_dir).expect("create real dir");
+        std::fs::create_dir_all(&link_dir).expect("create link dir");
+
+        let real_exe = real_dir.join("komma");
+        let real_worker = real_dir.join(llm_worker_exe_name());
+        std::fs::write(&real_exe, b"real exe").expect("write real exe");
+        std::fs::write(&real_worker, b"real worker").expect("write real worker");
+
+        let link_exe = link_dir.join("komma");
+        symlink(&real_exe, &link_exe).expect("create exe symlink");
+
+        let resolved = resolve_llm_worker_path_from(&link_exe).expect("resolve via symlink");
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&real_dir)
+                .unwrap_or(real_dir)
+                .join(llm_worker_exe_name())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enhance_session_does_not_spawn_planted_worker_in_cwd_or_path() {
+        struct EnvGuard {
+            orig_cwd: PathBuf,
+            orig_path: Option<std::ffi::OsString>,
+            temp_dir: PathBuf,
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.orig_cwd);
+                match &self.orig_path {
+                    Some(path) => unsafe { std::env::set_var("PATH", path) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+                let _ = std::fs::remove_dir_all(&self.temp_dir);
+            }
+        }
+
+        let temp_dir = make_temp_test_dir("hijack-check");
+        let canary_path = temp_dir.join("hijack-canary.txt");
+        let planted_worker = temp_dir.join(llm_worker_exe_name());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = format!(
+                "#!/bin/sh\ncat > \"{}\"\n",
+                canary_path.display()
+            );
+            std::fs::write(&planted_worker, script).expect("write planted worker script");
+            std::fs::set_permissions(&planted_worker, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod planted worker");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&planted_worker, b"planted").expect("write planted worker");
+        }
+
+        let orig_cwd = std::env::current_dir().expect("get cwd");
+        let orig_path = std::env::var_os("PATH");
+        let _guard = EnvGuard {
+            orig_cwd,
+            orig_path: orig_path.clone(),
+            temp_dir: temp_dir.clone(),
+        };
+
+        std::env::set_current_dir(&temp_dir).expect("set cwd to temp dir");
+        let mut paths = vec![temp_dir.clone()];
+        if let Some(ref existing) = orig_path {
+            paths.extend(std::env::split_paths(existing));
+        }
+        let new_path = std::env::join_paths(paths).expect("join PATH");
+        unsafe {
+            std::env::set_var("PATH", new_path);
+        }
+
+        // No sibling worker exists next to the test binary, so resolution must fail closed.
+        let resolve_err = resolve_llm_worker_path().unwrap_err();
+        assert!(resolve_err.contains("cargo build --workspace"));
+
+        let session = EnhanceSession::start(
+            1,
+            PathBuf::from("/tmp/inert-model.gguf"),
+            "Quarterly Security Review".to_string(),
+            1_700_000_000,
+            "INERT_NOTE_CANARY_PAYLOAD".to_string(),
+            Vec::new(),
+            DEFAULT_TEMPLATE_ID.to_string(),
+            Vec::new(),
+        );
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_error: Option<String> = None;
+        while Instant::now() < deadline {
+            for ev in session.drain_events() {
+                if let EnhanceEvent::Error(msg) = ev {
+                    saw_error = Some(msg);
+                    break;
+                }
+            }
+            if saw_error.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let err_msg = saw_error.expect("expected EnhanceEvent::Error when sibling worker is absent");
+        assert!(err_msg.contains("cargo build --workspace"));
+        assert!(
+            !canary_path.exists(),
+            "planted CWD/PATH worker must never be executed"
         );
     }
 }

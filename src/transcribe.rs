@@ -61,13 +61,16 @@ impl UtteranceQueue {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, utt: AudioUtterance) {
+    /// Push an utterance into the queue. Returns `true` if a finalized chunk evicted a
+    /// previously queued partial on the same channel.
+    pub(crate) fn push(&mut self, utt: AudioUtterance) -> bool {
         if utt.is_final {
-            match utt.channel {
-                SpeakerChannel::Mic => self.mic_partial = None,
-                SpeakerChannel::Desktop => self.desktop_partial = None,
-            }
+            let evicted = match utt.channel {
+                SpeakerChannel::Mic => self.mic_partial.take().is_some(),
+                SpeakerChannel::Desktop => self.desktop_partial.take().is_some(),
+            };
             self.finals.push_back(utt);
+            evicted
         } else {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -75,12 +78,45 @@ impl UtteranceQueue {
                 SpeakerChannel::Mic => self.mic_partial = Some((seq, utt)),
                 SpeakerChannel::Desktop => self.desktop_partial = Some((seq, utt)),
             }
+            false
         }
     }
 
-    pub(crate) fn drain_channel(&mut self, rx: &mpsc::Receiver<AudioUtterance>) {
+    pub(crate) fn has_pending_partial(&self) -> bool {
+        self.mic_partial.is_some() || self.desktop_partial.is_some()
+    }
+
+    /// Drain all currently buffered utterances from `rx` into the queue.
+    /// Returns `true` if any queued partial was evicted by a finalized chunk.
+    pub(crate) fn drain_channel(&mut self, rx: &mpsc::Receiver<AudioUtterance>) -> bool {
+        let mut evicted_any = false;
         while let Ok(utt) = rx.try_recv() {
-            self.push(utt);
+            if self.push(utt) {
+                evicted_any = true;
+            }
+        }
+        evicted_any
+    }
+
+    /// Push an utterance and release `partial_in_flight` if a final evicted the last pending partial.
+    pub(crate) fn push_and_release_if_evicted(
+        &mut self,
+        utt: AudioUtterance,
+        partial_in_flight: &AtomicBool,
+    ) {
+        if self.push(utt) && !self.has_pending_partial() {
+            partial_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Drain `rx` and release `partial_in_flight` if a final evicted the last pending partial.
+    pub(crate) fn drain_channel_and_release_if_evicted(
+        &mut self,
+        rx: &mpsc::Receiver<AudioUtterance>,
+        partial_in_flight: &AtomicBool,
+    ) {
+        if self.drain_channel(rx) && !self.has_pending_partial() {
+            partial_in_flight.store(false, Ordering::Release);
         }
     }
 
@@ -107,7 +143,7 @@ impl UtteranceQueue {
     }
 }
 
-use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
+use crate::audio::{AUDIO_CHANNEL_CAPACITY, AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::diarize::{
     DiarizerSync, MeetingDiarizer, SAMPLE_RATE as DIARIZE_SR, SpeakerEmbedder, SpeakerSegmenter,
 };
@@ -294,10 +330,12 @@ impl RecordingSession {
                 None
             };
 
-            let (tx, rx) = mpsc::channel::<AudioUtterance>();
+            let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
+            let partial_in_flight = Arc::new(AtomicBool::new(false));
             let capture = match AudioCaptureHandle::start_with_diarize(
                 tx,
                 levels_bg,
+                partial_in_flight.clone(),
                 input_device.as_deref(),
                 output_device.as_deref(),
                 diarizer_pair.is_some(),
@@ -364,14 +402,14 @@ impl RecordingSession {
 
                 // Coalesce everything currently buffered before picking the next job so stale
                 // partials are dropped across both channels and finals always run first.
-                queue.drain_channel(&rx);
+                queue.drain_channel_and_release_if_evicted(&rx, &partial_in_flight);
                 let next_utt = if let Some(utt) = queue.pop_next() {
                     Some(utt)
                 } else {
                     match rx.recv_timeout(Duration::from_millis(80)) {
                         Ok(utt) => {
-                            queue.push(utt);
-                            queue.drain_channel(&rx);
+                            queue.push_and_release_if_evicted(utt, &partial_in_flight);
+                            queue.drain_channel_and_release_if_evicted(&rx, &partial_in_flight);
                             queue.pop_next()
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -400,6 +438,7 @@ impl RecordingSession {
                 };
 
                 if let Some(utt) = next_utt {
+                    let is_partial = !utt.is_final;
                     if utt.is_final || !stop_bg.load(Ordering::Relaxed) {
                         drain_sync(&mut diarizer_pair);
                         transcribe_utterance(
@@ -411,6 +450,9 @@ impl RecordingSession {
                             base_offset_ms,
                             &push,
                         );
+                    }
+                    if is_partial && !queue.has_pending_partial() {
+                        partial_in_flight.store(false, Ordering::Release);
                     }
                 }
             }
@@ -454,6 +496,35 @@ impl RecordingSession {
             2 => Some(SpeakerChannel::Desktop),
             _ => self.levels.speaking(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(meeting_id: i64) -> Self {
+        Self {
+            meeting_id,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            sync_queue: Arc::new(Mutex::new(Vec::new())),
+            levels: Arc::new(AudioLevels::default()),
+            transcribing_ch: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push_event_for_test(&self, ev: TranscriptEvent) {
+        if let Ok(mut q) = self.events.lock() {
+            q.push_back(ev);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_level_for_test(&self, channel: SpeakerChannel, rms: f32) {
+        self.levels.set(channel, rms);
+    }
+
+    #[cfg(test)]
+    pub fn is_stopped_for_test(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
     }
 }
 
@@ -694,6 +765,28 @@ mod tests {
         // Only the post-final Mic partial (start_ms=400) remains
         let p = q.pop_next().unwrap();
         assert!(!p.is_final && p.channel == SpeakerChannel::Mic && p.start_ms == 400);
+        assert!(q.pop_next().is_none());
+    }
+
+    #[test]
+    fn partial_in_flight_released_when_final_evicts_last_partial() {
+        let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
+        let partial_in_flight = AtomicBool::new(true);
+        let mut q = UtteranceQueue::new();
+
+        tx.try_send(make_utt(SpeakerChannel::Mic, 100, 1000, false))
+            .unwrap();
+        tx.try_send(make_utt(SpeakerChannel::Mic, 100, 4000, true))
+            .unwrap();
+
+        q.drain_channel_and_release_if_evicted(&rx, &partial_in_flight);
+
+        assert!(
+            !partial_in_flight.load(Ordering::Acquire),
+            "evicting the only pending partial with a final must release partial_in_flight"
+        );
+        let utt = q.pop_next().expect("final utterance");
+        assert!(utt.is_final);
         assert!(q.pop_next().is_none());
     }
 

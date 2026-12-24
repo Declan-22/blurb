@@ -39,7 +39,7 @@ fn ort_env() -> Result<&'static Environment, String> {
         .ok_or_else(|| "ORT environment not initialized".to_string())
 }
 
-use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
+use crate::audio::{AUDIO_CHANNEL_CAPACITY, AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 use crate::theme::SPEAKER_ACCENT_COUNT;
 
@@ -1344,7 +1344,7 @@ impl VoiceEnrollSession {
         let processing_bg = processing.clone();
 
         std::thread::spawn(move || {
-            let (tx, rx) = mpsc::channel::<AudioUtterance>();
+            let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
             let capture = match AudioCaptureHandle::start(
                 tx,
                 levels_bg,
@@ -1474,7 +1474,7 @@ fn cap_clip_samples(samples: &[f32]) -> Vec<f32> {
 
 // ---------- Local WAV Voice Sample Storage & Background Playback ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerSampleFile {
     pub path: PathBuf,
     pub filename: String,
@@ -1789,6 +1789,21 @@ impl SamplePlayer {
 
     pub fn progress(&self) -> f32 {
         f32::from_bits(self.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(path: PathBuf) -> Self {
+        Self {
+            playing_path: path,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            progress_bits: Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mark_finished_for_test(&self) {
+        self.finished.store(true, Ordering::Relaxed);
     }
 }
 

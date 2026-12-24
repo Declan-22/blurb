@@ -568,6 +568,10 @@ pub struct RootView {
     transcript_popover_progress: f32,
     audio_inputs: Vec<String>,
     audio_outputs: Vec<String>,
+    audio_devices_loaded: bool,
+    audio_devices_gen: u64,
+    audio_devices_in_flight: bool,
+    audio_devices_rerun_queued: bool,
     selected_input_device: Option<String>,
     selected_output_device: Option<String>,
 
@@ -616,6 +620,7 @@ pub struct RootView {
     hide_tab_bar: bool,
     pub close_to_tray: bool,
     tray_menu_window: Option<gpui::WindowHandle<super::tray_menu::TrayMenuView>>,
+    tray_command_task: Option<gpui::Task<()>>,
     /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
     /// its tab without typing a title/notes or recording anything, it is auto-deleted.
     untouched_new_meeting_id: Option<i64>,
@@ -797,6 +802,7 @@ impl RootView {
             hide_tab_bar,
             close_to_tray,
             tray_menu_window: None,
+            tray_command_task: None,
             untouched_new_meeting_id: None,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
@@ -887,6 +893,10 @@ impl RootView {
             transcript_popover_progress: 0.0,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
+            audio_devices_loaded: false,
+            audio_devices_gen: 0,
+            audio_devices_in_flight: false,
+            audio_devices_rerun_queued: false,
             selected_input_device,
             selected_output_device,
             selected_asr,
@@ -939,28 +949,14 @@ impl RootView {
         );
         view.sync_active_meeting();
         view.refresh_model_readiness(cx);
-        // Background tray command poller + live recording badge sync (20ms for instant popup spawn)
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(20))
-                    .await;
-                let cmds = crate::tray::drain_commands();
+        view.sync_tray_recording_state();
+        // Owned async tray command receiver — zero idle wakeups, woken immediately on tray events
+        view.tray_command_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(cmds) = crate::tray::next_commands().await {
                 let alive = this
                     .update(cx, |root, cx| {
                         for cmd in cmds {
                             root.handle_tray_command(cmd, cx);
-                        }
-                        if let Some(rmid) = root.recording_meeting_id {
-                            let title = root
-                                .meetings
-                                .iter()
-                                .find(|m| m.id == rmid)
-                                .map(|m| m.title.as_str())
-                                .unwrap_or("Untitled meeting");
-                            crate::tray::set_recording_state(true, title);
-                        } else {
-                            crate::tray::set_recording_state(false, "");
                         }
                     })
                     .is_ok();
@@ -968,8 +964,7 @@ impl RootView {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         view
     }
 
@@ -1980,6 +1975,9 @@ impl RootView {
             self.store.update_meeting_title(tab_id, "Untitled meeting");
             self.pending_saves.clear_title_for(tab_id);
             self.mark_home_events_dirty();
+            if self.recording_meeting_id == Some(tab_id) {
+                self.sync_tray_recording_state();
+            }
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.tabs.remove(idx);
@@ -2610,6 +2608,20 @@ impl RootView {
             self.store
                 .set("ui.close_to_tray", if keep { "1" } else { "0" });
             cx.notify();
+        }
+    }
+
+    fn sync_tray_recording_state(&self) {
+        if let Some(rmid) = self.recording_meeting_id {
+            let title = self
+                .meetings
+                .iter()
+                .find(|m| m.id == rmid)
+                .map(|m| m.title.as_str())
+                .unwrap_or("Untitled meeting");
+            crate::tray::set_recording_state(true, title);
+        } else {
+            crate::tray::set_recording_state(false, "");
         }
     }
 
@@ -3444,6 +3456,44 @@ impl RootView {
                 }
                 if should_rerun {
                     root.refresh_model_readiness(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        let Some(task_gen) = begin_audio_devices_refresh(
+            &mut self.audio_devices_in_flight,
+            &mut self.audio_devices_rerun_queued,
+            &mut self.audio_devices_gen,
+        ) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let (ins, outs) = cx
+                .background_executor()
+                .spawn(async move { crate::audio::list_audio_devices() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let should_notify = apply_audio_devices_snapshot(
+                    &mut root.audio_inputs,
+                    &mut root.audio_outputs,
+                    &mut root.audio_devices_loaded,
+                    root.audio_devices_gen,
+                    task_gen,
+                    ins,
+                    outs,
+                );
+                let should_rerun = finish_audio_devices_refresh(
+                    &mut root.audio_devices_in_flight,
+                    &mut root.audio_devices_rerun_queued,
+                );
+                if should_notify {
+                    cx.notify();
+                }
+                if should_rerun {
+                    root.refresh_audio_devices(cx);
                 }
             });
         })
@@ -4820,17 +4870,15 @@ impl RootView {
                     if let Some(target_sp) = self.speakers.iter().find(|s| s.id == to_id).cloned() {
                         let mut merged_embs = target_sp.embeddings;
                         let mut total_samples = target_sp.sample_count;
+                        let mut move_plan: Vec<(i64, i64)> = Vec::new();
                         for &fid in &from_ids {
                             if let Some(src_sp) = self.speakers.iter().find(|s| s.id == fid) {
                                 for emb in &src_sp.embeddings {
                                     merge_speaker_embedding(&mut merged_embs, emb.clone());
                                 }
-                                let moved = move_speaker_samples(fid, to_id);
-                                total_samples += if moved > 0 {
-                                    moved as i64
-                                } else {
-                                    src_sp.sample_count.max(0)
-                                };
+                                let provisional = src_sp.sample_count.max(0);
+                                total_samples += provisional;
+                                move_plan.push((fid, provisional));
                             }
                             if self.open_speaker_clips_id == Some(fid) {
                                 self.open_speaker_clips_id = None;
@@ -4862,7 +4910,42 @@ impl RootView {
                             &merged_embs,
                             total_samples,
                         );
-                        if !from_ids.is_empty() {
+                        if !move_plan.is_empty() {
+                            cx.spawn(async move |this, cx| {
+                                let moved_results: Vec<(usize, i64)> = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        move_plan
+                                            .into_iter()
+                                            .map(|(fid, provisional)| {
+                                                (move_speaker_samples(fid, to_id), provisional)
+                                            })
+                                            .collect()
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |root, cx| {
+                                    if let Some(sp) =
+                                        root.speakers.iter().find(|s| s.id == to_id).cloned()
+                                    {
+                                        let reconciled = reconcile_merged_sample_count(
+                                            sp.sample_count,
+                                            &moved_results,
+                                        );
+                                        if reconciled != sp.sample_count {
+                                            root.store.update_speaker_embeddings(
+                                                to_id,
+                                                &sp.embeddings,
+                                                reconciled,
+                                            );
+                                            root.speakers = root.store.speakers();
+                                            cx.notify();
+                                        }
+                                        root.refresh_speaker_clips(to_id, false, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        } else if !from_ids.is_empty() {
                             self.refresh_speaker_clips(to_id, false, cx);
                         }
                     }
@@ -4928,6 +5011,7 @@ impl RootView {
             }
             self.recording_poll_task = None;
             self.recording_meeting_id = None;
+            self.sync_tray_recording_state();
             self.recording_active_channel = None;
             self.recording_partial = None;
             self.audio_level = 0.0;
@@ -4966,9 +5050,7 @@ impl RootView {
         if self.audio_settings_open {
             self.model_picker_open = false;
             self.remove_overlay(OverlayKind::ModelPicker);
-            let (ins, outs) = crate::audio::list_audio_devices();
-            self.audio_inputs = ins;
-            self.audio_outputs = outs;
+            self.refresh_audio_devices(cx);
             self.refresh_model_readiness(cx);
             self.push_overlay(OverlayKind::AudioSettings, 0);
             self.start_transcript_popover_fade(cx);
@@ -5856,6 +5938,7 @@ impl RootView {
             rec.stop();
             self.recording_poll_task = None;
             self.recording_meeting_id = None;
+            self.sync_tray_recording_state();
             self.audio_level = 0.0;
         }
 
@@ -6134,6 +6217,7 @@ impl RootView {
         }
         self.recording_poll_task = None;
         self.recording_meeting_id = None;
+        self.sync_tray_recording_state();
         self.recording_active_channel = None;
         self.recording_partial = None;
         self.audio_level = 0.0;
@@ -6257,6 +6341,7 @@ impl RootView {
                     base_offset_ms,
                 );
                 root.recording_meeting_id = Some(mid);
+                root.sync_tray_recording_state();
                 root.recording_session = Some(session);
                 root.recording_status = Some("Loading Parakeet TDT 0.6B v3...".to_string());
                 root.recording_active_channel = None;
@@ -6285,6 +6370,7 @@ impl RootView {
                         let Some(session) = root.recording_session.as_ref() else {
                             root.recording_poll_task = None;
                             root.recording_meeting_id = None;
+                            root.sync_tray_recording_state();
                             root.recording_active_channel = None;
                             root.recording_partial = None;
                             root.audio_level = 0.0;
@@ -6356,15 +6442,27 @@ impl RootView {
                                             sample_count,
                                         )
                                     };
-                                    for clip in &clips {
-                                        let _ = save_speaker_sample_wav(new_id, clip);
-                                    }
                                     root.store.link_meeting_speaker_label(
                                         rec_mid, &name, new_id, color_idx,
                                     );
                                     root.speakers = root.store.speakers();
                                     if !clips.is_empty() {
-                                        root.refresh_speaker_clips(new_id, false, cx);
+                                        cx.spawn(async move |this, cx| {
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    for clip in &clips {
+                                                        let _ =
+                                                            save_speaker_sample_wav(new_id, clip);
+                                                    }
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |root, cx| {
+                                                if root.speakers.iter().any(|s| s.id == new_id) {
+                                                    root.refresh_speaker_clips(new_id, false, cx);
+                                                }
+                                            });
+                                        })
+                                        .detach();
                                     }
                                     if let Some(session) = root.recording_session.as_ref() {
                                         let live_name = root
@@ -6490,6 +6588,7 @@ impl RootView {
                             root.recording_session = None;
                             root.recording_poll_task = None;
                             root.recording_meeting_id = None;
+                            root.sync_tray_recording_state();
                             root.recording_active_channel = None;
                             root.recording_partial = None;
                             root.audio_level = 0.0;
@@ -6671,10 +6770,26 @@ impl RootView {
             self.last_speaker_clips_id = None;
         }
         self.speaker_clips_cache.remove(&speaker_id);
-        delete_all_speaker_samples(speaker_id);
+        let next_gen = self
+            .speaker_clips_gen
+            .get(&speaker_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.speaker_clips_gen.insert(speaker_id, next_gen);
         self.store.delete_speaker(speaker_id);
         self.speakers = self.store.speakers();
-        self.refresh_speaker_clips(speaker_id, false, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    delete_all_speaker_samples(speaker_id);
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh_speaker_clips(speaker_id, false, cx);
+            });
+        })
+        .detach();
         if let Some(session) = self.recording_session.as_ref() {
             session.push_diarizer_sync(DiarizerSync::DeleteProfile {
                 speaker_id,
@@ -6791,10 +6906,31 @@ impl RootView {
             .and_then(|s| s.parse::<i64>().ok())
             .or(self.open_speaker_clips_id)
             .or(self.last_speaker_clips_id);
-        delete_speaker_sample_wav(&path);
         if let Some(sp_id) = speaker_id {
-            self.refresh_speaker_clips(sp_id, false, cx);
+            if let Some(cached) = self.speaker_clips_cache.get_mut(&sp_id) {
+                cached.retain(|clip| clip.path != path);
+            }
+            let next_gen = self
+                .speaker_clips_gen
+                .get(&sp_id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            self.speaker_clips_gen.insert(sp_id, next_gen);
         }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    delete_speaker_sample_wav(&path);
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(sp_id) = speaker_id {
+                    root.refresh_speaker_clips(sp_id, false, cx);
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -6931,11 +7067,22 @@ impl RootView {
                                     let new_count = sp.sample_count + 1;
                                     merge_speaker_embedding(&mut embs, embedding);
                                     root.store.update_speaker_embeddings(sp_id, &embs, new_count);
-                                    let _ = save_speaker_sample_wav(sp_id, &audio_clip);
                                     root.speakers = root.store.speakers();
-                                    root.refresh_speaker_clips(sp_id, false, cx);
                                     root.enroll_status =
                                         Some(format!("Voice clip saved for {name}."));
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let _ = save_speaker_sample_wav(sp_id, &audio_clip);
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |root, cx| {
+                                            if root.speakers.iter().any(|s| s.id == sp_id) {
+                                                root.refresh_speaker_clips(sp_id, false, cx);
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 }
                                 cx.notify();
                                 false
@@ -7105,6 +7252,9 @@ impl RootView {
             } else {
                 title.to_string()
             };
+        }
+        if self.recording_meeting_id == Some(mid) {
+            self.sync_tray_recording_state();
         }
     }
 
@@ -12299,6 +12449,77 @@ fn finish_model_readiness_refresh(in_flight: &mut bool, rerun_queued: &mut bool)
     should_rerun
 }
 
+/// Coalesce overlapping `refresh_audio_devices` requests so at most one background
+/// enumeration runs at a time, with at most one follow-up rerun queued if another refresh arrives mid-scan.
+fn begin_audio_devices_refresh(
+    in_flight: &mut bool,
+    rerun_queued: &mut bool,
+    current_gen: &mut u64,
+) -> Option<u64> {
+    if *in_flight {
+        *rerun_queued = true;
+        return None;
+    }
+    *in_flight = true;
+    *rerun_queued = false;
+    *current_gen = current_gen.wrapping_add(1);
+    Some(*current_gen)
+}
+
+/// Complete an active `refresh_audio_devices` enumeration. Returns `true` iff a follow-up rerun was
+/// queued while the enumeration was in flight and should now be started.
+fn finish_audio_devices_refresh(in_flight: &mut bool, rerun_queued: &mut bool) -> bool {
+    *in_flight = false;
+    let should_rerun = *rerun_queued;
+    *rerun_queued = false;
+    should_rerun
+}
+
+/// Apply an asynchronously enumerated audio devices snapshot into the cache.
+/// Returns `true` iff `cx.notify()` should be called (initial load completed or device lists changed).
+fn apply_audio_devices_snapshot(
+    inputs: &mut Vec<String>,
+    outputs: &mut Vec<String>,
+    loaded: &mut bool,
+    current_gen: u64,
+    task_gen: u64,
+    refreshed_inputs: Vec<String>,
+    refreshed_outputs: Vec<String>,
+) -> bool {
+    if current_gen != task_gen {
+        return false;
+    }
+    let initial_load = !*loaded;
+    let changed = *inputs != refreshed_inputs || *outputs != refreshed_outputs;
+    *loaded = true;
+    if changed {
+        *inputs = refreshed_inputs;
+        *outputs = refreshed_outputs;
+    }
+    initial_load || changed
+}
+
+/// Reconcile a target speaker's `sample_count` after moving source speaker WAV files on disk.
+/// During merge we provisionally added each source speaker's `sample_count.max(0)`; if moving
+/// files on disk actually moved `moved > 0` files, adjust by `(moved as i64) - provisional`.
+fn reconcile_merged_sample_count(
+    current_sample_count: i64,
+    moved_vs_provisional: &[(usize, i64)],
+) -> i64 {
+    let delta: i64 = moved_vs_provisional
+        .iter()
+        .map(|&(moved, provisional)| {
+            let provisional = provisional.max(0);
+            if moved > 0 {
+                moved as i64 - provisional
+            } else {
+                0
+            }
+        })
+        .sum();
+    (current_sample_count + delta).max(0)
+}
+
 /// Begin an async pending-start action guarded by a boolean flag and generation counter.
 /// Returns `None` if an identical action is already pending.
 fn try_begin_pending_flag(pending: &mut bool, current_gen: &mut u64) -> Option<u64> {
@@ -12648,6 +12869,133 @@ mod cache_tests {
         ));
         assert!(!in_flight);
         assert!(!rerun_queued);
+    }
+
+    #[test]
+    fn refresh_audio_devices_coalesces_overlapping_calls_and_guards_stale_snapshots() {
+        let mut in_flight = false;
+        let mut rerun_queued = false;
+        let mut current_gen = 0u64;
+        let mut loaded = false;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+
+        // First call starts immediately with gen 1.
+        assert_eq!(
+            begin_audio_devices_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+            Some(1)
+        );
+        assert!(in_flight);
+        assert!(!rerun_queued);
+
+        // Overlapping calls coalesce into a single queued follow-up without bumping gen.
+        for _ in 0..3 {
+            assert_eq!(
+                begin_audio_devices_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+                None
+            );
+            assert!(in_flight);
+            assert!(rerun_queued);
+            assert_eq!(current_gen, 1);
+        }
+
+        // Stale generation snapshot is rejected without mutating cache or loaded flag.
+        assert!(!apply_audio_devices_snapshot(
+            &mut inputs,
+            &mut outputs,
+            &mut loaded,
+            current_gen,
+            0,
+            vec!["Stale Mic".into()],
+            vec!["Stale Speaker".into()],
+        ));
+        assert!(!loaded);
+        assert!(inputs.is_empty());
+        assert!(outputs.is_empty());
+
+        // Matching initial load notifies even when device lists are empty.
+        assert!(apply_audio_devices_snapshot(
+            &mut inputs,
+            &mut outputs,
+            &mut loaded,
+            current_gen,
+            1,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(loaded);
+
+        // Finishing signals exactly one queued follow-up rerun.
+        assert!(finish_audio_devices_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(!in_flight);
+        assert!(!rerun_queued);
+
+        // Start follow-up scan (gen 2).
+        assert_eq!(
+            begin_audio_devices_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+            Some(2)
+        );
+
+        // Identical snapshot after initial load does not trigger redundant notify.
+        assert!(!apply_audio_devices_snapshot(
+            &mut inputs,
+            &mut outputs,
+            &mut loaded,
+            current_gen,
+            2,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!finish_audio_devices_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+
+        // Subsequent scan with changed devices updates both lists and returns true.
+        let g3 = begin_audio_devices_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen)
+            .unwrap();
+        assert_eq!(g3, 3);
+        assert!(apply_audio_devices_snapshot(
+            &mut inputs,
+            &mut outputs,
+            &mut loaded,
+            current_gen,
+            g3,
+            vec!["USB Mic".into()],
+            vec!["Headphones".into()],
+        ));
+        assert_eq!(inputs, vec!["USB Mic".to_string()]);
+        assert_eq!(outputs, vec!["Headphones".to_string()]);
+        assert!(!finish_audio_devices_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+    }
+
+    #[test]
+    fn reconcile_merged_sample_count_adjusts_provisional_estimates_accurately() {
+        // Target had 2, source provisionally added 3 (total = 5); disk actually moved 5 files -> +2 -> 7.
+        assert_eq!(reconcile_merged_sample_count(5, &[(5, 3)]), 7);
+
+        // Disk moved 0 files (e.g. legacy profile without WAVs on disk) -> keep provisional count.
+        assert_eq!(reconcile_merged_sample_count(5, &[(0, 3)]), 5);
+
+        // Disk moved fewer files than provisional (moved 1 vs provisional 4) -> -3 -> 2.
+        assert_eq!(reconcile_merged_sample_count(5, &[(1, 4)]), 2);
+
+        // Multiple merged sources + concurrent enrollment (+1 happened before reconciliation):
+        // current=10, src1 moved 4 (provisional 2 => +2), src2 moved 0 (provisional 3 => 0),
+        // src3 moved 1 (provisional 2 => -1) => 10 + 1 = 11.
+        assert_eq!(
+            reconcile_merged_sample_count(10, &[(4, 2), (0, 3), (1, 2)]),
+            11
+        );
+
+        // Result never drops below 0 even if counts diverged.
+        assert_eq!(reconcile_merged_sample_count(1, &[(1, 5)]), 0);
     }
 
     #[test]

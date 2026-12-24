@@ -43,11 +43,20 @@ pub fn run() {
             move |window, cx| {
                 window.set_rem_size(px(16.0 * saved_scale));
                 let view = cx.new(move |cx| RootView::new(cx, store));
+                view.update(cx, |_root, cx| {
+                    cx.observe_window_activation(window, |root, window, cx| {
+                        if window.is_window_active() {
+                            root.refresh_model_readiness(cx);
+                        }
+                    })
+                    .detach();
+                });
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
                 cx.set_global(RootHandle(view.downgrade()));
                 let view_for_close = view.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
+                    let _ = view_for_close.update(cx, |root, _| root.flush_pending_saves());
                     let close_to_tray = view_for_close
                         .read_with(cx, |root, _| root.close_to_tray)
                         .unwrap_or(false);
@@ -93,6 +102,7 @@ fn with_root(cx: &mut App, f: impl FnOnce(&mut RootView, &mut gpui::Context<Root
 
 fn register_action_handlers(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| {
+        with_root(cx, |root, _| root.flush_pending_saves());
         crate::tray::shutdown();
         cx.quit();
     });

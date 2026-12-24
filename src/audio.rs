@@ -325,12 +325,14 @@ impl ChannelProcessor {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    let partial_samples =
+                        crate::transcribe::bounded_partial_slice(&self.active_buf).to_vec();
                     if self
                         .tx
                         .try_send(AudioUtterance {
                             channel: self.channel,
                             start_ms: self.utterance_start_ms,
-                            samples: self.active_buf.clone(),
+                            samples: partial_samples,
                             is_final: false,
                         })
                         .is_err()
@@ -613,6 +615,7 @@ fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
     use std::sync::mpsc;
 
     fn make_processor(
@@ -800,6 +803,67 @@ mod tests {
     }
 
     #[test]
+    fn channel_processor_bounds_partials_linearly_and_preserves_full_16s_final() {
+        let (mut proc, rx, partial_in_flight) =
+            make_processor(TARGET_SAMPLE_RATE, 1, HANGOVER_SAMPLES, AUDIO_CHANNEL_CAPACITY);
+
+        let mut partials = Vec::new();
+        let mut finals = Vec::new();
+
+        // Feed 16 seconds of voiced 440 Hz tone in 100 ms chunks (1600 samples each),
+        // simulating the worker consuming each partial and clearing `partial_in_flight`.
+        let chunk_len = 1_600usize;
+        let total_samples = MAX_UTTERANCE_SAMPLES;
+        let mut t = 0usize;
+        while t < total_samples {
+            let chunk: Vec<f32> = (0..chunk_len)
+                .map(|i| 0.25 * (2.0 * PI * 440.0 * ((t + i) as f32) / 16_000.0).sin())
+                .collect();
+            proc.push_interleaved(&chunk);
+            while let Ok(utt) = rx.try_recv() {
+                if utt.is_final {
+                    finals.push(utt);
+                } else {
+                    partial_in_flight.store(false, Ordering::Release);
+                    partials.push(utt);
+                }
+            }
+            t += chunk_len;
+        }
+
+        assert!(
+            partials.len() >= 6,
+            "expected multiple partial snapshots over 16 s, got {}",
+            partials.len()
+        );
+        let cumulative_partial_samples: usize = partials.iter().map(|p| p.samples.len()).sum();
+        for p in &partials {
+            assert!(
+                p.samples.len() <= crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES,
+                "partial length {} exceeded MAX_PARTIAL_WINDOW_SAMPLES ({})",
+                p.samples.len(),
+                crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES
+            );
+        }
+        assert!(
+            cumulative_partial_samples
+                <= partials.len() * crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES
+        );
+        // Quadratic baseline over 16 s is ~985,600 samples; bounded linear partials stay < 450,000.
+        assert!(
+            cumulative_partial_samples < 500_000,
+            "cumulative partial samples ({cumulative_partial_samples}) should not grow quadratically"
+        );
+
+        assert_eq!(finals.len(), 1, "expected exactly one 16 s finalized utterance");
+        assert_eq!(
+            finals[0].samples.len(),
+            MAX_UTTERANCE_SAMPLES,
+            "finalized utterance must preserve the complete 16 s audio"
+        );
+    }
+
+    #[test]
     fn bench_steady_state_callback_throughput() {
         let (mut proc, _rx, _) =
             make_processor(48_000, 2, HANGOVER_SAMPLES, AUDIO_CHANNEL_CAPACITY);
@@ -849,4 +913,3 @@ mod tests {
         );
     }
 }
-

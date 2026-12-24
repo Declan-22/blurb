@@ -103,6 +103,84 @@ fn exp_settle_alpha(dt: f32, tau: f32) -> f32 {
     1.0 - (-clamped_dt / tau).exp()
 }
 
+/// Computes the next clamped tab-strip scroll target for a discrete wheel impulse.
+///
+/// While an animation is in flight, same-direction impulses accumulate onto `target`,
+/// whereas a direction reversal resets the base to the current `offset` so scrolling
+/// responds immediately without fighting residual momentum.
+fn next_tab_scroll_target(
+    offset: f32,
+    target: f32,
+    animating: bool,
+    delta: f32,
+    max_scroll: f32,
+) -> f32 {
+    let max_scroll = if max_scroll.is_finite() {
+        max_scroll.max(0.0)
+    } else {
+        0.0
+    };
+    let cur_offset = if offset.is_finite() {
+        offset.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let cur_target = if target.is_finite() {
+        target.clamp(0.0, max_scroll)
+    } else {
+        cur_offset
+    };
+    let base = if animating {
+        let remaining = cur_target - cur_offset;
+        if remaining * delta < 0.0 {
+            cur_offset
+        } else {
+            cur_target
+        }
+    } else {
+        cur_offset
+    };
+    (base + delta).clamp(0.0, max_scroll)
+}
+
+/// Advances a tab-strip scroll animation by `dt` seconds using frame-rate-independent
+/// exponential decay, clamping both target and offset against the live `max_scroll`.
+/// Returns `(next_offset, clamped_target, done)`.
+fn step_tab_scroll_animation(
+    offset: f32,
+    target: f32,
+    max_scroll: f32,
+    dt: f32,
+) -> (f32, f32, bool) {
+    let max_scroll = if max_scroll.is_finite() {
+        max_scroll.max(0.0)
+    } else {
+        0.0
+    };
+    let clamped_target = if target.is_finite() {
+        target.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let clamped_offset = if offset.is_finite() {
+        offset.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let delta = clamped_target - clamped_offset;
+    if delta.abs() < 0.5 {
+        return (clamped_target, clamped_target, true);
+    }
+    let safe_dt = if dt.is_finite() { dt } else { 0.0 };
+    let alpha = exp_settle_alpha(safe_dt, TAB_SCROLL_TAU);
+    let next = (clamped_offset + delta * alpha).clamp(0.0, max_scroll);
+    if (clamped_target - next).abs() < 0.5 {
+        (clamped_target, clamped_target, true)
+    } else {
+        (next, clamped_target, false)
+    }
+}
+
 fn autoscroll_speed_px_per_sec(abs_dy: f32) -> f32 {
     if abs_dy <= AUTOSCROLL_DEADZONE_PX {
         return 0.0;
@@ -1502,16 +1580,102 @@ impl RootView {
         self.tab_scroll_task = None;
         let max = self.max_tab_scroll(viewport_w);
         let next = (self.tab_scroll_offset + delta).clamp(0.0, max);
+        self.tab_scroll_target = next;
         if (next - self.tab_scroll_offset).abs() > 0.01 {
             self.tab_scroll_offset = next;
-            self.tab_scroll_target = next;
             cx.notify();
         }
     }
 
+    /// Accumulates a discrete wheel impulse (`ScrollDelta::Lines`) onto `tab_scroll_target`
+    /// and drives it through the shared frame-rate-independent tab scroll animation loop.
+    pub fn scroll_tabs_animated(&mut self, delta: f32, viewport_w: f32, cx: &mut Context<Self>) {
+        if !delta.is_finite() || delta.abs() < 0.001 {
+            return;
+        }
+        let max = self.max_tab_scroll(viewport_w);
+        let target = next_tab_scroll_target(
+            self.tab_scroll_offset,
+            self.tab_scroll_target,
+            self.tab_scroll_task.is_some(),
+            delta,
+            max,
+        );
+        self.tab_scroll_target = target;
+        self.start_tab_scroll_animation(viewport_w, cx);
+    }
+
     pub fn begin_tab_scroll(&mut self, x: f32) {
         self.tab_scroll_task = None;
+        self.tab_scroll_target = self.tab_scroll_offset;
         self.tab_scroll_drag = Some((x, self.tab_scroll_offset));
+    }
+
+    /// Starts (or continues) the shared frame-rate-independent tab-strip scroll animation
+    /// toward `self.tab_scroll_target`, clamping against the live `max_tab_scroll` on each tick.
+    fn start_tab_scroll_animation(&mut self, fallback_vp_w: f32, cx: &mut Context<Self>) {
+        let measured_vp_w = self.tab_viewport_width.get();
+        let live_vp_w = if measured_vp_w > 1.0 {
+            measured_vp_w
+        } else {
+            fallback_vp_w
+        };
+        let max_scroll = self.max_tab_scroll(live_vp_w);
+        self.tab_scroll_target = self.tab_scroll_target.clamp(0.0, max_scroll);
+        if (self.tab_scroll_offset - self.tab_scroll_target).abs() < 0.5 {
+            let changed = (self.tab_scroll_offset - self.tab_scroll_target).abs() > 0.01;
+            self.tab_scroll_offset = self.tab_scroll_target;
+            self.tab_scroll_task = None;
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if self.tab_scroll_task.is_some() {
+            return;
+        }
+        self.tab_scroll_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_tick = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let now = Instant::now();
+                let dt = now
+                    .saturating_duration_since(last_tick)
+                    .as_secs_f32()
+                    .min(SCROLL_ANIM_MAX_DT);
+                last_tick = now;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let measured_vp_w = root.tab_viewport_width.get();
+                        let live_vp_w = if measured_vp_w > 1.0 {
+                            measured_vp_w
+                        } else {
+                            fallback_vp_w
+                        };
+                        let max_scroll = root.max_tab_scroll(live_vp_w);
+                        let (next_offset, clamped_target, finished) = step_tab_scroll_animation(
+                            root.tab_scroll_offset,
+                            root.tab_scroll_target,
+                            max_scroll,
+                            dt,
+                        );
+                        root.tab_scroll_target = clamped_target;
+                        root.tab_scroll_offset = next_offset;
+                        if finished {
+                            root.tab_scroll_task = None;
+                            done = true;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Smoothly animates `tab_scroll_offset` so `tab_id` (if unpinned) lands centered
@@ -1544,56 +1708,8 @@ impl RootView {
         let visible_unpinned_w = (vp_w - pinned_w).max(80.0);
         let tab_center = unpinned_left + tab_w * 0.5;
         let max_scroll = self.max_tab_scroll(vp_w);
-        let target = (tab_center - visible_unpinned_w * 0.5).clamp(0.0, max_scroll);
-
-        self.tab_scroll_target = target;
-        if (self.tab_scroll_offset - target).abs() < 0.5 {
-            self.tab_scroll_offset = target;
-            self.tab_scroll_task = None;
-            return;
-        }
-        if self.tab_scroll_task.is_some() {
-            return;
-        }
-        self.tab_scroll_task = Some(cx.spawn(async move |this, cx| {
-            let mut last_tick = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let now = Instant::now();
-                let dt = now
-                    .saturating_duration_since(last_tick)
-                    .as_secs_f32()
-                    .min(SCROLL_ANIM_MAX_DT);
-                last_tick = now;
-                let mut done = false;
-                let alive = this
-                    .update(cx, |root, cx| {
-                        let delta = root.tab_scroll_target - root.tab_scroll_offset;
-                        if delta.abs() < 0.5 {
-                            root.tab_scroll_offset = root.tab_scroll_target;
-                            root.tab_scroll_task = None;
-                            done = true;
-                        } else {
-                            let alpha = exp_settle_alpha(dt, TAB_SCROLL_TAU);
-                            let next = root.tab_scroll_offset + delta * alpha;
-                            if (root.tab_scroll_target - next).abs() < 0.5 {
-                                root.tab_scroll_offset = root.tab_scroll_target;
-                                root.tab_scroll_task = None;
-                                done = true;
-                            } else {
-                                root.tab_scroll_offset = next;
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive || done {
-                    break;
-                }
-            }
-        }));
+        self.tab_scroll_target = (tab_center - visible_unpinned_w * 0.5).clamp(0.0, max_scroll);
+        self.start_tab_scroll_animation(vp_w, cx);
     }
 
     pub fn update_tab_scroll(&mut self, x: f32, viewport_w: f32, cx: &mut Context<Self>) {
@@ -1601,7 +1717,9 @@ impl RootView {
             return;
         };
         let max = self.max_tab_scroll(viewport_w);
-        self.tab_scroll_offset = (start_offset + start_x - x).clamp(0.0, max);
+        let next = (start_offset + start_x - x).clamp(0.0, max);
+        self.tab_scroll_offset = next;
+        self.tab_scroll_target = next;
         cx.notify();
     }
 
@@ -14711,6 +14829,168 @@ mod tests {
                     assert!(
                         (root.sticky_ts_display_y.get() - 11.0).abs() < 0.35,
                         "sticky_ts_display_y should settle at target"
+                    );
+                })
+                .unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn tab_wheel_scroll_math_accumulates_reverses_clamps_and_converges() {
+        // 1) Rapid same-direction line deltas accumulate onto tab_scroll_target while animating.
+        let t1 = next_tab_scroll_target(0.0, 0.0, false, 48.0, 300.0);
+        assert_eq!(t1, 48.0);
+        let t2 = next_tab_scroll_target(12.0, t1, true, 48.0, 300.0);
+        assert_eq!(t2, 96.0);
+        let t3 = next_tab_scroll_target(25.0, t2, true, 48.0, 300.0);
+        assert_eq!(t3, 144.0);
+
+        // 2) Mid-flight direction reversal resets base to current offset before adding delta.
+        let reversed = next_tab_scroll_target(100.0, 240.0, true, -48.0, 300.0);
+        assert_eq!(reversed, 52.0);
+        let reversed_back = next_tab_scroll_target(80.0, 20.0, true, 48.0, 300.0);
+        assert_eq!(reversed_back, 128.0);
+
+        // 3) Clamping at [0.0, max].
+        assert_eq!(next_tab_scroll_target(0.0, 0.0, false, -48.0, 300.0), 0.0);
+        assert_eq!(next_tab_scroll_target(280.0, 280.0, false, 48.0, 300.0), 300.0);
+        assert_eq!(next_tab_scroll_target(250.0, 300.0, true, 48.0, 300.0), 300.0);
+
+        // 4) Live max_scroll shrink clamps both target and offset cleanly without overshoot.
+        let (next_off, clamped_target, done) = step_tab_scroll_animation(120.0, 260.0, 100.0, 1.0 / 60.0);
+        assert_eq!(clamped_target, 100.0);
+        assert_eq!(next_off, 100.0);
+        assert!(done);
+
+        // 5) Large dt stalls are capped at SCROLL_ANIM_MAX_DT and NaN dt never produces NaN.
+        let (stall_off, _, _) = step_tab_scroll_animation(0.0, 200.0, 500.0, 5.0);
+        let (capped_off, _, _) = step_tab_scroll_animation(0.0, 200.0, 500.0, SCROLL_ANIM_MAX_DT);
+        assert_eq!(stall_off, capped_off);
+        let (nan_off, nan_target, nan_done) = step_tab_scroll_animation(10.0, 100.0, 500.0, f32::NAN);
+        assert!(nan_off.is_finite() && nan_target.is_finite() && !nan_done);
+
+        // 6) Frame-rate-independent convergence: 30Hz, 60Hz, and 120Hz reach identical positions
+        //    over the same wall-clock duration (4/30s ≈ 133ms = 4@30Hz = 8@60Hz = 16@120Hz)
+        //    and snap cleanly within 0.5px.
+        let simulate_after = |hz: usize, duration_secs: f32| {
+            let dt = 1.0_f32 / hz as f32;
+            let steps = (duration_secs * hz as f32).round() as usize;
+            let mut offset = 0.0_f32;
+            let mut target = 144.0_f32;
+            let mut done = false;
+            for _ in 0..steps {
+                if done {
+                    break;
+                }
+                let (next_off, clamped_t, finished) =
+                    step_tab_scroll_animation(offset, target, 500.0, dt);
+                offset = next_off;
+                target = clamped_t;
+                done = finished;
+            }
+            (offset, done)
+        };
+        let wall_secs = 4.0_f32 / 30.0;
+        let (o30, _) = simulate_after(30, wall_secs);
+        let (o60, _) = simulate_after(60, wall_secs);
+        let (o120, _) = simulate_after(120, wall_secs);
+        assert!((o30 - o60).abs() < 1e-2, "30Hz ({o30}) vs 60Hz ({o60})");
+        assert!((o120 - o60).abs() < 1e-2, "120Hz ({o120}) vs 60Hz ({o60})");
+        assert!(o60 > 144.0 * 0.85, "expected ~89% settled by 133ms, got {o60}");
+
+        let (final_off, final_done) = simulate_after(60, 0.40);
+        assert!(final_done);
+        assert_eq!(final_off, 144.0);
+    }
+
+    #[test]
+    fn tab_wheel_animated_scroll_accumulates_reverses_and_cancels_on_pixel_delta() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                for i in 0..6 {
+                    let mid = root.store.create_meeting(
+                        space_id,
+                        Some(folder_id),
+                        &format!("Wheel Tab {i}"),
+                        0,
+                        "",
+                        0,
+                        "",
+                        "",
+                    );
+                    root.tabs.push(NoteTab {
+                        meeting_id: mid,
+                        title: format!("Wheel Tab {i}"),
+                        pinned: false,
+                    });
+                    root.tab_widths.borrow_mut().insert(mid, 140.0);
+                }
+                root.tab_widths.borrow_mut().insert(meeting_id, 140.0);
+                root.tab_viewport_width.set(240.0);
+                let max_scroll = root.max_tab_scroll(240.0);
+                assert!(max_scroll > 200.0);
+
+                // 1) Rapid discrete wheel ticks accumulate onto tab_scroll_target and start animation.
+                root.tab_scroll_offset = 0.0;
+                root.tab_scroll_target = 0.0;
+                root.scroll_tabs_animated(48.0, 240.0, cx);
+                assert!(root.tab_scroll_task.is_some());
+                assert_eq!(root.tab_scroll_target, 48.0);
+                root.scroll_tabs_animated(48.0, 240.0, cx);
+                assert_eq!(root.tab_scroll_target, 96.0);
+                assert!(root.tab_scroll_task.is_some());
+
+                // 2) Mid-flight direction reversal resets target from current tab_scroll_offset.
+                root.tab_scroll_offset = 60.0;
+                root.tab_scroll_target = 180.0;
+                root.scroll_tabs_animated(-48.0, 240.0, cx);
+                assert_eq!(root.tab_scroll_target, 12.0);
+                assert!(root.tab_scroll_task.is_some());
+
+                // 3) Clamping at [0.0, max_scroll].
+                root.scroll_tabs_animated(10_000.0, 240.0, cx);
+                assert_eq!(root.tab_scroll_target, max_scroll);
+                assert!(root.tab_scroll_task.is_some());
+
+                // 4) Pixel delta cancels active animation immediately and updates 1:1.
+                root.tab_scroll_offset = 50.0;
+                root.scroll_tabs(15.0, 240.0, cx);
+                assert!(root.tab_scroll_task.is_none());
+                assert_eq!(root.tab_scroll_offset, 65.0);
+                assert_eq!(root.tab_scroll_target, 65.0);
+
+                // 5) Discrete wheel tick at lower bound does not spawn an idle animation.
+                root.tab_scroll_offset = 0.0;
+                root.tab_scroll_target = 0.0;
+                root.scroll_tabs_animated(-48.0, 240.0, cx);
+                assert!(root.tab_scroll_task.is_none());
+                assert_eq!(root.tab_scroll_offset, 0.0);
+
+                // 6) Start an animated wheel scroll and let it settle cleanly.
+                root.scroll_tabs_animated(96.0, 240.0, cx);
+                assert!(root.tab_scroll_task.is_some());
+                assert_eq!(root.tab_scroll_target, 96.0);
+            })
+            .unwrap();
+
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                win.update(cx, |root, _window, _cx| {
+                    assert!(
+                        root.tab_scroll_task.is_none(),
+                        "tab_scroll_task should clear once wheel scroll settles"
+                    );
+                    assert!(
+                        (root.tab_scroll_offset - 96.0).abs() < 0.5,
+                        "tab_scroll_offset should settle at 96.0, got {}",
+                        root.tab_scroll_offset
                     );
                 })
                 .unwrap();

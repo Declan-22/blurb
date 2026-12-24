@@ -865,23 +865,26 @@ impl gpui::RenderOnce for TabBar {
                     .pr(rem(8.))
                     .overflow_hidden()
                     .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
-                        let delta = match ev.delta {
+                        match ev.delta {
                             gpui::ScrollDelta::Pixels(p) => {
                                 let dx = p.x.as_f32();
                                 let dy = p.y.as_f32();
-                                if dx.abs() > dy.abs() { -dx } else { -dy }
+                                let delta = if dx.abs() > dy.abs() { -dx } else { -dy };
+                                let _ = root_for_wheel.update(cx, |root, cx| {
+                                    root.scroll_tabs(delta, tab_vp_w, cx);
+                                });
                             }
                             gpui::ScrollDelta::Lines(p) => {
-                                if p.x.abs() > p.y.abs() {
+                                let delta = if p.x.abs() > p.y.abs() {
                                     -p.x * 48.0
                                 } else {
                                     -p.y * 48.0
-                                }
+                                };
+                                let _ = root_for_wheel.update(cx, |root, cx| {
+                                    root.scroll_tabs_animated(delta, tab_vp_w, cx);
+                                });
                             }
-                        };
-                        let _ = root_for_wheel.update(cx, |root, cx| {
-                            root.scroll_tabs(delta, tab_vp_w, cx);
-                        });
+                        }
                         cx.stop_propagation();
                     })
                     .on_mouse_down(
@@ -1053,7 +1056,7 @@ impl gpui::RenderOnce for TabBar {
                                             div()
                                                 .relative()
                                                 .id(format!("tab-surface-{tab_id}"))
-                                                .occlude()
+                                                .block_mouse_except_scroll()
                                                 .min_w(px(0.))
                                                 .flex_1()
                                                 .h_full()
@@ -1069,33 +1072,6 @@ impl gpui::RenderOnce for TabBar {
                                                 }))
                                                 .pr(rem(28.))
                                                 .when(is_pinned, |el| el.gap(rem(5.)))
-                                                .on_scroll_wheel({
-                                                    let root = root.clone();
-                                                    move |ev: &gpui::ScrollWheelEvent, _, cx| {
-                                                        let delta = match ev.delta {
-                                                            gpui::ScrollDelta::Pixels(p) => {
-                                                                let dx = p.x.as_f32();
-                                                                let dy = p.y.as_f32();
-                                                                if dx.abs() > dy.abs() {
-                                                                    -dx
-                                                                } else {
-                                                                    -dy
-                                                                }
-                                                            }
-                                                            gpui::ScrollDelta::Lines(p) => {
-                                                                if p.x.abs() > p.y.abs() {
-                                                                    -p.x * 48.0
-                                                                } else {
-                                                                    -p.y * 48.0
-                                                                }
-                                                            }
-                                                        };
-                                                        let _ = root.update(cx, |root, cx| {
-                                                            root.scroll_tabs(delta, tab_vp_w, cx);
-                                                        });
-                                                        cx.stop_propagation();
-                                                    }
-                                                })
                                                 .on_mouse_move({
                                                     let root = root.clone();
                                                     move |ev: &gpui::MouseMoveEvent, _, cx| {

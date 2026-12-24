@@ -4677,6 +4677,10 @@ impl RootView {
 
         // Poll streamed tokens, live stage logs & shimmer animation frames without blocking GPUI
         cx.spawn(async move |this, cx| {
+            const PREVIEW_THROTTLE: Duration = Duration::from_millis(120);
+            let mut preview_dirty = false;
+            let mut last_preview_at: Option<Instant> = None;
+            let mut was_active_meeting = true;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(32))
@@ -4687,15 +4691,9 @@ impl RootView {
                             return false;
                         };
                         let target_mid = session.meeting_id;
+                        let is_active = root.active_meeting_id == Some(target_mid);
                         let events = session.drain_events();
-                        if events.is_empty() {
-                            if root.active_meeting_id == Some(target_mid)
-                                && root.view_mode == NoteViewMode::Enhanced
-                            {
-                                cx.notify();
-                            }
-                            return true;
-                        }
+                        let had_events = !events.is_empty();
                         let mut finished = false;
                         for ev in events {
                             match ev {
@@ -4708,15 +4706,7 @@ impl RootView {
                                         root.meetings.iter_mut().find(|m| m.id == target_mid)
                                     {
                                         m.enhanced_notes.push_str(&tok);
-                                        if root.active_meeting_id == Some(target_mid) {
-                                            let preview =
-                                                crate::enhance::normalize_enhanced_markdown(
-                                                    &m.enhanced_notes,
-                                                    &m.title,
-                                                );
-                                            root.enhanced_doc =
-                                                NoteDoc::from_enhanced_markdown(&preview);
-                                        }
+                                        preview_dirty = true;
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
@@ -4734,7 +4724,7 @@ impl RootView {
                                         {
                                             m.enhanced_notes = final_md.clone();
                                         }
-                                        if root.active_meeting_id == Some(target_mid) {
+                                        if is_active {
                                             root.enhanced_doc =
                                                 NoteDoc::from_enhanced_markdown(&final_md);
                                             root.refresh_enhanced_caches();
@@ -4748,6 +4738,7 @@ impl RootView {
                                         frozen_secs,
                                         cx,
                                     );
+                                    preview_dirty = false;
                                     finished = true;
                                 }
                                 EnhanceEvent::Error(err) => {
@@ -4756,10 +4747,48 @@ impl RootView {
                                 }
                             }
                         }
+
+                        // If the user switched back to the enhancing meeting, ensure we flush
+                        // the normalized preview on the next eligible tick.
+                        if !finished && is_active && !was_active_meeting {
+                            if root
+                                .meetings
+                                .iter()
+                                .find(|m| m.id == target_mid)
+                                .is_some_and(|m| !m.enhanced_notes.is_empty())
+                            {
+                                preview_dirty = true;
+                            }
+                        }
+                        was_active_meeting = is_active;
+
+                        let mut rebuilt_preview = false;
+                        if !finished
+                            && preview_dirty
+                            && is_active
+                            && last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_THROTTLE)
+                        {
+                            if let Some(m) = root.meetings.iter().find(|m| m.id == target_mid) {
+                                let preview = crate::enhance::normalize_enhanced_markdown(
+                                    &m.enhanced_notes,
+                                    &m.title,
+                                );
+                                root.enhanced_doc = NoteDoc::from_enhanced_markdown(&preview);
+                                preview_dirty = false;
+                                last_preview_at = Some(Instant::now());
+                                rebuilt_preview = true;
+                            }
+                        }
+
                         if finished {
                             root.enhance_session = None;
                         }
-                        cx.notify();
+                        if had_events
+                            || rebuilt_preview
+                            || (is_active && root.view_mode == NoteViewMode::Enhanced)
+                        {
+                            cx.notify();
+                        }
                         !finished
                     })
                     .unwrap_or(false);

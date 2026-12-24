@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
     FILLED_ICONS, ICON_DOWNLOAD, ICON_LOGO_COHERE, ICON_LOGO_KOMMA, ICON_LOGO_MOONSHINE,
@@ -846,12 +847,15 @@ pub fn render_collection_page(
         .overflow_y_scroll()
         .overflow_x_hidden()
         .bg(rgba(t.bg_canvas))
-        .flex()
-        .flex_col()
-        .items_center()
-        .px(rem(32.))
-        .py(rem(24.))
-        .child(inner.child(list))
+        .child(
+            smooth_scroll_wrapper(SmoothScrollId::Page, scroll_handle.clone(), root.clone())
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(rem(32.))
+                .py(rem(24.))
+                .child(inner.child(list)),
+        )
         .into_any_element()
 }
 
@@ -1183,18 +1187,20 @@ pub fn render_models_page(
         .overflow_y_scroll()
         .overflow_x_hidden()
         .bg(rgba(t.bg_canvas))
-        .flex()
-        .flex_col()
-        .items_center()
-        .px(rem(32.))
-        .py(rem(32.))
         .child(
-            div()
-                .w_full()
-                .max_w(rem(640.))
+            smooth_scroll_wrapper(SmoothScrollId::Page, scroll_handle.clone(), root.clone())
                 .flex()
                 .flex_col()
-                .gap(rem(24.))
+                .items_center()
+                .px(rem(32.))
+                .py(rem(32.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(rem(640.))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(24.))
                 .child(
                     div()
                         .w_full()
@@ -1332,6 +1338,7 @@ pub fn render_models_page(
                     tooltip_display,
                     tooltip_progress,
                 )),
+                ),
         )
         .into_any_element()
 }

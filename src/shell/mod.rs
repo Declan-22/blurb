@@ -13,6 +13,7 @@ pub mod pages;
 pub mod root;
 pub mod settings_modal;
 pub mod sidebar;
+pub mod smooth_scroll;
 pub mod speakers_page;
 pub mod text_field;
 pub mod tooltip;

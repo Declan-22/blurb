@@ -47,6 +47,7 @@ use super::settings_modal::{
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
+use super::smooth_scroll::{SmoothScrollController, SmoothScrollId, smooth_scroll_wrapper};
 use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
 use super::text_field::TextFieldState;
 use super::transcript_card::{
@@ -406,6 +407,7 @@ pub struct RootView {
     meeting_scroll: ScrollHandle,
     page_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
+    smooth_scroll: SmoothScrollController,
     autoscroll: Option<AutoScrollState>,
     transcript_scroll_pending: bool,
     transcript_last_scroll_y: f32,
@@ -720,6 +722,7 @@ impl RootView {
             meeting_scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
+            smooth_scroll: SmoothScrollController::new(),
             autoscroll: None,
             transcript_scroll_pending: false,
             transcript_last_scroll_y: 0.0,
@@ -901,6 +904,7 @@ impl RootView {
                 self.transcript_row_heights.borrow_mut().clear();
                 self.sticky_ts_last_idx.set(None);
                 self.sticky_ts_display_y.set(11.0);
+                self.smooth_scroll.cancel(SmoothScrollId::Meeting);
                 self.meeting_scroll.set_offset(point(px(0.), px(0.)));
                 self.fades.insert("vtab-exp-notes".to_string(), 1.0);
                 self.fades.insert("vtab-exp-enhanced".to_string(), 0.0);
@@ -2343,7 +2347,7 @@ impl RootView {
         self.block_row_heights.borrow_mut().remove(&idx);
     }
 
-    fn scroll_note_block_into_view(&self, target_idx: usize, window: &Window) {
+    fn scroll_note_block_into_view(&mut self, target_idx: usize, window: &Window) {
         let Some((top_rem, h_rem)) = estimate_block_editor_offset_rem(
             &self.note_doc.blocks,
             &self.block_row_heights.borrow(),
@@ -2358,10 +2362,12 @@ impl RootView {
         let pad_rem = 60.0_f32;
         if top_rem < scroll_y_rem {
             let target_y = (top_rem - pad_rem).max(0.0);
+            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
             self.meeting_scroll
                 .set_offset(point(px(0.0), px(-target_y * scale)));
         } else if top_rem + h_rem > scroll_y_rem + vp_h_rem {
             let target_y = (top_rem + h_rem - vp_h_rem + pad_rem).max(0.0);
+            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
             self.meeting_scroll
                 .set_offset(point(px(0.0), px(-target_y * scale)));
         }
@@ -3639,6 +3645,7 @@ impl RootView {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let new_max = r.meeting_scroll.max_offset().y.as_f32().max(0.0);
+                r.smooth_scroll.cancel(SmoothScrollId::Meeting);
                 r.meeting_scroll.set_offset(point(px(0.0), px(-new_max)));
                 r.transcript_scroll_pending = false;
                 cx.notify();
@@ -3726,6 +3733,7 @@ impl RootView {
             self.schedule_meeting_scroll_bottom(cx);
         } else {
             self.transcript_scroll_pending = false;
+            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
             self.meeting_scroll.set_offset(point(px(0.), px(0.)));
         }
         if mode != NoteViewMode::Enhanced {
@@ -4174,6 +4182,7 @@ impl RootView {
                         return;
                     }
                     let new_max = r.transcript_scroll.max_offset().y.as_f32().max(0.0);
+                    r.smooth_scroll.cancel(SmoothScrollId::Transcript);
                     r.transcript_scroll
                         .set_offset(point(px(0.0), px(-new_max)));
                     cx.notify();
@@ -4796,6 +4805,7 @@ impl RootView {
         max_y: f32,
         cx: &mut Context<Self>,
     ) {
+        self.smooth_scroll.cancel(SmoothScrollId::Transcript);
         let travel = (track_h - thumb_h).max(1.0);
         let cur_scroll_y = (-self.transcript_scroll.offset().y.as_f32()).clamp(0.0, max_y);
         let start_scroll_y = if on_thumb {
@@ -4817,6 +4827,7 @@ impl RootView {
         };
         let delta = mouse_y - origin_y;
         let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
+        self.smooth_scroll.cancel(SmoothScrollId::Transcript);
         self.transcript_scroll
             .set_offset(point(px(0.0), px(-next_y)));
         cx.notify();
@@ -4836,6 +4847,7 @@ impl RootView {
         let Some(modal) = self.speaker_merge_modal.as_ref() else {
             return;
         };
+        self.smooth_scroll.cancel(SmoothScrollId::SpeakerMergeList);
         let travel = (track_h - thumb_h).max(1.0);
         let cur_scroll_y = (-modal.list_scroll.offset().y.as_f32()).clamp(0.0, max_y);
         let start_scroll_y = if on_thumb {
@@ -4861,6 +4873,7 @@ impl RootView {
         };
         let delta = mouse_y - origin_y;
         let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
+        self.smooth_scroll.cancel(SmoothScrollId::SpeakerMergeList);
         modal.list_scroll.set_offset(point(px(0.0), px(-next_y)));
         cx.notify();
     }
@@ -6870,6 +6883,41 @@ impl RootView {
         title[..byte_idx].chars().count()
     }
 
+    pub fn handle_smooth_scroll_lines(
+        &mut self,
+        id: SmoothScrollId,
+        handle: ScrollHandle,
+        delta_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .smooth_scroll
+            .enqueue_lines(id, handle, delta_y, Instant::now())
+        {
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+    }
+
+    fn schedule_smooth_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, window, cx| {
+            let step = this.smooth_scroll.step(Instant::now());
+            if step.meeting_changed {
+                this.animate_sticky_ts(cx);
+            }
+            if step.any_changed {
+                cx.notify();
+            }
+            if step.keep_animating {
+                this.schedule_smooth_scroll_frame(window, cx);
+            }
+        });
+    }
+
+    pub fn cancel_smooth_scroll(&mut self, id: SmoothScrollId) {
+        self.smooth_scroll.cancel(id);
+    }
+
     pub fn stop_autoscroll(&mut self, cx: &mut Context<Self>) {
         if self.autoscroll.take().is_some() {
             cx.notify();
@@ -6882,6 +6930,7 @@ impl RootView {
         origin: Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.smooth_scroll.cancel_all();
         if self.autoscroll.take().is_some() {
             cx.notify();
             return;
@@ -9974,19 +10023,25 @@ impl RootView {
                             }))
                             .size_full()
                             .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .px(rem(56.))
-                            .pt(rem(12.))
-                            .pb(rem(96.))
                             .child(
-                                div()
-                                    .w_full()
-                                    .max_w(rem(self.note_col_width))
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
+                                smooth_scroll_wrapper(
+                                    SmoothScrollId::Meeting,
+                                    self.meeting_scroll.clone(),
+                                    root.clone(),
+                                )
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .px(rem(56.))
+                                .pt(rem(12.))
+                                .pb(rem(96.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(rem(self.note_col_width))
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
                                     .child(match self.view_mode {
                                         NoteViewMode::MyNotes => {
                                             if (self.last_note_col_width.get() - self.note_col_width)
@@ -10084,6 +10139,7 @@ impl RootView {
                                             window,
                                         ),
                                     }),
+                                ),
                             ),
                     )
                     // Top downward gradient fade over the note/bubble column only (leaves left timestamp gutter 100% crisp)
@@ -10218,6 +10274,7 @@ impl RootView {
     }
 
     pub fn jump_transcript_to_top(&mut self, cx: &mut Context<Self>) {
+        self.smooth_scroll.cancel(SmoothScrollId::Meeting);
         self.meeting_scroll.set_offset(point(px(0.), px(0.)));
         self.transcript_last_scroll_y = 0.0;
         self.transcript_jump_dir = None;
@@ -10227,6 +10284,7 @@ impl RootView {
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.smooth_scroll.cancel(SmoothScrollId::Meeting);
         let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
         self.meeting_scroll.set_offset(point(px(0.), px(-max_y)));
         self.transcript_last_scroll_y = max_y;
@@ -13999,6 +14057,88 @@ mod tests {
                 root.handle_key_down(&key_down_event("escape", None, false), window, cx);
                 assert!(!root.audio_settings_open);
                 assert!(root.overlays.is_empty());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn smooth_scroll_cancels_on_autoscroll_jumps_and_scrollbar_drag() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                // 1) Programmatic jump to top / bottom cancels Meeting smooth scroll
+                assert!(root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Meeting,
+                    2000.0,
+                    -120.0
+                ));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                root.jump_transcript_to_top(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                // Next frame with no active tracks clears frame_scheduled with zero idle redraws
+                let idle_step = root.smooth_scroll.step(Instant::now());
+                assert!(!idle_step.any_changed);
+                assert!(!idle_step.keep_animating);
+                assert!(!root.smooth_scroll.is_frame_scheduled());
+
+                assert!(root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Meeting,
+                    2000.0,
+                    -120.0
+                ));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                root.jump_transcript_to_bottom(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+
+                // 2) start_autoscroll cancels all active smooth scroll tracks
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Page,
+                    2000.0,
+                    -120.0,
+                );
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Sidebar,
+                    2000.0,
+                    -80.0,
+                );
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Page));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Sidebar));
+                root.start_autoscroll(root.page_scroll.clone(), point(px(100.), px(100.)), cx);
+                assert!(!root.smooth_scroll.has_active_tracks());
+
+                // 3) Transcript scrollbar drag cancels Transcript smooth scroll
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Transcript,
+                    2000.0,
+                    -120.0,
+                );
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Transcript));
+                root.begin_transcript_scrollbar_drag(50.0, 20.0, true, 40.0, 200.0, 1000.0, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Transcript));
+                root.handle_transcript_mouse_up(cx);
+
+                // 4) Pixel scroll cancellation (cancel_smooth_scroll) clears only the targeted track
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Meeting,
+                    2000.0,
+                    -100.0,
+                );
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerMergeList,
+                    1000.0,
+                    -60.0,
+                );
+                root.cancel_smooth_scroll(SmoothScrollId::SpeakerMergeList);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerMergeList));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                root.cancel_smooth_scroll(SmoothScrollId::Meeting);
+                assert!(!root.smooth_scroll.has_active_tracks());
             })
             .unwrap();
             cx.spawn(async move |cx| {

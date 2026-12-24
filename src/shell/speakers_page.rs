@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use crate::diarize::SpeakerSampleFile;
 use crate::icons::{
     ICON_PLAY, ICON_PLUS, ICON_RECORD_DESKTOP, ICON_RECORD_MIC, ICON_RENAME, ICON_SPEAKERS,
@@ -82,23 +83,25 @@ pub fn render_speakers_page(
         .h_full()
         .overflow_y_scroll()
         .bg(rgba(t.bg_canvas))
-        .flex()
-        .flex_col()
-        .items_center()
-        .px(rem(32.))
-        .py(rem(32.))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root_bg_close.update(cx, |r, cx| {
                 r.close_speaker_clips_popover(cx);
             });
         })
         .child(
-            div()
-                .w_full()
-                .max_w(rem(640.))
+            smooth_scroll_wrapper(SmoothScrollId::Page, scroll_handle.clone(), root.clone())
                 .flex()
                 .flex_col()
-                .gap(rem(18.))
+                .items_center()
+                .px(rem(32.))
+                .py(rem(32.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(rem(640.))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(18.))
                 // Page header
                 .child(
                     div()
@@ -385,6 +388,7 @@ pub fn render_speakers_page(
                             })),
                     )
                 }),
+                ),
         )
         .into_any_element()
 }

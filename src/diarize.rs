@@ -68,6 +68,13 @@ const MIN_FIXED_SEG_SAMPLES: usize = SAMPLE_RATE;
 /// Cosine similarity threshold for matching a 2s+ utterance to an existing in-meeting cluster.
 /// Expressive/interview speech for the same speaker can dip to ~0.36; different speakers are typically < 0.25.
 const CLUSTER_MATCH_THRESHOLD: f32 = 0.36;
+/// Stricter same-speaker threshold used when the user specifies an expected speaker count `K`
+/// and fewer than `K` speakers have been discovered so far — prevents similar voices (e.g. same
+/// accent with slight pitch difference) from collapsing into a single cluster.
+const EXPECTED_SPLIT_THRESHOLD: f32 = 0.56;
+/// Minimum intra-vs-inter cosine separation required for 2-means bimodal splitting of a cluster
+/// when `clusters.len() < expected_speakers`.
+const BIMODAL_SEPARATION_MIN: f32 = 0.08;
 /// Softer match threshold for short clips (0.8s..2.0s) against existing clusters (read-only, never pollutes centroid).
 const SHORT_CLUSTER_MATCH_THRESHOLD: f32 = 0.32;
 /// Slight continuity bonus for the immediately preceding speaker to prevent jitter.
@@ -524,6 +531,10 @@ pub struct SpeakerAssignment {
 struct LocalCluster {
     /// Multi-centroid L2-normalized embeddings (up to 4) for rock-solid same-speaker clustering.
     embeddings: Vec<Vec<f32>>,
+    /// Recent clean 2s+ `(embedding, clip)` pairs retained while `expected_speakers` is set and
+    /// `clusters.len() < expected_speakers`, enabling automatic 2-means bimodal splitting when
+    /// two very similar voices initially land in the same cluster.
+    recent_embs: Vec<(Vec<f32>, Vec<f32>)>,
     /// Up to 3 short trimmed audio clips (<= 4s each) saved to disk if auto-promoted.
     clips: Vec<Vec<f32>>,
     count: usize,
@@ -567,6 +578,9 @@ pub enum DiarizerSync {
         speaker_ids: Vec<i64>,
         saved_profiles: Vec<SpeakerProfileRecord>,
     },
+    SetExpectedSpeakers {
+        expected_speakers: Option<u8>,
+    },
 }
 
 /// Stateful per-meeting online speaker diarizer + saved-speaker recognizer.
@@ -575,6 +589,10 @@ pub struct MeetingDiarizer {
     /// When non-empty, closed-set mode: only match against these saved speaker IDs
     /// and never spawn anonymous `Speaker N` clusters.
     restricted_speaker_ids: Vec<i64>,
+    /// Optional expected speaker count hint for open-set (`Any speaker`) mode (1..=12).
+    /// When set, uses a stricter split threshold + 2-means bimodal detection until `K`
+    /// clusters are discovered, then caps clustering at `K` speakers.
+    expected_speakers: Option<u8>,
     clusters: Vec<LocalCluster>,
     last_cluster_idx: Option<usize>,
     last_utterance_ms: i64,
@@ -584,10 +602,12 @@ impl MeetingDiarizer {
     pub fn new(
         saved_profiles: Vec<SpeakerProfileRecord>,
         restricted_speaker_ids: Vec<i64>,
+        expected_speakers: Option<u8>,
     ) -> Self {
         Self {
             saved_profiles,
             restricted_speaker_ids,
+            expected_speakers: expected_speakers.map(|c| c.clamp(1, 12)),
             clusters: Vec::new(),
             last_cluster_idx: None,
             last_utterance_ms: 0,
@@ -724,6 +744,14 @@ impl MeetingDiarizer {
                     self.last_cluster_idx = None;
                 }
             }
+            DiarizerSync::SetExpectedSpeakers { expected_speakers } => {
+                self.expected_speakers = expected_speakers.map(|c| c.clamp(1, 12));
+                if self.expected_speakers.is_none() {
+                    for c in &mut self.clusters {
+                        c.recent_embs.clear();
+                    }
+                }
+            }
         }
     }
 
@@ -833,6 +861,7 @@ impl MeetingDiarizer {
             };
             self.clusters.push(LocalCluster {
                 embeddings: init_embs,
+                recent_embs: Vec::new(),
                 clips: Vec::new(),
                 count: 1,
                 total_speech_samples: samples.len(),
@@ -882,7 +911,40 @@ impl MeetingDiarizer {
 
         let emb = embedder.extract_embedding(samples).ok()?;
         let is_short = samples.len() < MIN_NEW_CLUSTER_SAMPLES;
-        let match_thresh = if is_short {
+        let expected_k = self.expected_speakers.map(|k| k as usize);
+        let seeking_more = expected_k.is_some_and(|k| self.clusters.len() < k);
+        let at_k_cap = expected_k.is_some_and(|k| self.clusters.len() >= k);
+
+        // Solo speaker fast path: once speaker 1 exists, assign all utterances to cluster 0.
+        if expected_k == Some(1) && !self.clusters.is_empty() {
+            self.last_utterance_ms = start_ms;
+            if !is_short {
+                let c = &mut self.clusters[0];
+                merge_speaker_embedding(&mut c.embeddings, emb);
+                if c.clips.len() < 3 && !c.auto_promoted {
+                    c.clips.push(cap_clip_samples(samples));
+                }
+                c.count += 1;
+                c.total_speech_samples += samples.len();
+            }
+            let auto_created = self.maybe_promote_cluster(0);
+            self.last_cluster_idx = Some(0);
+            let c = &self.clusters[0];
+            return Some(SpeakerAssignment {
+                speaker_id: c.speaker_id,
+                label: c.label.clone(),
+                color_idx: c.color_idx,
+                auto_created,
+            });
+        }
+
+        let match_thresh = if seeking_more {
+            if is_short {
+                0.44
+            } else {
+                EXPECTED_SPLIT_THRESHOLD
+            }
+        } else if is_short {
             SHORT_CLUSTER_MATCH_THRESHOLD
         } else {
             CLUSTER_MATCH_THRESHOLD
@@ -890,25 +952,40 @@ impl MeetingDiarizer {
         self.last_utterance_ms = start_ms;
 
         // 1. Compare against existing in-meeting clusters first (multi-centroid max similarity).
-        let mut best_cluster: Option<(usize, f32)> = None;
+        // When hunting for remaining expected speakers (`seeking_more`), omit the continuity bonus
+        // so back-and-forth similar voices aren't pulled back into the previous speaker's cluster.
+        let mut best_cluster: Option<(usize, f32, f32)> = None; // (idx, boosted_sim, raw_sim)
+        let mut second_raw_sim: f32 = -1.0;
         for (i, c) in self.clusters.iter().enumerate() {
-            let mut sim = c
+            let raw = c
                 .embeddings
                 .iter()
                 .map(|ce| cosine_similarity(&emb, ce))
                 .fold(-1.0_f32, f32::max);
-            if self.last_cluster_idx == Some(i) {
-                sim += CONTINUITY_BONUS;
+            let mut boosted = raw;
+            if !seeking_more && self.last_cluster_idx == Some(i) {
+                boosted += if at_k_cap { 0.03 } else { CONTINUITY_BONUS };
             }
-            if best_cluster.is_none_or(|(_, best_sim)| sim > best_sim) {
-                best_cluster = Some((i, sim));
+            if let Some((_, best_boosted, best_raw)) = best_cluster {
+                if boosted > best_boosted {
+                    second_raw_sim = second_raw_sim.max(best_raw);
+                    best_cluster = Some((i, boosted, raw));
+                } else if raw > second_raw_sim {
+                    second_raw_sim = raw;
+                }
+            } else {
+                best_cluster = Some((i, boosted, raw));
             }
         }
 
-        if let Some((idx, sim)) = best_cluster {
-            if sim >= match_thresh {
-                // Only update centroids with clean 2s+ clips so short noisy turns never drift a cluster.
-                if !is_short {
+        // If we already discovered all K expected speakers, always route to the closest of the K
+        // clusters (closed-set over the K discovered speakers) instead of spawning a (K+1)-th.
+        if at_k_cap {
+            if let Some((idx, _, raw_sim)) = best_cluster {
+                // Only adapt cluster centroids when the match is confident and has a clear margin
+                // over the runner-up so two similar voices never bleed into each other.
+                let margin_ok = second_raw_sim < 0.0 || (raw_sim - second_raw_sim) >= 0.04;
+                if !is_short && raw_sim >= CLUSTER_MATCH_THRESHOLD && margin_ok {
                     let c = &mut self.clusters[idx];
                     merge_speaker_embedding(&mut c.embeddings, emb);
                     if c.clips.len() < 3 && !c.auto_promoted {
@@ -917,43 +994,57 @@ impl MeetingDiarizer {
                     c.count += 1;
                     c.total_speech_samples += samples.len();
                 }
+                let auto_created = self.maybe_promote_cluster(idx);
+                self.last_cluster_idx = Some(idx);
+                let c = &self.clusters[idx];
+                return Some(SpeakerAssignment {
+                    speaker_id: c.speaker_id,
+                    label: c.label.clone(),
+                    color_idx: c.color_idx,
+                    auto_created,
+                });
+            }
+        }
 
-                // If still anonymous, check if averaged embedding now matches a saved profile;
-                // otherwise auto-promote to the Speakers tab once we have >= 2 clean 2s+ turns or >= 5s speech.
-                let mut auto_created = None;
-                if self.clusters[idx].speaker_id.is_none() && !self.clusters[idx].auto_promoted {
-                    let avg = average_embeddings(&self.clusters[idx].embeddings);
-                    let matched = self
-                        .match_saved_profile(&avg)
-                        .map(|p| (p.id, p.name.clone(), p.color_idx));
-                    if let Some((pid, pname, pcolor)) = matched {
-                        let already_bound = self
-                            .clusters
-                            .iter()
-                            .enumerate()
-                            .any(|(j, c)| j != idx && c.speaker_id == Some(pid));
-                        if !already_bound {
-                            self.clusters[idx].speaker_id = Some(pid);
-                            self.clusters[idx].label = pname;
-                            self.clusters[idx].color_idx = pcolor;
-                            self.clusters[idx].clips.clear();
+        if let Some((idx, sim, raw_sim)) = best_cluster {
+            if sim >= match_thresh {
+                // Only update centroids with clean 2s+ clips so short noisy turns never drift a cluster.
+                if !is_short {
+                    let clip = cap_clip_samples(samples);
+                    if seeking_more {
+                        let c = &mut self.clusters[idx];
+                        if c.recent_embs.len() >= 16 {
+                            c.recent_embs.remove(0);
                         }
-                    } else if self.clusters[idx].count >= 2
-                        || self.clusters[idx].total_speech_samples >= SAMPLE_RATE * 5
-                    {
-                        self.clusters[idx].auto_promoted = true;
-                        let clips = std::mem::take(&mut self.clusters[idx].clips);
-                        let c = &self.clusters[idx];
-                        auto_created = Some(AutoCreatedSpeaker {
-                            name: c.label.clone(),
-                            color_idx: c.color_idx,
-                            embeddings: c.embeddings.clone(),
-                            sample_count: c.count as i64,
-                            clips,
-                        });
+                        c.recent_embs.push((emb.clone(), clip.clone()));
+                        // While seeking more speakers, only merge very high-confidence matches into
+                        // the cluster's multi-centroid list so a similar second voice doesn't pollute it.
+                        if raw_sim >= 0.62 {
+                            merge_speaker_embedding(&mut c.embeddings, emb);
+                        }
+                        if c.clips.len() < 3 && !c.auto_promoted {
+                            c.clips.push(clip);
+                        }
+                        c.count += 1;
+                        c.total_speech_samples += samples.len();
+
+                        // Bimodal 2-means check: if two very similar voices both landed in this
+                        // cluster (> 0.56 similarity), detect the bimodal pattern and split cleanly!
+                        if let Some(split_res) = self.try_bimodal_split(idx) {
+                            return Some(split_res);
+                        }
+                    } else {
+                        let c = &mut self.clusters[idx];
+                        merge_speaker_embedding(&mut c.embeddings, emb);
+                        if c.clips.len() < 3 && !c.auto_promoted {
+                            c.clips.push(clip);
+                        }
+                        c.count += 1;
+                        c.total_speech_samples += samples.len();
                     }
                 }
 
+                let auto_created = self.maybe_promote_cluster(idx);
                 self.last_cluster_idx = Some(idx);
                 let c = &self.clusters[idx];
                 return Some(SpeakerAssignment {
@@ -977,10 +1068,18 @@ impl MeetingDiarizer {
             return None;
         }
 
+        let clip = cap_clip_samples(samples);
+        let init_recent = if expected_k.is_some() && !is_short {
+            vec![(emb.clone(), clip.clone())]
+        } else {
+            Vec::new()
+        };
+
         let (new_cluster, auto_created) = if let Some((pid, pname, pcolor)) = matched_profile {
             (
                 LocalCluster {
                     embeddings: vec![emb],
+                    recent_embs: init_recent,
                     clips: Vec::new(),
                     count: 1,
                     total_speech_samples: samples.len(),
@@ -996,7 +1095,6 @@ impl MeetingDiarizer {
             let label = self.next_unique_speaker_name();
             let promote_now = samples.len() >= SAMPLE_RATE * 5;
             let embs = vec![emb];
-            let clip = cap_clip_samples(samples);
             let auto = if promote_now {
                 Some(AutoCreatedSpeaker {
                     name: label.clone(),
@@ -1011,6 +1109,7 @@ impl MeetingDiarizer {
             (
                 LocalCluster {
                     embeddings: embs,
+                    recent_embs: init_recent,
                     clips: if promote_now { Vec::new() } else { vec![clip] },
                     count: 1,
                     total_speech_samples: samples.len(),
@@ -1031,8 +1130,227 @@ impl MeetingDiarizer {
         };
         let idx = self.clusters.len();
         self.clusters.push(new_cluster);
+        if expected_k.is_some_and(|k| self.clusters.len() >= k) {
+            for c in &mut self.clusters {
+                c.recent_embs.clear();
+            }
+        }
         self.last_cluster_idx = Some(idx);
         Some(assignment)
+    }
+
+    /// Check if anonymous cluster `idx` now matches a saved profile or is ready to auto-promote.
+    fn maybe_promote_cluster(&mut self, idx: usize) -> Option<AutoCreatedSpeaker> {
+        if self.clusters[idx].speaker_id.is_some() || self.clusters[idx].auto_promoted {
+            return None;
+        }
+        let avg = average_embeddings(&self.clusters[idx].embeddings);
+        let matched = self
+            .match_saved_profile(&avg)
+            .map(|p| (p.id, p.name.clone(), p.color_idx));
+        if let Some((pid, pname, pcolor)) = matched {
+            let already_bound = self
+                .clusters
+                .iter()
+                .enumerate()
+                .any(|(j, c)| j != idx && c.speaker_id == Some(pid));
+            if !already_bound {
+                self.clusters[idx].speaker_id = Some(pid);
+                self.clusters[idx].label = pname;
+                self.clusters[idx].color_idx = pcolor;
+                self.clusters[idx].clips.clear();
+                return None;
+            }
+        }
+        if self.clusters[idx].count >= 2
+            || self.clusters[idx].total_speech_samples >= SAMPLE_RATE * 5
+        {
+            self.clusters[idx].auto_promoted = true;
+            let clips = std::mem::take(&mut self.clusters[idx].clips);
+            let c = &self.clusters[idx];
+            return Some(AutoCreatedSpeaker {
+                name: c.label.clone(),
+                color_idx: c.color_idx,
+                embeddings: c.embeddings.clone(),
+                sample_count: c.count as i64,
+                clips,
+            });
+        }
+        None
+    }
+
+    /// Detect if a cluster holding `>= 4` clean utterances actually contains two distinct,
+    /// similar-sounding voices (bimodal distribution) via spherical 2-means.
+    /// If cleanly separable (`avg_intra - inter >= BIMODAL_SEPARATION_MIN` with `>= 2` utterances
+    /// per side), splits into two clusters and returns the assignment for the latest utterance.
+    fn try_bimodal_split(&mut self, idx: usize) -> Option<SpeakerAssignment> {
+        let items = &self.clusters[idx].recent_embs;
+        let n = items.len();
+        if n < 4 {
+            return None;
+        }
+
+        // Seed 2-means with the farthest pair (lowest cosine similarity).
+        let mut seed_a = 0usize;
+        let mut seed_b = 1usize;
+        let mut min_sim = f32::INFINITY;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let s = cosine_similarity(&items[i].0, &items[j].0);
+                if s < min_sim {
+                    min_sim = s;
+                    seed_a = i;
+                    seed_b = j;
+                }
+            }
+        }
+
+        let mut ca = items[seed_a].0.clone();
+        let mut cb = items[seed_b].0.clone();
+        let mut assign = vec![0u8; n];
+
+        for _ in 0..6 {
+            let mut sum_a = vec![0.0_f32; ca.len()];
+            let mut sum_b = vec![0.0_f32; cb.len()];
+            let mut cnt_a = 0usize;
+            let mut cnt_b = 0usize;
+
+            for (i, (e, _)) in items.iter().enumerate() {
+                if cosine_similarity(e, &ca) >= cosine_similarity(e, &cb) {
+                    assign[i] = 0;
+                    for (acc, &v) in sum_a.iter_mut().zip(e.iter()) {
+                        *acc += v;
+                    }
+                    cnt_a += 1;
+                } else {
+                    assign[i] = 1;
+                    for (acc, &v) in sum_b.iter_mut().zip(e.iter()) {
+                        *acc += v;
+                    }
+                    cnt_b += 1;
+                }
+            }
+            if cnt_a < 2 || cnt_b < 2 {
+                return None;
+            }
+            l2_normalize(&mut sum_a);
+            l2_normalize(&mut sum_b);
+            ca = sum_a;
+            cb = sum_b;
+        }
+
+        // Verify genuine bimodal separation (intra-cluster cohesion clearly beats inter-cluster sim).
+        let mut intra_sum = 0.0_f32;
+        for (i, (e, _)) in items.iter().enumerate() {
+            let c = if assign[i] == 0 { &ca } else { &cb };
+            intra_sum += cosine_similarity(e, c);
+        }
+        let avg_intra = intra_sum / (n as f32);
+        let inter_sim = cosine_similarity(&ca, &cb);
+        if (avg_intra - inter_sim) < BIMODAL_SEPARATION_MIN {
+            return None;
+        }
+
+        // Keep group 0 on the existing cluster (anchor to earliest utterance so speaker 1 stays stable).
+        let keep_label = assign[0];
+        let latest_is_new = assign[n - 1] != keep_label;
+        let moved = std::mem::take(&mut self.clusters[idx].recent_embs);
+        let mut group_keep: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        let mut group_new: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        for (i, pair) in moved.into_iter().enumerate() {
+            if assign[i] == keep_label {
+                group_keep.push(pair);
+            } else {
+                group_new.push(pair);
+            }
+        }
+
+        // Rebuild existing cluster's centroids cleanly from group_keep.
+        let mut keep_embs = Vec::new();
+        for (e, _) in &group_keep {
+            merge_speaker_embedding(&mut keep_embs, e.clone());
+        }
+        self.clusters[idx].embeddings = keep_embs;
+        self.clusters[idx].count = group_keep.len();
+        self.clusters[idx].recent_embs = group_keep;
+
+        // Build new cluster from group_new.
+        let mut new_embs = Vec::new();
+        let mut new_clips = Vec::new();
+        for (e, clip) in &group_new {
+            merge_speaker_embedding(&mut new_embs, e.clone());
+            if new_clips.len() < 3 {
+                new_clips.push(clip.clone());
+            }
+        }
+        let avg_new = average_embeddings(&new_embs);
+        let matched_profile = self
+            .match_saved_profile(&avg_new)
+            .filter(|p| !self.clusters.iter().any(|c| c.speaker_id == Some(p.id)))
+            .map(|p| (p.id, p.name.clone(), p.color_idx));
+
+        let (new_cluster, new_auto) = if let Some((pid, pname, pcolor)) = matched_profile {
+            (
+                LocalCluster {
+                    embeddings: new_embs,
+                    recent_embs: group_new,
+                    clips: Vec::new(),
+                    count: 2,
+                    total_speech_samples: SAMPLE_RATE * 5,
+                    speaker_id: Some(pid),
+                    label: pname,
+                    color_idx: pcolor,
+                    auto_promoted: false,
+                },
+                None,
+            )
+        } else {
+            let color_idx = self.pick_next_color();
+            let label = self.next_unique_speaker_name();
+            let auto = AutoCreatedSpeaker {
+                name: label.clone(),
+                color_idx,
+                embeddings: new_embs.clone(),
+                sample_count: group_new.len() as i64,
+                clips: new_clips,
+            };
+            (
+                LocalCluster {
+                    embeddings: new_embs,
+                    recent_embs: group_new,
+                    clips: Vec::new(),
+                    count: 2,
+                    total_speech_samples: SAMPLE_RATE * 5,
+                    speaker_id: None,
+                    label,
+                    color_idx,
+                    auto_promoted: true,
+                },
+                Some(auto),
+            )
+        };
+
+        let new_idx = self.clusters.len();
+        self.clusters.push(new_cluster);
+
+        if self
+            .expected_speakers
+            .is_some_and(|k| self.clusters.len() >= k as usize)
+        {
+            for c in &mut self.clusters {
+                c.recent_embs.clear();
+            }
+        }
+
+        let target_idx = if latest_is_new { new_idx } else { idx };
+        self.last_cluster_idx = Some(target_idx);
+        let c = &self.clusters[target_idx];
+        Some(SpeakerAssignment {
+            speaker_id: c.speaker_id,
+            label: c.label.clone(),
+            color_idx: c.color_idx,
+            auto_created: if latest_is_new { new_auto } else { None },
+        })
     }
 
     /// Generate the lowest `Speaker N` name that does not collide (case-insensitively)

@@ -1149,6 +1149,7 @@ mod tests {
             enhanced_notes: enhanced_notes.to_string(),
             template_id: String::new(),
             restricted_speaker_ids: Vec::new(),
+            expected_speakers: None,
             speaker_names: Vec::new(),
             first_transcript_text: String::new(),
         }

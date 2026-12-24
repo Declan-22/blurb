@@ -72,6 +72,8 @@ pub struct MeetingRecord {
     pub template_id: String,
     /// Optional closed-set speaker restriction for diarization (empty = Any speaker / auto-detect).
     pub restricted_speaker_ids: Vec<i64>,
+    /// Optional expected speaker count hint for open-set (`Any speaker`) diarization (1..=12).
+    pub expected_speakers: Option<u8>,
     /// Deduplicated recognized speaker names from this meeting's transcript, in order of appearance.
     pub speaker_names: Vec<String>,
     /// First non-empty transcript bubble text for snippet fallback.
@@ -269,7 +271,8 @@ impl Store {
                  raw_notes         TEXT NOT NULL DEFAULT '',
                  enhanced_notes    TEXT NOT NULL DEFAULT '',
                  template_id       TEXT NOT NULL DEFAULT '',
-                 restricted_speakers TEXT NOT NULL DEFAULT ''
+                 restricted_speakers TEXT NOT NULL DEFAULT '',
+                 expected_speakers INTEGER
              );
              CREATE TABLE IF NOT EXISTS speaker_profiles (
                  id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -344,6 +347,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE meetings ADD COLUMN restricted_speakers TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meetings ADD COLUMN expected_speakers INTEGER",
             [],
         );
 
@@ -756,7 +763,7 @@ impl Store {
         }
 
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers
+            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers, expected_speakers
              FROM meetings ORDER BY created_at DESC",
         ) else {
             return Vec::new();
@@ -768,6 +775,11 @@ impl Store {
                 .split(',')
                 .filter_map(|s| s.trim().parse::<i64>().ok())
                 .collect();
+            let expected_speakers: Option<u8> = r
+                .get::<_, Option<i64>>(11)
+                .ok()
+                .flatten()
+                .and_then(|v| if (1..=12).contains(&v) { Some(v as u8) } else { None });
             Ok(MeetingRecord {
                 id,
                 space_id: r.get(1)?,
@@ -780,6 +792,7 @@ impl Store {
                 enhanced_notes: r.get(8)?,
                 template_id: r.get::<_, String>(9).unwrap_or_default(),
                 restricted_speaker_ids,
+                expected_speakers,
                 speaker_names: Vec::new(),
                 first_transcript_text: String::new(),
             })
@@ -874,6 +887,14 @@ impl Store {
         let _ = self.conn.execute(
             "UPDATE meetings SET restricted_speakers = ?1 WHERE id = ?2",
             rusqlite::params![encoded, id],
+        );
+    }
+
+    pub fn update_meeting_expected_speakers(&self, id: i64, count: Option<u8>) {
+        let val: Option<i64> = count.map(|c| c.clamp(1, 12) as i64);
+        let _ = self.conn.execute(
+            "UPDATE meetings SET expected_speakers = ?1 WHERE id = ?2",
+            rusqlite::params![val, id],
         );
     }
 
@@ -1676,7 +1697,7 @@ mod tests {
         // 4. Store::meetings main listing ordered by created_at DESC
         let meetings_plan = explain_plan(
             &store.conn,
-            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers
+            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers, expected_speakers
              FROM meetings ORDER BY created_at DESC",
         );
         let meetings_plan_str = meetings_plan.join("\n");

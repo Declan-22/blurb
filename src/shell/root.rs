@@ -256,6 +256,7 @@ pub enum FocusTarget {
     Notes,
     TranscriptSearch,
     SpeakerName,
+    DiarizeCount,
 }
 
 struct EnhanceBannerExit {
@@ -328,6 +329,8 @@ pub struct RootView {
     copy_wrap_hovered: bool,
     diarize_menu_open: bool,
     diarize_wrap_hovered: bool,
+    diarize_count_editor_open: bool,
+    diarize_count_draft: String,
     copy_notes_raw_default: bool,
     copy_transcript_raw_default: bool,
     icon_picker_open: bool,
@@ -625,6 +628,8 @@ impl RootView {
             copy_wrap_hovered: false,
             diarize_menu_open: false,
             diarize_wrap_hovered: false,
+            diarize_count_editor_open: false,
+            diarize_count_draft: String::new(),
             copy_notes_raw_default,
             copy_transcript_raw_default,
             icon_picker_open: false,
@@ -3544,6 +3549,7 @@ impl RootView {
             FocusTarget::Notes => self.view_mode == NoteViewMode::MyNotes,
             FocusTarget::TranscriptSearch => self.transcript_search_open,
             FocusTarget::SpeakerName => false,
+            FocusTarget::DiarizeCount => self.diarize_menu_open && self.diarize_count_editor_open,
         }
     }
 
@@ -4924,9 +4930,14 @@ impl RootView {
             self.close_copy_menu(cx);
             self.close_enhanced_menu(cx);
             self.close_folder_picker(cx);
+            self.diarize_count_editor_open = false;
             self.animate_fade("tr-diarize-exp", 1.0, cx);
             self.animate_fade("tr-diarize-menu-fade", 1.0, cx);
         } else {
+            self.diarize_count_editor_open = false;
+            if self.focus_target == FocusTarget::DiarizeCount {
+                self.focus_target = FocusTarget::Notes;
+            }
             self.clear_fades_with_prefix("tr-dz-");
             self.animate_fade("tr-diarize-menu-fade", 0.0, cx);
             if !self.diarize_wrap_hovered {
@@ -4939,6 +4950,10 @@ impl RootView {
     pub fn close_diarize_menu(&mut self, cx: &mut Context<Self>) {
         if self.diarize_menu_open {
             self.diarize_menu_open = false;
+            self.diarize_count_editor_open = false;
+            if self.focus_target == FocusTarget::DiarizeCount {
+                self.focus_target = FocusTarget::Notes;
+            }
             self.clear_fades_with_prefix("tr-dz-");
             self.animate_fade("tr-diarize-menu-fade", 0.0, cx);
             if !self.diarize_wrap_hovered {
@@ -4946,6 +4961,70 @@ impl RootView {
             }
             cx.notify();
         }
+    }
+
+    pub fn toggle_diarize_count_editor(&mut self, cx: &mut Context<Self>) {
+        let opening = !self.diarize_count_editor_open;
+        self.diarize_count_editor_open = opening;
+        if opening {
+            let cur = self
+                .active_meeting_id
+                .and_then(|mid| self.meetings.iter().find(|m| m.id == mid))
+                .and_then(|m| m.expected_speakers);
+            self.diarize_count_draft = cur.map(|c| c.to_string()).unwrap_or_default();
+            self.focus_target = FocusTarget::DiarizeCount;
+            self.reset_caret_blink();
+        } else if self.focus_target == FocusTarget::DiarizeCount {
+            self.focus_target = FocusTarget::Notes;
+        }
+        cx.notify();
+    }
+
+    pub fn focus_diarize_count_input(&mut self, cx: &mut Context<Self>) {
+        self.diarize_count_editor_open = true;
+        self.focus_target = FocusTarget::DiarizeCount;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn set_meeting_expected_speakers(&mut self, count: Option<u8>, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        let clamped = count.map(|c| c.clamp(1, 12));
+        self.store.update_meeting_expected_speakers(mid, clamped);
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+            m.expected_speakers = clamped;
+        }
+        self.diarize_count_draft = clamped.map(|c| c.to_string()).unwrap_or_default();
+        if self.recording_meeting_id == Some(mid) {
+            if let Some(session) = self.recording_session.as_ref() {
+                session.push_diarizer_sync(DiarizerSync::SetExpectedSpeakers {
+                    expected_speakers: clamped,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn step_meeting_expected_speakers(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let cur = self
+            .active_meeting_id
+            .and_then(|mid| self.meetings.iter().find(|m| m.id == mid))
+            .and_then(|m| m.expected_speakers);
+        let next = match (cur, delta) {
+            (None, d) if d > 0 => Some(2),
+            (None, _) => None,
+            (Some(n), d) => {
+                let v = (n as i16) + (d as i16);
+                if v < 1 {
+                    None
+                } else {
+                    Some(v.min(12) as u8)
+                }
+            }
+        };
+        self.set_meeting_expected_speakers(next, cx);
     }
 
     pub fn clear_meeting_restricted_speakers(&mut self, cx: &mut Context<Self>) {
@@ -4987,6 +5066,12 @@ impl RootView {
             .update_meeting_restricted_speakers(mid, &next_ids);
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.restricted_speaker_ids = next_ids.clone();
+        }
+        if !next_ids.is_empty() {
+            self.diarize_count_editor_open = false;
+            if self.focus_target == FocusTarget::DiarizeCount {
+                self.focus_target = FocusTarget::Notes;
+            }
         }
         self.mark_home_events_dirty();
         if self.recording_meeting_id == Some(mid) {
@@ -5859,11 +5944,11 @@ impl RootView {
                 } else {
                     (None, None)
                 };
-                let restricted_speaker_ids = root
+                let (restricted_speaker_ids, expected_speakers) = root
                     .meetings
                     .iter()
                     .find(|m| m.id == mid)
-                    .map(|m| m.restricted_speaker_ids.clone())
+                    .map(|m| (m.restricted_speaker_ids.clone(), m.expected_speakers))
                     .unwrap_or_default();
                 let session = RecordingSession::start(
                     mid,
@@ -5872,6 +5957,7 @@ impl RootView {
                     seg_model_path,
                     root.speakers.clone(),
                     restricted_speaker_ids,
+                    expected_speakers,
                     root.selected_input_device.clone(),
                     root.selected_output_device.clone(),
                     base_offset_ms,
@@ -8292,6 +8378,58 @@ impl RootView {
                     }
                 }
             },
+            FocusTarget::DiarizeCount => match key {
+                "backspace" => {
+                    self.diarize_count_draft.pop();
+                    let parsed = self
+                        .diarize_count_draft
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&v| v >= 1)
+                        .map(|v| v.min(12));
+                    let draft_copy = self.diarize_count_draft.clone();
+                    self.set_meeting_expected_speakers(parsed, cx);
+                    self.diarize_count_draft = draft_copy;
+                    self.reset_caret_blink();
+                    cx.notify();
+                }
+                "up" => {
+                    self.step_meeting_expected_speakers(1, cx);
+                    self.reset_caret_blink();
+                }
+                "down" => {
+                    self.step_meeting_expected_speakers(-1, cx);
+                    self.reset_caret_blink();
+                }
+                "enter" | "escape" => {
+                    self.diarize_count_editor_open = false;
+                    self.focus_target = FocusTarget::Notes;
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ch) = key_char {
+                        let digits: String = ch.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if !digits.is_empty() {
+                            let mut next_draft = self.diarize_count_draft.clone();
+                            for d in digits.chars() {
+                                if next_draft.len() >= 2 {
+                                    next_draft.clear();
+                                }
+                                next_draft.push(d);
+                            }
+                            if let Ok(val) = next_draft.parse::<u16>() {
+                                if val == 0 {
+                                    self.set_meeting_expected_speakers(None, cx);
+                                } else {
+                                    let clamped = (val.min(12)) as u8;
+                                    self.set_meeting_expected_speakers(Some(clamped), cx);
+                                }
+                            }
+                            self.reset_caret_blink();
+                        }
+                    }
+                }
+            },
             FocusTarget::TranscriptSearch => match key {
                 "backspace" => {
                     self.transcript_search_query.pop();
@@ -9282,6 +9420,10 @@ impl RootView {
                             self.fade("tr-diarize-hov"),
                             self.diarize_menu_open,
                             &meeting.restricted_speaker_ids,
+                            meeting.expected_speakers,
+                            self.diarize_count_editor_open,
+                            &self.diarize_count_draft,
+                            self.focus_target == FocusTarget::DiarizeCount && self.caret_visible(),
                             &self.speakers,
                             self.toolbar_tooltip_display.as_deref(),
                             self.toolbar_tooltip_progress,
@@ -12606,6 +12748,7 @@ mod tests {
                     enhanced_notes: enh,
                     template_id: String::new(),
                     restricted_speaker_ids: Vec::new(),
+                    expected_speakers: None,
                     speaker_names: vec!["Alice".to_string(), "Bob".to_string()],
                     first_transcript_text: "Opening remarks from the team.".to_string(),
                 }

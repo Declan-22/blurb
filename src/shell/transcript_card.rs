@@ -1815,6 +1815,10 @@ pub fn render_transcript_header_actions(
     diarize_hover_fade: f32,
     diarize_menu_open: bool,
     restricted_speaker_ids: &[i64],
+    expected_speakers: Option<u8>,
+    diarize_count_editor_open: bool,
+    diarize_count_draft: &str,
+    diarize_count_caret_visible: bool,
     speakers: &[SpeakerProfileRecord],
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -1878,16 +1882,32 @@ pub fn render_transcript_header_actions(
                         "Speaker Diarization: On ({} locked)",
                         locked_count
                     )
+                } else if let Some(k) = expected_speakers {
+                    format!(
+                        "Speaker Diarization: On ({} {})",
+                        k,
+                        if k == 1 { "speaker" } else { "speakers" }
+                    )
                 } else {
                     "Speaker Diarization: On".to_string()
                 }
             } else if locked_count > 0 {
                 format!("Enable Speaker Diarization ({} locked)", locked_count)
+            } else if let Some(k) = expected_speakers {
+                format!(
+                    "Enable Speaker Diarization ({} {})",
+                    k,
+                    if k == 1 { "speaker" } else { "speakers" }
+                )
             } else {
                 "Enable Speaker Diarization".to_string()
             };
             let any_active = locked_count == 0;
             let any_hov = fades.get("tr-dz-any-hov").copied().unwrap_or(0.0);
+            let count_btn_hov = fades.get("tr-dz-cnt-hov").copied().unwrap_or(0.0);
+            let count_dec_hov = fades.get("tr-dz-dec-hov").copied().unwrap_or(0.0);
+            let count_inc_hov = fades.get("tr-dz-inc-hov").copied().unwrap_or(0.0);
+            let count_draft_owned = diarize_count_draft.to_string();
 
             el.child(
                 div()
@@ -2142,18 +2162,321 @@ pub fn render_transcript_header_actions(
                                                             ),
                                                     )
                                                     .when(any_active, |row| {
+                                                        let cnt_bg_k = if diarize_count_editor_open {
+                                                            1.0
+                                                        } else {
+                                                            count_btn_hov
+                                                        };
+                                                        let cnt_label = expected_speakers
+                                                            .map(|k| k.to_string())
+                                                            .unwrap_or_else(|| "#".to_string());
                                                         row.child(
-                                                            svg()
-                                                                .data(ICON_CHECK)
-                                                                .w(rem(12.))
-                                                                .h(rem(12.))
-                                                                .flex_shrink_0()
-                                                                .text_color(rgba(
-                                                                    t_copy.text_secondary,
-                                                                )),
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(rem(4.))
+                                                                .child(
+                                                                    div()
+                                                                        .id("tr-dz-count-btn")
+                                                                        .h(rem(18.))
+                                                                        .min_w(rem(20.))
+                                                                        .px(rem(5.))
+                                                                        .rounded(rem(5.))
+                                                                        .bg(rgba(if expected_speakers.is_some()
+                                                                            || diarize_count_editor_open
+                                                                        {
+                                                                            lerp_rgb(
+                                                                                t_copy.popup_item_active_btn_hover(),
+                                                                                t_copy.bg_hover,
+                                                                                count_btn_hov * 0.4,
+                                                                            )
+                                                                        } else {
+                                                                            with_alpha(
+                                                                                t_copy.popup_item_active_btn_hover(),
+                                                                                cnt_bg_k,
+                                                                            )
+                                                                        }))
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(FONT_UI)
+                                                                        .text_size(rem(11.))
+                                                                        .font_weight(WEIGHT_MEDIUM)
+                                                                        .text_color(rgba(
+                                                                            if expected_speakers.is_some()
+                                                                                || diarize_count_editor_open
+                                                                            {
+                                                                                t_copy.text_primary
+                                                                            } else {
+                                                                                lerp_rgb(
+                                                                                    t_copy.text_muted,
+                                                                                    t_copy.text_primary,
+                                                                                    cnt_bg_k,
+                                                                                )
+                                                                            },
+                                                                        ))
+                                                                        .on_hover({
+                                                                            let root = root.clone();
+                                                                            move |hovered, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.animate_fade(
+                                                                                            "tr-dz-cnt-hov",
+                                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            {
+                                                                                let root = root.clone();
+                                                                                move |_, _, cx| {
+                                                                                    let _ = root.update(
+                                                                                        cx,
+                                                                                        |r, cx| {
+                                                                                            r.toggle_diarize_count_editor(cx);
+                                                                                        },
+                                                                                    );
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .child(cnt_label),
+                                                                )
+                                                                .child(
+                                                                    svg()
+                                                                        .data(ICON_CHECK)
+                                                                        .w(rem(12.))
+                                                                        .h(rem(12.))
+                                                                        .flex_shrink_0()
+                                                                        .text_color(rgba(
+                                                                            t_copy.text_secondary,
+                                                                        )),
+                                                                ),
                                                         )
                                                     }),
                                             )
+                                            // Inline speaker count input & stepper (when opened from Any speaker)
+                                            .when(any_active && diarize_count_editor_open, |menu| {
+                                                let is_empty_draft = count_draft_owned.is_empty();
+                                                menu.child(
+                                                    div()
+                                                        .id("tr-dz-count-row")
+                                                        .h(rem(28.))
+                                                        .pl(rem(7.))
+                                                        .pr(rem(6.))
+                                                        .rounded(rem(7.))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(rem(6.))
+                                                        .child(
+                                                            div()
+                                                                .font_family(FONT_UI)
+                                                                .text_size(rem(12.))
+                                                                .text_color(rgba(
+                                                                    t_copy.text_secondary,
+                                                                ))
+                                                                .child("Speakers"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(rem(3.))
+                                                                // Decrement (-)
+                                                                .child(
+                                                                    div()
+                                                                        .id("tr-dz-count-dec")
+                                                                        .w(rem(20.))
+                                                                        .h(rem(20.))
+                                                                        .rounded(rem(5.))
+                                                                        .bg(rgba(with_alpha(
+                                                                            t_copy.popup_item_hover(),
+                                                                            count_dec_hov,
+                                                                        )))
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(FONT_UI)
+                                                                        .text_size(rem(13.))
+                                                                        .text_color(rgba(
+                                                                            lerp_rgb(
+                                                                                t_copy.text_muted,
+                                                                                t_copy.text_primary,
+                                                                                count_dec_hov,
+                                                                            ),
+                                                                        ))
+                                                                        .on_hover({
+                                                                            let root = root.clone();
+                                                                            move |hovered, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.animate_fade(
+                                                                                            "tr-dz-dec-hov",
+                                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            {
+                                                                                let root = root.clone();
+                                                                                move |_, _, cx| {
+                                                                                    let _ = root.update(
+                                                                                        cx,
+                                                                                        |r, cx| {
+                                                                                            r.step_meeting_expected_speakers(
+                                                                                                -1,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .child("−"),
+                                                                )
+                                                                // Editable number box
+                                                                .child(
+                                                                    div()
+                                                                        .id("tr-dz-count-input")
+                                                                        .w(rem(42.))
+                                                                        .h(rem(20.))
+                                                                        .px(rem(4.))
+                                                                        .rounded(rem(5.))
+                                                                        .bg(rgba(t_copy.bg_elevated))
+                                                                        .border_1()
+                                                                        .border_color(rgba(
+                                                                            t_copy.border_color,
+                                                                        ))
+                                                                        .cursor_text()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(FONT_UI)
+                                                                        .text_size(rem(11.5))
+                                                                        .font_weight(WEIGHT_MEDIUM)
+                                                                        .text_color(rgba(
+                                                                            if is_empty_draft {
+                                                                                t_copy.text_muted
+                                                                            } else {
+                                                                                t_copy.text_primary
+                                                                            },
+                                                                        ))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            {
+                                                                                let root = root.clone();
+                                                                                move |_, _, cx| {
+                                                                                    let _ = root.update(
+                                                                                        cx,
+                                                                                        |r, cx| {
+                                                                                            r.focus_diarize_count_input(cx);
+                                                                                        },
+                                                                                    );
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .child(if is_empty_draft {
+                                                                            "Auto".to_string()
+                                                                        } else {
+                                                                            count_draft_owned.clone()
+                                                                        })
+                                                                        .when(
+                                                                            diarize_count_caret_visible
+                                                                                && !is_empty_draft,
+                                                                            |inp| {
+                                                                                inp.child(
+                                                                                    div()
+                                                                                        .w(px(1.))
+                                                                                        .h(rem(11.))
+                                                                                        .ml(px(1.))
+                                                                                        .bg(rgba(
+                                                                                            t_copy.text_primary,
+                                                                                        )),
+                                                                                )
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                // Increment (+)
+                                                                .child(
+                                                                    div()
+                                                                        .id("tr-dz-count-inc")
+                                                                        .w(rem(20.))
+                                                                        .h(rem(20.))
+                                                                        .rounded(rem(5.))
+                                                                        .bg(rgba(with_alpha(
+                                                                            t_copy.popup_item_hover(),
+                                                                            count_inc_hov,
+                                                                        )))
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(FONT_UI)
+                                                                        .text_size(rem(13.))
+                                                                        .text_color(rgba(
+                                                                            lerp_rgb(
+                                                                                t_copy.text_muted,
+                                                                                t_copy.text_primary,
+                                                                                count_inc_hov,
+                                                                            ),
+                                                                        ))
+                                                                        .on_hover({
+                                                                            let root = root.clone();
+                                                                            move |hovered, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.animate_fade(
+                                                                                            "tr-dz-inc-hov",
+                                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            {
+                                                                                let root = root.clone();
+                                                                                move |_, _, cx| {
+                                                                                    let _ = root.update(
+                                                                                        cx,
+                                                                                        |r, cx| {
+                                                                                            r.step_meeting_expected_speakers(
+                                                                                                1,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .child("+"),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
                                             .child(super::render_dashed_divider(
                                                 t_copy.border_color,
                                                 4.0,

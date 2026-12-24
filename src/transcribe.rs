@@ -193,6 +193,7 @@ impl RecordingSession {
         seg_model_path: Option<PathBuf>,
         saved_speakers: Vec<SpeakerProfileRecord>,
         restricted_speaker_ids: Vec<i64>,
+        expected_speakers: Option<u8>,
         input_device: Option<String>,
         output_device: Option<String>,
         base_offset_ms: i64,
@@ -318,7 +319,11 @@ impl RecordingSession {
                         Some((
                             emb,
                             seg,
-                            MeetingDiarizer::new(saved_speakers, restricted_speaker_ids),
+                            MeetingDiarizer::new(
+                                saved_speakers,
+                                restricted_speaker_ids,
+                                expected_speakers,
+                            ),
                         ))
                     }
                     Err(e) => {

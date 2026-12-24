@@ -10069,9 +10069,6 @@ fn apply_speaker_clips_snapshot(
 mod cache_tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn sample_clip(name: &str, duration_secs: f32) -> SpeakerSampleFile {
         SpeakerSampleFile {
@@ -10233,7 +10230,7 @@ mod cache_tests {
 
     #[test]
     fn cached_reads_match_fs_and_perform_zero_probes_on_repeat() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::models::TEST_ENV_LOCK.lock().unwrap();
         let prev_xdg = std::env::var_os("XDG_DATA_HOME");
         let tmp_root = std::env::temp_dir().join(format!(
             "komma_cache_test_{}_{}",
@@ -10244,12 +10241,12 @@ mod cache_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp_root).unwrap();
-        // SAFETY: serialized by ENV_LOCK across tests in this module.
+        // SAFETY: serialized by TEST_ENV_LOCK across tests in this crate.
         unsafe {
             std::env::set_var("XDG_DATA_HOME", &tmp_root);
         }
 
-        // 1. Model readiness parity (including user-dropped .gguf for KOMMA_BRIEF_1_7B_ID).
+        // 1. Model readiness parity (unverified manifest bytes rejected; user-dropped .gguf for KOMMA_BRIEF_1_7B_ID accepted).
         let parakeet_dir = models::model_dir(PARAKEET_V3_ID);
         std::fs::create_dir_all(&parakeet_dir).unwrap();
         let parakeet_file = parakeet_dir.join(models::files_for_model(PARAKEET_V3_ID)[0].filename);
@@ -10268,7 +10265,7 @@ mod cache_tests {
                 "readiness mismatch for {id}"
             );
         }
-        assert_eq!(probed.get(PARAKEET_V3_ID), Some(&true));
+        assert_eq!(probed.get(PARAKEET_V3_ID), Some(&false));
         assert_eq!(probed.get(KOMMA_BRIEF_1_7B_ID), Some(&true));
         assert_eq!(probed.get(WESPEAKER_RESNET34_ID), Some(&false));
 
@@ -10318,7 +10315,7 @@ mod cache_tests {
         assert!(list_speaker_samples(speaker_id).is_empty());
 
         for _ in 0..100 {
-            assert!(readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
+            assert!(!readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
             assert!(readiness_cache.get(KOMMA_BRIEF_1_7B_ID).copied().unwrap_or(false));
             assert_eq!(clips_cache.get(&speaker_id), Some(&direct_clips));
         }

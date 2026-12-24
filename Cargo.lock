@@ -2971,6 +2971,7 @@ dependencies = [
  "gpui_platform",
  "ort",
  "rusqlite",
+ "sha2",
  "transcribe-cpp",
  "ureq",
 ]

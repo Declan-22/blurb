@@ -706,11 +706,18 @@ impl RootView {
     }
 
     fn refresh_enhanced_caches(&mut self) {
+        if self.enhanced_doc.blocks.is_empty() {
+            self.enhanced_from_user.clear();
+            self.enhanced_grounded.clear();
+            return;
+        }
+        let user_notes_index = super::note_editor::UserNotesIndex::new(&self.note_doc);
+        let segment_index = crate::enhance::SegmentTokenIndex::new(&self.segments);
         self.enhanced_from_user = self
             .enhanced_doc
             .blocks
             .iter()
-            .map(|b| super::note_editor::is_from_user_notes(&b.text, &self.note_doc))
+            .map(|b| user_notes_index.matches(&b.text))
             .collect();
         self.enhanced_grounded = self
             .enhanced_doc
@@ -718,7 +725,7 @@ impl RootView {
             .iter()
             .map(|b| {
                 if b.kind.heading_level() == 0 && !b.text.trim().is_empty() {
-                    crate::enhance::ground_bullet(&b.text, &self.segments)
+                    segment_index.ground_bullet(&b.text)
                 } else {
                     None
                 }

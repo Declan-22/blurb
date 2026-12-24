@@ -8,7 +8,7 @@
 //! - The instant generation finishes or is cancelled, `komma-llm` exits so the OS reclaims
 //!   100% of GPU VRAM and CPU RAM immediately, with zero `ggml` symbol conflict with `transcribe-cpp`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -960,11 +960,94 @@ fn build_prompt_parts(
 
 // ---------- Pure-Rust Verbatim Quote Grounding ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroundedQuote {
     pub speaker: String,
     pub timestamp: String,
     pub quote: String,
+}
+
+fn grounded_quote_from_segment(seg: &TranscriptSegment) -> GroundedQuote {
+    let speaker = match seg.channel {
+        SpeakerChannel::Mic => "Me".to_string(),
+        SpeakerChannel::Desktop => {
+            if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
+                "Unknown speaker".to_string()
+            } else {
+                seg.speaker_label.clone()
+            }
+        }
+    };
+    GroundedQuote {
+        speaker,
+        timestamp: format_timestamp_ms(seg.start_ms),
+        quote: seg.text.trim().to_string(),
+    }
+}
+
+/// Precomputed inverted token index over `&[TranscriptSegment]` so grounding many bullets
+/// against the same transcript tokenizes each segment once instead of once per bullet.
+pub struct SegmentTokenIndex<'a> {
+    segments: &'a [TranscriptSegment],
+    postings: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> SegmentTokenIndex<'a> {
+    pub fn new(segments: &'a [TranscriptSegment]) -> Self {
+        let mut postings: HashMap<String, Vec<usize>> = HashMap::new();
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            for tok in content_tokens(&seg.text) {
+                postings.entry(tok).or_default().push(seg_idx);
+            }
+        }
+        Self { segments, postings }
+    }
+
+    pub fn ground_bullet(&self, bullet: &str) -> Option<GroundedQuote> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let bullet_tokens = content_tokens(bullet);
+        if bullet_tokens.len() < 2 {
+            return None;
+        }
+
+        let mut candidate_scores = vec![(0usize, 0.0_f32); self.segments.len()];
+        let mut any_match = false;
+        for tok in &bullet_tokens {
+            if let Some(seg_indices) = self.postings.get(tok) {
+                any_match = true;
+                // Longer content words carry stronger specificity
+                let weight = 1.0 + (tok.len().min(10) as f32 * 0.12);
+                for &seg_idx in seg_indices {
+                    let entry = &mut candidate_scores[seg_idx];
+                    entry.0 += 1;
+                    entry.1 += weight;
+                }
+            }
+        }
+        if !any_match {
+            return None;
+        }
+
+        let bullet_token_count = bullet_tokens.len() as f32;
+        let mut best_score = 0.0_f32;
+        let mut best_idx: Option<usize> = None;
+
+        for (seg_idx, &(shared_count, shared_weight)) in candidate_scores.iter().enumerate() {
+            if shared_count == 0 {
+                continue;
+            }
+            let coverage = shared_count as f32 / bullet_token_count;
+            let score = shared_weight * (0.5 + coverage);
+            if (shared_count >= 2 || coverage >= 0.45) && score > best_score {
+                best_score = score;
+                best_idx = Some(seg_idx);
+            }
+        }
+
+        best_idx.map(|idx| grounded_quote_from_segment(&self.segments[idx]))
+    }
 }
 
 /// Pure-Rust BM25-inspired token-overlap matcher that links an enhanced note bullet
@@ -1006,23 +1089,7 @@ pub fn ground_bullet(bullet: &str, segments: &[TranscriptSegment]) -> Option<Gro
         }
     }
 
-    best_seg.map(|seg| {
-        let speaker = match seg.channel {
-            SpeakerChannel::Mic => "Me".to_string(),
-            SpeakerChannel::Desktop => {
-                if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
-                    "Unknown speaker".to_string()
-                } else {
-                    seg.speaker_label.clone()
-                }
-            }
-        };
-        GroundedQuote {
-            speaker,
-            timestamp: format_timestamp_ms(seg.start_ms),
-            quote: seg.text.trim().to_string(),
-        }
-    })
+    best_seg.map(grounded_quote_from_segment)
 }
 
 fn content_tokens(text: &str) -> HashSet<String> {
@@ -1042,4 +1109,200 @@ fn content_tokens(text: &str) -> HashSet<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_segment(
+        id: i64,
+        channel: SpeakerChannel,
+        speaker_label: &str,
+        start_ms: i64,
+        text: &str,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            id,
+            meeting_id: 1,
+            channel,
+            speaker_id: None,
+            speaker_label: speaker_label.to_string(),
+            speaker_color: None,
+            start_ms,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn segment_token_index_handles_empty_and_stopword_bullets() {
+        let empty: Vec<TranscriptSegment> = Vec::new();
+        let empty_idx = SegmentTokenIndex::new(&empty);
+        assert_eq!(empty_idx.ground_bullet("quarterly roadmap review"), None);
+        assert_eq!(ground_bullet("quarterly roadmap review", &empty), None);
+
+        let segments = vec![
+            make_segment(1, SpeakerChannel::Mic, "", 1_000, ""),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Alice",
+                5_000,
+                "The quarterly roadmap includes mobile sync",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+
+        // Empty and stop-word-only bullets
+        for bullet in [
+            "",
+            "   ",
+            "the and for with from",
+            "a to in of",
+            "roadmap", // only 1 content token
+            "the roadmap is going", // only 1 content token after stop-word filtering
+        ] {
+            assert_eq!(idx.ground_bullet(bullet), None, "bullet: {bullet:?}");
+            assert_eq!(
+                ground_bullet(bullet, &segments),
+                None,
+                "direct bullet: {bullet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_token_index_preserves_earliest_segment_tie_breaking() {
+        let segments = vec![
+            make_segment(
+                1,
+                SpeakerChannel::Desktop,
+                "Alice",
+                12_000,
+                "We should prioritize database migration timeline",
+            ),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Bob",
+                24_000,
+                "We should prioritize database migration timeline",
+            ),
+            make_segment(
+                3,
+                SpeakerChannel::Mic,
+                "",
+                36_000,
+                "We should prioritize database migration timeline",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+        let bullet = "Prioritize database migration timeline";
+
+        let indexed = idx.ground_bullet(bullet);
+        let direct = ground_bullet(bullet, &segments);
+        assert_eq!(indexed, direct);
+        let q = indexed.expect("should match earliest segment");
+        assert_eq!(q.speaker, "Alice");
+        assert_eq!(q.timestamp, "00:12");
+    }
+
+    #[test]
+    fn segment_token_index_matches_direct_scoring_and_thresholds() {
+        let segments = vec![
+            make_segment(
+                1,
+                SpeakerChannel::Desktop,
+                "Others",
+                65_000,
+                "Deploying latency telemetry dashboards across regions",
+            ),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Dana",
+                125_000,
+                "Telemetry dashboards show latency spikes during cache refresh",
+            ),
+            make_segment(
+                3,
+                SpeakerChannel::Mic,
+                "",
+                185_000,
+                "Budget approval waits for finance signoff",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+
+        let bullets = [
+            "Telemetry dashboards reveal latency spikes on cache refresh",
+            "Finance budget", // 2 tokens, 1 shared -> coverage 0.5 >= 0.45
+            "Finance alpha beta", // 3 tokens, 1 shared -> coverage 0.333 < 0.45 -> None
+            "Deploying regions", // 2 shared tokens with seg 0 -> Desktop "Others" -> "Unknown speaker"
+            "Unrelated topic completely absent",
+        ];
+
+        for bullet in bullets {
+            assert_eq!(
+                idx.ground_bullet(bullet),
+                ground_bullet(bullet, &segments),
+                "mismatch for bullet: {bullet:?}"
+            );
+        }
+
+        let q = idx
+            .ground_bullet("Deploying regions")
+            .expect("should match segment 1");
+        assert_eq!(q.speaker, "Unknown speaker");
+        assert_eq!(q.timestamp, "01:05");
+        assert_eq!(idx.ground_bullet("Finance alpha beta"), None);
+    }
+
+    #[test]
+    fn segment_token_index_matches_direct_across_80_by_800_workload() {
+        let topics = [
+            "kubernetes", "deployment", "telemetry", "postgres", "migration", "latency",
+            "dashboard", "roadmap", "authentication", "onboarding", "billing", "invoice",
+            "encryption", "compliance", "regression", "benchmark", "throughput", "caching",
+            "replication", "failover", "incident", "postmortem", "diarization", "transcript",
+        ];
+        let segments: Vec<TranscriptSegment> = (0..800)
+            .map(|i| {
+                let w1 = topics[i % topics.len()];
+                let w2 = topics[(i * 7 + 3) % topics.len()];
+                let w3 = topics[(i * 13 + 5) % topics.len()];
+                make_segment(
+                    i as i64,
+                    if i % 3 == 0 {
+                        SpeakerChannel::Mic
+                    } else {
+                        SpeakerChannel::Desktop
+                    },
+                    if i % 5 == 0 { "Others" } else { "Speaker" },
+                    (i as i64) * 3_500,
+                    &format!(
+                        "Segment {i} discussing {w1} improvements and {w2} rollout with {w3} metrics for milestone{}",
+                        i % 90
+                    ),
+                )
+            })
+            .collect();
+
+        let idx = SegmentTokenIndex::new(&segments);
+        for b in 0..80 {
+            let seg_i = (b * 9 + 4) % 800;
+            let w1 = topics[seg_i % topics.len()];
+            let w2 = topics[(seg_i * 7 + 3) % topics.len()];
+            let w3 = topics[(seg_i * 13 + 5) % topics.len()];
+            let bullet = format!(
+                "Action item for {w1} and {w2} rollout tracking {w3} metrics on milestone{}",
+                seg_i % 90
+            );
+            assert_eq!(
+                idx.ground_bullet(&bullet),
+                ground_bullet(&bullet, &segments),
+                "mismatch on bullet {b}"
+            );
+        }
+    }
 }

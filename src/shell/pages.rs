@@ -1380,6 +1380,7 @@ fn render_model_section(
     let count = options.len();
 
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(rem(8.))
@@ -1449,6 +1450,7 @@ fn render_model_section(
 
                     let row = div()
                         .id(format!("model-row-{id_str}"))
+                        .w_full()
                         .px(rem(16.))
                         .py(rem(13.))
                         .when(i == 0, |el| el.rounded_t(rem(17.)))
@@ -1475,6 +1477,7 @@ fn render_model_section(
                         .gap(rem(8.))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1523,6 +1526,9 @@ fn render_model_section(
                                                 .gap(rem(1.5))
                                                 .child(
                                                     div()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
                                                         .font_family(FONT_UI)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_size(rem(13.5))
@@ -1531,6 +1537,9 @@ fn render_model_section(
                                                 )
                                                 .child(
                                                     div()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
                                                         .font_family(FONT_UI)
                                                         .text_size(rem(12.5))
                                                         .text_color(rgba(t_copy.text_muted))

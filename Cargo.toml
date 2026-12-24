@@ -31,3 +31,13 @@ transcribe-cpp = { version = "0.6", features = ["metal"] }
 
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "macos")))'.dependencies]
 transcribe-cpp = "0.6"
+
+# Keep SHA-256 verification & GPUI's flexbox layout engine fast even in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.cpufeatures]
+opt-level = 3
+
+[profile.dev.package.taffy]
+opt-level = 3

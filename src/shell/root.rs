@@ -7165,7 +7165,15 @@ impl RootView {
     }
 
     fn schedule_smooth_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |this, window, cx| {
+        let scheduled_at = Instant::now();
+        cx.on_next_frame(window, move |this, window, cx| {
+            let dt_ms = scheduled_at.elapsed().as_secs_f64() * 1000.0;
+            if dt_ms > 20.0 {
+                eprintln!(
+                    "[perf] {:?} scroll frame_dt={dt_ms:.1}ms",
+                    this.current_target()
+                );
+            }
             let step = this.smooth_scroll.step(Instant::now());
             if step.meeting_changed {
                 this.animate_sticky_ts(cx);

@@ -132,6 +132,8 @@ struct VerifiedFileStamp {
 struct VerifiedCacheState {
     hydrated_root: Option<PathBuf>,
     entries: HashMap<PathBuf, VerifiedFileStamp>,
+    /// In-memory negative cache so an unchanged mismatched file isn't re-hashed on every probe.
+    failed_entries: HashMap<PathBuf, VerifiedFileStamp>,
 }
 
 fn verified_cache() -> &'static Mutex<VerifiedCacheState> {
@@ -393,7 +395,7 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
         Err(_) => return false,
     };
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -408,6 +410,7 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
 fn cache_verified_file(path: &Path, len: u64, modified: SystemTime, sha256: &str) {
     if let Ok(mut state) = verified_cache().lock() {
         let root = ensure_hydrated(&mut state);
+        state.failed_entries.remove(path);
         let stamp = VerifiedFileStamp {
             len,
             modified,
@@ -421,9 +424,24 @@ fn cache_verified_file(path: &Path, len: u64, modified: SystemTime, sha256: &str
     }
 }
 
+fn cache_failed_file(path: &Path, len: u64, modified: SystemTime, expected_sha256: &str) {
+    if let Ok(mut state) = verified_cache().lock() {
+        ensure_hydrated(&mut state);
+        state.failed_entries.insert(
+            path.to_path_buf(),
+            VerifiedFileStamp {
+                len,
+                modified,
+                sha256: expected_sha256.to_ascii_lowercase(),
+            },
+        );
+    }
+}
+
 fn evict_verified_cache_entry(path: &Path) {
     if let Ok(mut state) = verified_cache().lock() {
         let root = ensure_hydrated(&mut state);
+        state.failed_entries.remove(path);
         if state.entries.remove(path).is_some() {
             persist_stamps_to_disk(&root, &state.entries);
         }
@@ -433,6 +451,7 @@ fn evict_verified_cache_entry(path: &Path) {
 fn evict_verified_cache_dir(dir: &Path) {
     if let Ok(mut state) = verified_cache().lock() {
         let root = ensure_hydrated(&mut state);
+        state.failed_entries.retain(|k, _| !k.starts_with(dir));
         let before = state.entries.len();
         state.entries.retain(|k, _| !k.starts_with(dir));
         if state.entries.len() != before {
@@ -441,16 +460,32 @@ fn evict_verified_cache_dir(dir: &Path) {
     }
 }
 
-fn lookup_cached_stamp(path: &Path, len: u64, modified: SystemTime, expected_sha256: &str) -> bool {
+fn lookup_cached_stamp(
+    path: &Path,
+    len: u64,
+    modified: SystemTime,
+    expected_sha256: &str,
+) -> Option<bool> {
     if let Ok(mut state) = verified_cache().lock() {
         ensure_hydrated(&mut state);
         if let Some(stamp) = state.entries.get(path) {
-            return stamp.len == len
+            if stamp.len == len
                 && stamp.modified == modified
-                && stamp.sha256.eq_ignore_ascii_case(expected_sha256);
+                && stamp.sha256.eq_ignore_ascii_case(expected_sha256)
+            {
+                return Some(true);
+            }
+        }
+        if let Some(stamp) = state.failed_entries.get(path) {
+            if stamp.len == len
+                && stamp.modified == modified
+                && stamp.sha256.eq_ignore_ascii_case(expected_sha256)
+            {
+                return Some(false);
+            }
         }
     }
-    false
+    None
 }
 
 /// Verify a file against its manifest `ModelFileSpec` using a hydrated persistent
@@ -475,8 +510,8 @@ fn is_spec_verified(path: &Path, spec: &ModelFileSpec) -> bool {
         }
         let modified = meta.modified().ok();
         if let Some(mod_time) = modified {
-            if lookup_cached_stamp(path, len, mod_time, spec.sha256) {
-                return true;
+            if let Some(cached) = lookup_cached_stamp(path, len, mod_time, spec.sha256) {
+                return cached;
             }
         } else {
             evict_verified_cache_entry(path);
@@ -521,14 +556,14 @@ fn is_spec_verified(path: &Path, spec: &ModelFileSpec) -> bool {
         // Double-check the cache after acquiring singleflight leadership to close the
         // TOCTOU window if a previous leader finished just before we inserted.
         if let Some(mod_time) = modified {
-            if lookup_cached_stamp(path, len, mod_time, spec.sha256) {
+            if let Some(cached) = lookup_cached_stamp(path, len, mod_time, spec.sha256) {
                 guard.finish(InFlightResult {
                     len,
                     modified,
                     expected_sha256: spec.sha256.to_ascii_lowercase(),
-                    verified: true,
+                    verified: cached,
                 });
-                return true;
+                return cached;
             }
         }
 
@@ -545,6 +580,14 @@ fn is_spec_verified(path: &Path, spec: &ModelFileSpec) -> bool {
             }
         } else {
             evict_verified_cache_entry(path);
+            if let Some(mod_time) = modified {
+                let still_same = fs::metadata(path).is_ok_and(|after| {
+                    after.is_file() && after.len() == len && after.modified().ok() == Some(mod_time)
+                });
+                if still_same {
+                    cache_failed_file(path, len, mod_time, spec.sha256);
+                }
+            }
         }
 
         guard.finish(InFlightResult {
@@ -1283,6 +1326,7 @@ mod tests {
         if let Ok(mut state) = verified_cache().lock() {
             state.hydrated_root = None;
             state.entries.clear();
+            state.failed_entries.clear();
         }
     }
 

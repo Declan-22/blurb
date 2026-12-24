@@ -11,6 +11,8 @@ use gpui::{AnyElement, FontWeight, HighlightStyle, StyledText, div, prelude::*, 
 use crate::theme::{FONT_SERIF, FONT_UI, Theme, rem};
 
 const MAX_MATH_CACHE_ENTRIES: usize = 512;
+const MAX_MATH_DEPTH: usize = 32;
+const MAX_MATH_LEN: usize = 4096;
 
 thread_local! {
     static SPLIT_CACHE: RefCell<HashMap<String, Rc<Vec<TextOrMath>>>> =
@@ -34,13 +36,26 @@ fn cached_split_text_and_math(src: &str) -> Rc<Vec<TextOrMath>> {
     })
 }
 
+fn parse_math(latex: &str) -> Vec<MathNode> {
+    if latex.len() > MAX_MATH_LEN {
+        return vec![MathNode::Roman(latex.to_string())];
+    }
+    let mut parser = Parser::new(latex);
+    let parsed = parser.parse_seq(false);
+    if parser.overflowed {
+        vec![MathNode::Roman(latex.to_string())]
+    } else {
+        parsed
+    }
+}
+
 fn cached_parse_math(latex: &str) -> Rc<Vec<MathNode>> {
     AST_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(hit) = cache.get(latex) {
             return Rc::clone(hit);
         }
-        let parsed = Rc::new(Parser::new(latex).parse_seq(false));
+        let parsed = Rc::new(parse_math(latex));
         if cache.len() >= MAX_MATH_CACHE_ENTRIES {
             cache.clear();
         }
@@ -268,11 +283,22 @@ enum MathNode {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
+    overflowed: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self::with_depth(src, 0)
+    }
+
+    fn with_depth(src: &'a str, depth: usize) -> Self {
+        Self {
+            src,
+            pos: 0,
+            depth,
+            overflowed: depth >= MAX_MATH_DEPTH,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -300,8 +326,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq(&mut self, stop_on_rbrace: bool) -> Vec<MathNode> {
+        if self.overflowed || self.depth >= MAX_MATH_DEPTH {
+            self.overflowed = true;
+            return Vec::new();
+        }
+        self.depth += 1;
         let mut nodes = Vec::new();
-        while self.pos < self.src.len() {
+        while self.pos < self.src.len() && !self.overflowed {
             self.skip_ws();
             let Some(ch) = self.peek() else {
                 break;
@@ -314,15 +345,20 @@ impl<'a> Parser<'a> {
                 nodes.push(node);
             }
         }
+        self.depth -= 1;
         nodes
     }
 
     fn parse_atom_with_scripts(&mut self) -> Option<MathNode> {
+        if self.overflowed || self.depth >= MAX_MATH_DEPTH {
+            self.overflowed = true;
+            return None;
+        }
         let base = self.parse_atom()?;
         let mut sub: Option<Vec<MathNode>> = None;
         let mut sup: Option<Vec<MathNode>> = None;
 
-        loop {
+        while !self.overflowed {
             self.skip_ws();
             match self.peek() {
                 Some('_') => {
@@ -337,6 +373,10 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if self.overflowed {
+            return None;
+        }
+
         if sub.is_some() || sup.is_some() {
             Some(MathNode::Script {
                 base: Box::new(base),
@@ -349,14 +389,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_script_arg(&mut self) -> Vec<MathNode> {
+        if self.overflowed || self.depth >= MAX_MATH_DEPTH {
+            self.overflowed = true;
+            return Vec::new();
+        }
         self.skip_ws();
         if self.peek() == Some('{') {
             self.pos += 1;
             self.parse_seq(true)
-        } else if let Some(atom) = self.parse_atom() {
-            vec![atom]
         } else {
-            Vec::new()
+            self.depth += 1;
+            let atom = self.parse_atom();
+            self.depth -= 1;
+            if let Some(atom) = atom {
+                vec![atom]
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -401,12 +450,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Option<MathNode> {
+        if self.overflowed || self.depth >= MAX_MATH_DEPTH {
+            self.overflowed = true;
+            return None;
+        }
         self.skip_ws();
         let ch = self.peek()?;
         match ch {
             '{' => {
                 self.pos += 1;
                 let inner = self.parse_seq(true);
+                if self.overflowed {
+                    return None;
+                }
                 Some(MathNode::Group(inner))
             }
             '}' => {
@@ -480,170 +536,201 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self) -> Option<MathNode> {
-        self.pos += 1; // consume '\'
-        let Some(first) = self.peek() else {
+        if self.overflowed || self.depth >= MAX_MATH_DEPTH {
+            self.overflowed = true;
             return None;
-        };
-        if !first.is_ascii_alphabetic() {
-            self.pos += first.len_utf8();
-            return match first {
-                ',' => Some(MathNode::Space(2.0)),
-                ';' | ':' | ' ' => Some(MathNode::Space(3.5)),
-                '!' => None,
-                '{' | '}' | '|' | '%' | '$' | '&' | '#' | '_' => {
-                    Some(MathNode::Punct(first.to_string()))
-                }
-                _ => Some(MathNode::Roman(first.to_string())),
+        }
+        let mut chained = 0usize;
+        loop {
+            if self.overflowed || self.depth + chained >= MAX_MATH_DEPTH {
+                self.overflowed = true;
+                return None;
+            }
+            self.pos += 1; // consume '\'
+            let Some(first) = self.peek() else {
+                return None;
             };
-        }
-
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_alphabetic() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let cmd = &self.src[start..self.pos];
-
-        match cmd {
-            "frac" | "dfrac" | "tfrac" => {
-                let num = self.parse_script_arg();
-                let den = self.parse_script_arg();
-                Some(MathNode::Frac { num, den })
-            }
-            "sqrt" => {
-                self.skip_ws();
-                let index = if self.peek() == Some('[') {
-                    self.pos += 1;
-                    let idx_start = self.pos;
-                    while let Some(c) = self.peek() {
-                        if c == ']' {
-                            let s = &self.src[idx_start..self.pos];
-                            self.pos += 1;
-                            return Some(MathNode::Sqrt {
-                                index: Some(Parser::new(s).parse_seq(false)),
-                                body: self.parse_script_arg(),
-                            });
-                        }
-                        self.pos += c.len_utf8();
+            if !first.is_ascii_alphabetic() {
+                self.pos += first.len_utf8();
+                return match first {
+                    ',' => Some(MathNode::Space(2.0)),
+                    ';' | ':' | ' ' => Some(MathNode::Space(3.5)),
+                    '!' => None,
+                    '{' | '}' | '|' | '%' | '$' | '&' | '#' | '_' => {
+                        Some(MathNode::Punct(first.to_string()))
                     }
-                    None
-                } else {
-                    None
+                    _ => Some(MathNode::Roman(first.to_string())),
                 };
-                let body = self.parse_script_arg();
-                Some(MathNode::Sqrt { index, body })
             }
-            "text" | "mathrm" | "rm" | "operatorname" | "textup" | "mbox" => {
-                let raw = self.parse_braced_raw();
-                Some(MathNode::Roman(raw))
+
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_alphabetic() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
-            "mathbf" | "textbf" | "boldsymbol" | "bm" => {
-                let inner = self.parse_script_arg();
-                Some(MathNode::Bold(inner))
-            }
-            "mathit" | "textit" => {
-                let raw = self.parse_braced_raw();
-                Some(MathNode::Ident(raw))
-            }
-            "left" | "right" | "big" | "Big" | "bigg" | "Bigg" => {
-                self.skip_ws();
-                if let Some(d) = self.peek() {
-                    if d == '.' {
-                        self.pos += 1;
+            let cmd = &self.src[start..self.pos];
+
+            return match cmd {
+                "frac" | "dfrac" | "tfrac" => {
+                    let num = self.parse_script_arg();
+                    let den = self.parse_script_arg();
+                    if self.overflowed {
                         return None;
                     }
-                    if d == '\\' {
-                        return self.parse_command();
-                    }
-                    self.pos += d.len_utf8();
-                    return Some(MathNode::Punct(d.to_string()));
+                    Some(MathNode::Frac { num, den })
                 }
-                None
-            }
-            "quad" => Some(MathNode::Space(8.0)),
-            "qquad" => Some(MathNode::Space(14.0)),
-            // Operators & relations
-            "times" => Some(MathNode::Op("×".into())),
-            "cdot" | "centerdot" => Some(MathNode::Op("·".into())),
-            "div" => Some(MathNode::Op("÷".into())),
-            "pm" => Some(MathNode::Op("±".into())),
-            "mp" => Some(MathNode::Op("∓".into())),
-            "approx" => Some(MathNode::Op("≈".into())),
-            "neq" | "ne" => Some(MathNode::Op("≠".into())),
-            "leq" | "le" => Some(MathNode::Op("≤".into())),
-            "geq" | "ge" => Some(MathNode::Op("≥".into())),
-            "equiv" => Some(MathNode::Op("≡".into())),
-            "propto" => Some(MathNode::Op("∝".into())),
-            "sim" => Some(MathNode::Op("∼".into())),
-            "to" | "rightarrow" => Some(MathNode::Op("→".into())),
-            "leftarrow" => Some(MathNode::Op("←".into())),
-            "leftrightarrow" => Some(MathNode::Op("↔".into())),
-            "rightleftharpoons" | "leftrightharpoons" => Some(MathNode::Op("⇌".into())),
-            "Rightarrow" => Some(MathNode::Op("⇒".into())),
-            "Leftarrow" => Some(MathNode::Op("⇐".into())),
-            "Leftrightarrow" => Some(MathNode::Op("⇔".into())),
-            "in" => Some(MathNode::Op("∈".into())),
-            "notin" => Some(MathNode::Op("∉".into())),
-            "subset" => Some(MathNode::Op("⊂".into())),
-            "subseteq" => Some(MathNode::Op("⊆".into())),
-            "cup" => Some(MathNode::Op("∪".into())),
-            "cap" => Some(MathNode::Op("∩".into())),
-            // Symbols
-            "infty" => Some(MathNode::Roman("∞".into())),
-            "partial" => Some(MathNode::Roman("∂".into())),
-            "nabla" => Some(MathNode::Roman("∇".into())),
-            "circ" | "degree" => Some(MathNode::Roman("°".into())),
-            "sum" => Some(MathNode::Roman("∑".into())),
-            "prod" => Some(MathNode::Roman("∏".into())),
-            "int" => Some(MathNode::Roman("∫".into())),
-            "forall" => Some(MathNode::Roman("∀".into())),
-            "exists" => Some(MathNode::Roman("∃".into())),
-            "dots" | "ldots" => Some(MathNode::Roman("…".into())),
-            "cdots" => Some(MathNode::Roman("⋯".into())),
-            "prime" => Some(MathNode::Roman("′".into())),
-            // Greek lowercase
-            "alpha" => Some(MathNode::Ident("α".into())),
-            "beta" => Some(MathNode::Ident("β".into())),
-            "gamma" => Some(MathNode::Ident("γ".into())),
-            "delta" => Some(MathNode::Ident("δ".into())),
-            "epsilon" | "varepsilon" => Some(MathNode::Ident("ε".into())),
-            "zeta" => Some(MathNode::Ident("ζ".into())),
-            "eta" => Some(MathNode::Ident("η".into())),
-            "theta" | "vartheta" => Some(MathNode::Ident("θ".into())),
-            "iota" => Some(MathNode::Ident("ι".into())),
-            "kappa" => Some(MathNode::Ident("κ".into())),
-            "lambda" => Some(MathNode::Ident("λ".into())),
-            "mu" => Some(MathNode::Ident("μ".into())),
-            "nu" => Some(MathNode::Ident("ν".into())),
-            "xi" => Some(MathNode::Ident("ξ".into())),
-            "pi" => Some(MathNode::Ident("π".into())),
-            "rho" => Some(MathNode::Ident("ρ".into())),
-            "sigma" => Some(MathNode::Ident("σ".into())),
-            "tau" => Some(MathNode::Ident("τ".into())),
-            "upsilon" => Some(MathNode::Ident("υ".into())),
-            "phi" | "varphi" => Some(MathNode::Ident("φ".into())),
-            "chi" => Some(MathNode::Ident("χ".into())),
-            "psi" => Some(MathNode::Ident("ψ".into())),
-            "omega" => Some(MathNode::Ident("ω".into())),
-            // Greek uppercase
-            "Gamma" => Some(MathNode::Roman("Γ".into())),
-            "Delta" => Some(MathNode::Roman("Δ".into())),
-            "Theta" => Some(MathNode::Roman("Θ".into())),
-            "Lambda" => Some(MathNode::Roman("Λ".into())),
-            "Xi" => Some(MathNode::Roman("Ξ".into())),
-            "Pi" => Some(MathNode::Roman("Π".into())),
-            "Sigma" => Some(MathNode::Roman("Σ".into())),
-            "Phi" => Some(MathNode::Roman("Φ".into())),
-            "Psi" => Some(MathNode::Roman("Ψ".into())),
-            "Omega" => Some(MathNode::Roman("Ω".into())),
-            // Standard upright math functions
-            "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
-            | "sinh" | "cosh" | "tanh" | "log" | "ln" | "exp" | "lim" | "max" | "min" | "det"
-            | "mod" | "gcd" | "deg" | "pH" | "pOH" => Some(MathNode::Roman(cmd.to_string())),
-            _ => Some(MathNode::Roman(cmd.to_string())),
+                "sqrt" => {
+                    self.skip_ws();
+                    let index = if self.peek() == Some('[') {
+                        self.pos += 1;
+                        let idx_start = self.pos;
+                        while let Some(c) = self.peek() {
+                            if c == ']' {
+                                let s = &self.src[idx_start..self.pos];
+                                self.pos += 1;
+                                let mut sub_parser = Parser::with_depth(s, self.depth + 1);
+                                let idx_nodes = sub_parser.parse_seq(false);
+                                if sub_parser.overflowed {
+                                    self.overflowed = true;
+                                    return None;
+                                }
+                                let body = self.parse_script_arg();
+                                if self.overflowed {
+                                    return None;
+                                }
+                                return Some(MathNode::Sqrt {
+                                    index: Some(idx_nodes),
+                                    body,
+                                });
+                            }
+                            self.pos += c.len_utf8();
+                        }
+                        None
+                    } else {
+                        None
+                    };
+                    let body = self.parse_script_arg();
+                    if self.overflowed {
+                        return None;
+                    }
+                    Some(MathNode::Sqrt { index, body })
+                }
+                "text" | "mathrm" | "rm" | "operatorname" | "textup" | "mbox" => {
+                    let raw = self.parse_braced_raw();
+                    Some(MathNode::Roman(raw))
+                }
+                "mathbf" | "textbf" | "boldsymbol" | "bm" => {
+                    let inner = self.parse_script_arg();
+                    if self.overflowed {
+                        return None;
+                    }
+                    Some(MathNode::Bold(inner))
+                }
+                "mathit" | "textit" => {
+                    let raw = self.parse_braced_raw();
+                    Some(MathNode::Ident(raw))
+                }
+                "left" | "right" | "big" | "Big" | "bigg" | "Bigg" => {
+                    self.skip_ws();
+                    if let Some(d) = self.peek() {
+                        if d == '.' {
+                            self.pos += 1;
+                            return None;
+                        }
+                        if d == '\\' {
+                            chained += 1;
+                            continue;
+                        }
+                        self.pos += d.len_utf8();
+                        return Some(MathNode::Punct(d.to_string()));
+                    }
+                    None
+                }
+                "quad" => Some(MathNode::Space(8.0)),
+                "qquad" => Some(MathNode::Space(14.0)),
+                // Operators & relations
+                "times" => Some(MathNode::Op("×".into())),
+                "cdot" | "centerdot" => Some(MathNode::Op("·".into())),
+                "div" => Some(MathNode::Op("÷".into())),
+                "pm" => Some(MathNode::Op("±".into())),
+                "mp" => Some(MathNode::Op("∓".into())),
+                "approx" => Some(MathNode::Op("≈".into())),
+                "neq" | "ne" => Some(MathNode::Op("≠".into())),
+                "leq" | "le" => Some(MathNode::Op("≤".into())),
+                "geq" | "ge" => Some(MathNode::Op("≥".into())),
+                "equiv" => Some(MathNode::Op("≡".into())),
+                "propto" => Some(MathNode::Op("∝".into())),
+                "sim" => Some(MathNode::Op("∼".into())),
+                "to" | "rightarrow" => Some(MathNode::Op("→".into())),
+                "leftarrow" => Some(MathNode::Op("←".into())),
+                "leftrightarrow" => Some(MathNode::Op("↔".into())),
+                "rightleftharpoons" | "leftrightharpoons" => Some(MathNode::Op("⇌".into())),
+                "Rightarrow" => Some(MathNode::Op("⇒".into())),
+                "Leftarrow" => Some(MathNode::Op("⇐".into())),
+                "Leftrightarrow" => Some(MathNode::Op("⇔".into())),
+                "in" => Some(MathNode::Op("∈".into())),
+                "notin" => Some(MathNode::Op("∉".into())),
+                "subset" => Some(MathNode::Op("⊂".into())),
+                "subseteq" => Some(MathNode::Op("⊆".into())),
+                "cup" => Some(MathNode::Op("∪".into())),
+                "cap" => Some(MathNode::Op("∩".into())),
+                // Symbols
+                "infty" => Some(MathNode::Roman("∞".into())),
+                "partial" => Some(MathNode::Roman("∂".into())),
+                "nabla" => Some(MathNode::Roman("∇".into())),
+                "circ" | "degree" => Some(MathNode::Roman("°".into())),
+                "sum" => Some(MathNode::Roman("∑".into())),
+                "prod" => Some(MathNode::Roman("∏".into())),
+                "int" => Some(MathNode::Roman("∫".into())),
+                "forall" => Some(MathNode::Roman("∀".into())),
+                "exists" => Some(MathNode::Roman("∃".into())),
+                "dots" | "ldots" => Some(MathNode::Roman("…".into())),
+                "cdots" => Some(MathNode::Roman("⋯".into())),
+                "prime" => Some(MathNode::Roman("′".into())),
+                // Greek lowercase
+                "alpha" => Some(MathNode::Ident("α".into())),
+                "beta" => Some(MathNode::Ident("β".into())),
+                "gamma" => Some(MathNode::Ident("γ".into())),
+                "delta" => Some(MathNode::Ident("δ".into())),
+                "epsilon" | "varepsilon" => Some(MathNode::Ident("ε".into())),
+                "zeta" => Some(MathNode::Ident("ζ".into())),
+                "eta" => Some(MathNode::Ident("η".into())),
+                "theta" | "vartheta" => Some(MathNode::Ident("θ".into())),
+                "iota" => Some(MathNode::Ident("ι".into())),
+                "kappa" => Some(MathNode::Ident("κ".into())),
+                "lambda" => Some(MathNode::Ident("λ".into())),
+                "mu" => Some(MathNode::Ident("μ".into())),
+                "nu" => Some(MathNode::Ident("ν".into())),
+                "xi" => Some(MathNode::Ident("ξ".into())),
+                "pi" => Some(MathNode::Ident("π".into())),
+                "rho" => Some(MathNode::Ident("ρ".into())),
+                "sigma" => Some(MathNode::Ident("σ".into())),
+                "tau" => Some(MathNode::Ident("τ".into())),
+                "upsilon" => Some(MathNode::Ident("υ".into())),
+                "phi" | "varphi" => Some(MathNode::Ident("φ".into())),
+                "chi" => Some(MathNode::Ident("χ".into())),
+                "psi" => Some(MathNode::Ident("ψ".into())),
+                "omega" => Some(MathNode::Ident("ω".into())),
+                // Greek uppercase
+                "Gamma" => Some(MathNode::Roman("Γ".into())),
+                "Delta" => Some(MathNode::Roman("Δ".into())),
+                "Theta" => Some(MathNode::Roman("Θ".into())),
+                "Lambda" => Some(MathNode::Roman("Λ".into())),
+                "Xi" => Some(MathNode::Roman("Ξ".into())),
+                "Pi" => Some(MathNode::Roman("Π".into())),
+                "Sigma" => Some(MathNode::Roman("Σ".into())),
+                "Phi" => Some(MathNode::Roman("Φ".into())),
+                "Psi" => Some(MathNode::Roman("Ψ".into())),
+                "Omega" => Some(MathNode::Roman("Ω".into())),
+                // Standard upright math functions
+                "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
+                | "sinh" | "cosh" | "tanh" | "log" | "ln" | "exp" | "lim" | "max" | "min" | "det"
+                | "mod" | "gcd" | "deg" | "pH" | "pOH" => Some(MathNode::Roman(cmd.to_string())),
+                _ => Some(MathNode::Roman(cmd.to_string())),
+            };
         }
     }
 }
@@ -683,16 +770,142 @@ fn is_unit_or_word(w: &str) -> bool {
 
 // ---------- GPUI Math Renderer ----------
 
-fn render_nodes(nodes: &[MathNode], size_rem: f32, color: u32, bold: bool) -> AnyElement {
+fn render_nodes(
+    nodes: &[MathNode],
+    size_rem: f32,
+    color: u32,
+    bold: bool,
+    depth: usize,
+) -> AnyElement {
+    if depth > MAX_MATH_DEPTH {
+        return div().into_any_element();
+    }
+    let children: Vec<AnyElement> = nodes
+        .iter()
+        .map(|n| render_node(n, size_rem, color, bold, depth))
+        .collect();
+    build_row_element(children)
+}
+
+#[inline(never)]
+fn build_row_element(children: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_row()
         .items_center()
-        .children(nodes.iter().map(|n| render_node(n, size_rem, color, bold)))
+        .children(children)
         .into_any_element()
 }
 
-fn render_node(node: &MathNode, size_rem: f32, color: u32, bold: bool) -> AnyElement {
+#[inline(never)]
+fn build_frac_element(num_el: AnyElement, den_el: AnyElement, color: u32) -> AnyElement {
+    div()
+        .mx(rem(2.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(rem(2.5))
+                .pb(rem(1.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(num_el),
+        )
+        .child(div().w_full().h(px(1.)).bg(rgba(color)))
+        .child(
+            div()
+                .px(rem(2.5))
+                .pt(rem(1.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(den_el),
+        )
+        .into_any_element()
+}
+
+#[inline(never)]
+fn build_script_element(
+    base_el: AnyElement,
+    sup_el: Option<AnyElement>,
+    sub_el: Option<AnyElement>,
+    size_rem: f32,
+) -> AnyElement {
+    let mut row = div().flex().flex_row().items_center().child(base_el);
+
+    match (sup_el, sub_el) {
+        (Some(sup_el), Some(sub_el)) => {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .justify_center()
+                    .pl(rem(0.5))
+                    .child(sup_el)
+                    .child(sub_el),
+            );
+        }
+        (Some(sup_el), None) => {
+            row = row.child(div().pl(rem(0.5)).pb(rem(size_rem * 0.42)).child(sup_el));
+        }
+        (None, Some(sub_el)) => {
+            row = row.child(div().pl(rem(0.5)).pt(rem(size_rem * 0.38)).child(sub_el));
+        }
+        (None, None) => {}
+    }
+    row.into_any_element()
+}
+
+#[inline(never)]
+fn build_sqrt_element(
+    idx_el: Option<AnyElement>,
+    body_el: AnyElement,
+    size_rem: f32,
+    lh: f32,
+    color: u32,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .when_some(idx_el, |el, idx_el| {
+            el.child(div().pb(rem(size_rem * 0.42)).pr(rem(0.5)).child(idx_el))
+        })
+        .child(
+            div()
+                .font_family(FONT_SERIF)
+                .text_size(rem(size_rem * 1.08))
+                .line_height(rem(lh))
+                .text_color(rgba(color))
+                .child("√"),
+        )
+        .child(
+            div()
+                .border_t_1()
+                .border_color(rgba(color))
+                .pt(rem(1.0))
+                .px(rem(2.0))
+                .child(body_el),
+        )
+        .into_any_element()
+}
+
+fn render_node(
+    node: &MathNode,
+    size_rem: f32,
+    color: u32,
+    bold: bool,
+    depth: usize,
+) -> AnyElement {
+    if depth > MAX_MATH_DEPTH {
+        return div().into_any_element();
+    }
     let weight = if bold {
         FontWeight::BOLD
     } else {
@@ -719,7 +932,7 @@ fn render_node(node: &MathNode, size_rem: f32, color: u32, bold: bool) -> AnyEle
             .whitespace_nowrap()
             .child(s.clone())
             .into_any_element(),
-        MathNode::Bold(inner) => render_nodes(inner, size_rem, color, true),
+        MathNode::Bold(inner) => render_nodes(inner, size_rem, color, true, depth + 1),
         MathNode::Op(s) => div()
             .px(rem((size_rem * 0.22).max(2.0)))
             .font_family(FONT_SERIF)
@@ -740,110 +953,31 @@ fn render_node(node: &MathNode, size_rem: f32, color: u32, bold: bool) -> AnyEle
             .child(s.clone())
             .into_any_element(),
         MathNode::Space(w) => div().w(rem(*w)).flex_shrink_0().into_any_element(),
-        MathNode::Group(inner) => render_nodes(inner, size_rem, color, bold),
+        MathNode::Group(inner) => render_nodes(inner, size_rem, color, bold, depth + 1),
         MathNode::Frac { num, den } => {
             let sub_sz = (size_rem * 0.80).max(9.5);
-            div()
-                .mx(rem(2.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .px(rem(2.5))
-                        .pb(rem(1.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(render_nodes(num, sub_sz, color, bold)),
-                )
-                .child(div().w_full().h(px(1.)).bg(rgba(color)))
-                .child(
-                    div()
-                        .px(rem(2.5))
-                        .pt(rem(1.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(render_nodes(den, sub_sz, color, bold)),
-                )
-                .into_any_element()
+            let num_el = render_nodes(num, sub_sz, color, bold, depth + 1);
+            let den_el = render_nodes(den, sub_sz, color, bold, depth + 1);
+            build_frac_element(num_el, den_el, color)
         }
         MathNode::Script { base, sub, sup } => {
             let script_sz = (size_rem * 0.70).max(8.5);
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(render_node(base, size_rem, color, bold));
-
-            match (sup, sub) {
-                (Some(sup_nodes), Some(sub_nodes)) => {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .justify_center()
-                            .pl(rem(0.5))
-                            .child(render_nodes(sup_nodes, script_sz, color, bold))
-                            .child(render_nodes(sub_nodes, script_sz, color, bold)),
-                    );
-                }
-                (Some(sup_nodes), None) => {
-                    row = row.child(
-                        div()
-                            .pl(rem(0.5))
-                            .pb(rem(size_rem * 0.42))
-                            .child(render_nodes(sup_nodes, script_sz, color, bold)),
-                    );
-                }
-                (None, Some(sub_nodes)) => {
-                    row = row.child(
-                        div()
-                            .pl(rem(0.5))
-                            .pt(rem(size_rem * 0.38))
-                            .child(render_nodes(sub_nodes, script_sz, color, bold)),
-                    );
-                }
-                (None, None) => {}
-            }
-            row.into_any_element()
+            let base_el = render_node(base, size_rem, color, bold, depth + 1);
+            let sup_el = sup
+                .as_ref()
+                .map(|sup_nodes| render_nodes(sup_nodes, script_sz, color, bold, depth + 1));
+            let sub_el = sub
+                .as_ref()
+                .map(|sub_nodes| render_nodes(sub_nodes, script_sz, color, bold, depth + 1));
+            build_script_element(base_el, sup_el, sub_el, size_rem)
         }
         MathNode::Sqrt { index, body } => {
             let idx_sz = (size_rem * 0.65).max(8.0);
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .when_some(index.as_ref(), |el, idx_nodes| {
-                    el.child(
-                        div()
-                            .pb(rem(size_rem * 0.42))
-                            .pr(rem(0.5))
-                            .child(render_nodes(idx_nodes, idx_sz, color, bold)),
-                    )
-                })
-                .child(
-                    div()
-                        .font_family(FONT_SERIF)
-                        .text_size(rem(size_rem * 1.08))
-                        .line_height(rem(lh))
-                        .text_color(rgba(color))
-                        .child("√"),
-                )
-                .child(
-                    div()
-                        .border_t_1()
-                        .border_color(rgba(color))
-                        .pt(rem(1.0))
-                        .px(rem(2.0))
-                        .child(render_nodes(body, size_rem * 0.95, color, bold)),
-                )
-                .into_any_element()
+            let idx_el = index
+                .as_ref()
+                .map(|idx_nodes| render_nodes(idx_nodes, idx_sz, color, bold, depth + 1));
+            let body_el = render_nodes(body, size_rem * 0.95, color, bold, depth + 1);
+            build_sqrt_element(idx_el, body_el, size_rem, lh, color)
         }
     }
 }
@@ -865,7 +999,7 @@ pub fn render_display_math(latex: &str, text_color: u32, t: &Theme) -> AnyElemen
         .flex_wrap()
         .items_center()
         .justify_center()
-        .children(nodes.iter().map(|n| render_node(n, 15.5, text_color, false)))
+        .children(nodes.iter().map(|n| render_node(n, 15.5, text_color, false, 0)))
         .into_any_element()
 }
 
@@ -878,7 +1012,7 @@ pub fn render_inline_math(latex: &str, base_size_rem: f32, text_color: u32) -> A
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .child(render_nodes(&nodes, base_size_rem + 0.5, text_color, false))
+        .child(render_nodes(&nodes, base_size_rem + 0.5, text_color, false, 0))
         .into_any_element()
 }
 
@@ -1028,4 +1162,138 @@ pub fn render_text_with_math(
         .items_center()
         .children(flow_children)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_nested_math() {
+        let latex = r"\frac{\sqrt[3]{x^2}}{y + 1}";
+        let mut parser = Parser::new(latex);
+        let nodes = parser.parse_seq(false);
+        assert!(!parser.overflowed);
+        assert_eq!(nodes.len(), 1);
+        match &nodes[0] {
+            MathNode::Frac { num, den } => {
+                assert_eq!(num.len(), 1);
+                match &num[0] {
+                    MathNode::Sqrt { index, body } => {
+                        assert!(index.is_some());
+                        assert_eq!(body.len(), 1);
+                        assert!(matches!(body[0], MathNode::Script { .. }));
+                    }
+                    other => panic!("expected Sqrt in numerator, got {other:?}"),
+                }
+                assert_eq!(den.len(), 3);
+            }
+            other => panic!("expected Frac, got {other:?}"),
+        }
+
+        let t = Theme::light();
+        let _ = render_display_math(latex, 0, &t);
+        let _ = render_inline_math(latex, 14.0, 0);
+    }
+
+    #[test]
+    fn deeply_nested_braces_fall_back_safely() {
+        // Depth-limit check within MAX_MATH_LEN
+        let nested_short = "{".repeat(MAX_MATH_DEPTH + 10);
+        assert!(nested_short.len() <= MAX_MATH_LEN);
+        let mut parser = Parser::new(&nested_short);
+        let _ = parser.parse_seq(false);
+        assert!(parser.overflowed);
+
+        let fallback = cached_parse_math(&nested_short);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], MathNode::Roman(s) if s == &nested_short));
+
+        // 50,000 nested '{' characters end-to-end
+        let t = Theme::light();
+        let input = format!("${}$", "{".repeat(50_000));
+        assert!(contains_math(&input));
+        let _ = render_text_with_math(&input, &[], 0, false, 0, "", &t);
+    }
+
+    #[test]
+    fn repeated_left_commands_fall_back_safely() {
+        // Depth-limit check within MAX_MATH_LEN
+        let repeated_short = "\\left".repeat(MAX_MATH_DEPTH + 10);
+        assert!(repeated_short.len() <= MAX_MATH_LEN);
+        let mut parser = Parser::new(&repeated_short);
+        let _ = parser.parse_seq(false);
+        assert!(parser.overflowed);
+
+        let fallback = cached_parse_math(&repeated_short);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], MathNode::Roman(s) if s == &repeated_short));
+
+        // 50,000 repeated \left commands end-to-end
+        let t = Theme::light();
+        let display = format!("$${}$$", "\\left".repeat(50_000));
+        let latex = extract_pure_display_math(&display).unwrap();
+        let _ = render_display_math(latex, 0, &t);
+    }
+
+    #[test]
+    fn deeply_nested_sqrt_and_unbraced_commands_fall_back_safely() {
+        // Deeply nested \sqrt[\sqrt[...]] does not overflow stack
+        let mut nested_sqrt_idx = "x".to_string();
+        for _ in 0..(MAX_MATH_DEPTH + 10) {
+            nested_sqrt_idx = format!(r"\sqrt[{nested_sqrt_idx}]{{y}}");
+        }
+        let t = Theme::light();
+        let _ = render_display_math(&nested_sqrt_idx, 0, &t);
+
+        // Deeply nested \sqrt[3]{\sqrt[3]{...}} overflows depth limit and falls back
+        let mut nested_sqrt_body = "x".to_string();
+        for _ in 0..(MAX_MATH_DEPTH + 10) {
+            nested_sqrt_body = format!(r"\sqrt[3]{{{nested_sqrt_body}}}");
+        }
+        assert!(nested_sqrt_body.len() <= MAX_MATH_LEN);
+        let fallback = cached_parse_math(&nested_sqrt_body);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], MathNode::Roman(s) if s == &nested_sqrt_body));
+
+        // Deeply nested braces inside \sqrt[...] index propagate sub-parser overflow
+        let deep_index_sqrt = format!(r"\sqrt[{}]{{y}}", "{".repeat(MAX_MATH_DEPTH + 5));
+        assert!(deep_index_sqrt.len() <= MAX_MATH_LEN);
+        let mut parser = Parser::new(&deep_index_sqrt);
+        let _ = parser.parse_seq(false);
+        assert!(parser.overflowed);
+
+        let fallback = cached_parse_math(&deep_index_sqrt);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], MathNode::Roman(s) if s == &deep_index_sqrt));
+
+        // Unbraced recursive command chain (\mathbf\mathbf...)
+        let unbraced_chain = format!("{}x", r"\mathbf".repeat(MAX_MATH_DEPTH + 10));
+        assert!(unbraced_chain.len() <= MAX_MATH_LEN);
+        let mut parser = Parser::new(&unbraced_chain);
+        let _ = parser.parse_seq(false);
+        assert!(parser.overflowed);
+
+        let fallback = cached_parse_math(&unbraced_chain);
+        assert_eq!(fallback.len(), 1);
+        assert!(matches!(&fallback[0], MathNode::Roman(s) if s == &unbraced_chain));
+    }
+
+    #[test]
+    fn oversized_math_span_falls_back_to_plain_text() {
+        let oversized = "x + ".repeat((MAX_MATH_LEN / 4) + 10);
+        assert!(oversized.len() > MAX_MATH_LEN);
+        let nodes = cached_parse_math(&oversized);
+        assert_eq!(nodes.len(), 1);
+        assert!(matches!(&nodes[0], MathNode::Roman(s) if s == &oversized));
+    }
+
+    #[test]
+    fn renderer_stops_recursing_beyond_max_depth() {
+        let mut node = MathNode::Ident("x".to_string());
+        for _ in 0..(MAX_MATH_DEPTH + 20) {
+            node = MathNode::Group(vec![node]);
+        }
+        let _ = render_node(&node, 14.0, 0, false, 0);
+    }
 }

@@ -3221,6 +3221,254 @@ fn estimate_bubble_height_rem(text: &str, col_w_rem: f32) -> f32 {
     lines.max(1) as f32 * 19.5 + 16.0
 }
 
+const TRANSCRIPT_ROW_GAP_REM: f32 = 5.0;
+
+#[inline]
+fn col_w_bucket_key(col_w_rem: f32) -> i32 {
+    (col_w_rem * 2.0).round() as i32
+}
+
+/// Measured painted heights for transcript bubbles, paired with a monotonic version counter
+/// bumped whenever a height is inserted/updated or cleared.
+#[derive(Default, Debug)]
+pub struct TranscriptRowHeights {
+    pub heights: HashMap<i64, f32>,
+    version: u64,
+}
+
+impl TranscriptRowHeights {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn insert(&mut self, seg_id: i64, actual_h: f32) -> bool {
+        if let Some(&prev) = self.heights.get(&seg_id) {
+            if (prev - actual_h).abs() <= 0.5 {
+                return false;
+            }
+        }
+        self.heights.insert(seg_id, actual_h);
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        if !self.heights.is_empty() {
+            self.heights.clear();
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptRowLayout {
+    pub seg_idx: usize,
+    pub top_rem: f32,
+    pub height_rem: f32,
+    pub ts_label: Option<String>,
+}
+
+/// Pre-sorted timestamp mark stored in scale-independent rem units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptTsMark {
+    pub seg_idx: usize,
+    pub content_y_rem: f32,
+    pub label: String,
+    pub is_mic: bool,
+}
+
+/// Two-tier layout/search/timestamp cache for `render_transcript_page` and `render_meeting_view`.
+///
+/// - **Segment tier** (keyed by `segments_gen` + `col_w_bucket`): stores `estimated_heights_rem`
+///   and lazily-allocated `lowered_texts` (only built when a non-empty search query is active).
+/// - **View tier** (keyed by `search_query` + `row_heights_gen` + segment tier): stores filtered
+///   `rows`, `total_list_h`, and pre-sorted `ts_marks` in rem.
+#[derive(Default, Debug)]
+pub struct TranscriptLayoutCache {
+    // Tier 1: segment-tier state
+    segments_gen: Option<u64>,
+    col_w_bucket: Option<i32>,
+    pub estimated_heights_rem: Vec<f32>,
+    lowered_texts_gen: Option<u64>,
+    pub lowered_texts: Vec<String>,
+
+    // Tier 2: view-tier state
+    cached_search_query: String,
+    cached_row_heights_gen: Option<u64>,
+    tier2_valid: bool,
+    pub rows: Vec<TranscriptRowLayout>,
+    pub total_list_h: f32,
+    pub ts_marks: Vec<TranscriptTsMark>,
+
+    #[cfg(test)]
+    pub tier1_rebuilds: usize,
+    #[cfg(test)]
+    pub lowered_rebuilds: usize,
+    #[cfg(test)]
+    pub tier2_rebuilds: usize,
+}
+
+impl TranscriptLayoutCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ensures both segment-tier and view-tier caches are fresh for the current frame.
+    pub fn ensure_fresh(
+        &mut self,
+        segments: &[TranscriptSegment],
+        segments_gen: u64,
+        search_query: &str,
+        col_w_rem: f32,
+        row_heights: &mut TranscriptRowHeights,
+    ) {
+        let bucket = col_w_bucket_key(col_w_rem);
+        let segments_changed =
+            self.segments_gen != Some(segments_gen) || self.estimated_heights_rem.len() != segments.len();
+        let width_changed = self.col_w_bucket != Some(bucket);
+
+        if width_changed && self.col_w_bucket.is_some() {
+            // Measured bubble heights belong to the previous column width.
+            row_heights.clear();
+        }
+
+        if segments_changed || width_changed {
+            self.estimated_heights_rem.clear();
+            self.estimated_heights_rem.reserve(segments.len());
+            for seg in segments {
+                self.estimated_heights_rem
+                    .push(estimate_bubble_height_rem(&seg.text, col_w_rem));
+            }
+            #[cfg(test)]
+            {
+                self.tier1_rebuilds += 1;
+            }
+        }
+
+        if segments_changed {
+            self.lowered_texts.clear();
+            self.lowered_texts_gen = None;
+        }
+
+        let has_query = !search_query.is_empty();
+        if has_query && self.lowered_texts_gen != Some(segments_gen) {
+            self.lowered_texts.clear();
+            self.lowered_texts.reserve(segments.len());
+            for seg in segments {
+                self.lowered_texts.push(seg.text.to_ascii_lowercase());
+            }
+            self.lowered_texts_gen = Some(segments_gen);
+            #[cfg(test)]
+            {
+                self.lowered_rebuilds += 1;
+            }
+        }
+
+        self.segments_gen = Some(segments_gen);
+        self.col_w_bucket = Some(bucket);
+
+        let heights_gen = row_heights.version();
+        let query_changed = self.cached_search_query != search_query;
+        let heights_changed = self.cached_row_heights_gen != Some(heights_gen);
+
+        if !segments_changed && !width_changed && !query_changed && !heights_changed && self.tier2_valid {
+            return;
+        }
+
+        self.rows.clear();
+        self.ts_marks.clear();
+        let query_lower = if has_query {
+            search_query.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        let mut last_shown_ts_ms: Option<i64> = None;
+        let mut cum_y_rem = 0.0_f32;
+
+        for (idx, seg) in segments.iter().enumerate() {
+            if has_query && !self.lowered_texts[idx].contains(&query_lower) {
+                continue;
+            }
+            let h = row_heights
+                .heights
+                .get(&seg.id)
+                .copied()
+                .unwrap_or(self.estimated_heights_rem[idx]);
+            let show = match last_shown_ts_ms {
+                None => true,
+                Some(prev) => seg.start_ms - prev >= 30_000,
+            };
+            let ts_label = if show {
+                last_shown_ts_ms = Some(seg.start_ms);
+                let ts_str = crate::enhance::format_timestamp_ms(seg.start_ms);
+                // Scroll container has pt(rem(12.)); store scale-independent content-space Y in rem.
+                self.ts_marks.push(TranscriptTsMark {
+                    seg_idx: idx,
+                    content_y_rem: 12.0 + cum_y_rem,
+                    label: ts_str.clone(),
+                    is_mic: seg.channel == SpeakerChannel::Mic,
+                });
+                Some(ts_str)
+            } else {
+                None
+            };
+            self.rows.push(TranscriptRowLayout {
+                seg_idx: idx,
+                top_rem: cum_y_rem,
+                height_rem: h,
+                ts_label,
+            });
+            cum_y_rem += h + TRANSCRIPT_ROW_GAP_REM;
+        }
+
+        self.total_list_h = (cum_y_rem - TRANSCRIPT_ROW_GAP_REM).max(0.0);
+        self.cached_search_query.clear();
+        self.cached_search_query.push_str(search_query);
+        self.cached_row_heights_gen = Some(heights_gen);
+        self.tier2_valid = true;
+        #[cfg(test)]
+        {
+            self.tier2_rebuilds += 1;
+        }
+    }
+}
+
+/// Binary-searches pre-sorted `marks` (stored in rem) for the active sticky transcript timestamp
+/// and its vertical pin offset in O(log M) with zero heap allocations.
+pub fn compute_sticky_timestamp_from_marks(
+    marks: &[TranscriptTsMark],
+    scroll_y: f32,
+    scale: f32,
+) -> Option<(usize, String, bool, f32)> {
+    const PIN_REST_REM: f32 = 11.0;
+    const TS_PUSH_DIST: f32 = 30.0;
+
+    if marks.is_empty() {
+        return None;
+    }
+    let scroll_y_rem = scroll_y / scale;
+    let passed = marks.partition_point(|m| {
+        let ts_rel_y = (m.content_y_rem - scroll_y_rem) + PIN_REST_REM;
+        ts_rel_y <= PIN_REST_REM
+    });
+    if passed == 0 {
+        return None;
+    }
+    let active = &marks[passed - 1];
+    let pin_y = if let Some(next) = marks.get(passed) {
+        let next_ts_y = (next.content_y_rem - scroll_y_rem) + PIN_REST_REM;
+        (next_ts_y - TS_PUSH_DIST).min(PIN_REST_REM)
+    } else {
+        PIN_REST_REM
+    };
+    Some((active.seg_idx, active.label.clone(), active.is_mic, pin_y))
+}
+
 /// Full-page Transcript tab body rendered directly inside the centered note column.
 /// Virtualized: only builds GPUI elements for bubbles overlapping the visible viewport (+overscan).
 #[allow(clippy::too_many_arguments)]
@@ -3240,9 +3488,8 @@ pub fn render_transcript_page(
     live_bubble_size: (f32, f32),
     live_bubble_target: &std::cell::Cell<(f32, f32)>,
     scroll_handle: &ScrollHandle,
-    ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
-    row_heights: Rc<RefCell<HashMap<i64, f32>>>,
-    col_w_rem: f32,
+    layout_cache: &TranscriptLayoutCache,
+    row_heights: Rc<RefCell<TranscriptRowHeights>>,
     pinned_ts_idx: Option<usize>,
     hidden_for_scroll: bool,
     diarize_enabled: bool,
@@ -3250,20 +3497,6 @@ pub fn render_transcript_page(
 ) -> AnyElement {
     let t_copy = *t;
     let has_query = !search_query.is_empty();
-    let query_lower = if has_query {
-        search_query.to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    let filtered: Vec<(usize, &TranscriptSegment)> = if has_query {
-        segments
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.text.to_ascii_lowercase().contains(&query_lower))
-            .collect()
-    } else {
-        segments.iter().enumerate().collect()
-    };
 
     let mic_bubble_bg = t.accent_bg;
     let col_w = 610.0_f32;
@@ -3347,46 +3580,9 @@ pub fn render_transcript_page(
         (min_bubble_w, min_bubble_h, 24.0)
     };
 
-    // Decide which bubbles show a timestamp (first bubble, then every >=30 seconds)
-    // and compute virtualized cumulative Y positions in O(N) pure arithmetic.
     let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
-    let row_gap_rem = 5.0_f32;
-    let mut last_shown_ts_ms: Option<i64> = None;
-    let mut cum_y_rem = 0.0_f32;
-    let mut layouts: Vec<(usize, &TranscriptSegment, Option<String>, f32, f32)> =
-        Vec::with_capacity(filtered.len());
-    {
-        let heights_map = row_heights.borrow();
-        let mut marks_guard = ts_marks.borrow_mut();
-        marks_guard.clear();
-        for (idx, seg) in filtered {
-            let h = heights_map
-                .get(&seg.id)
-                .copied()
-                .unwrap_or_else(|| estimate_bubble_height_rem(&seg.text, col_w_rem));
-            let show = match last_shown_ts_ms {
-                None => true,
-                Some(prev) => seg.start_ms - prev >= 30_000,
-            };
-            let ts_opt = if show {
-                last_shown_ts_ms = Some(seg.start_ms);
-                let ts_str = crate::enhance::format_timestamp_ms(seg.start_ms);
-                // Scroll container has pt(rem(12.)); store content-space Y in px for sticky timestamp
-                let content_y_px = (12.0 + cum_y_rem) * scale;
-                marks_guard.insert(
-                    idx,
-                    (content_y_px, ts_str.clone(), seg.channel == SpeakerChannel::Mic),
-                );
-                Some(ts_str)
-            } else {
-                None
-            };
-            layouts.push((idx, seg, ts_opt, cum_y_rem, h));
-            cum_y_rem += h + row_gap_rem;
-        }
-    }
-
-    let total_list_h = (cum_y_rem - row_gap_rem).max(0.0);
+    let rows = &layout_cache.rows;
+    let total_list_h = layout_cache.total_list_h;
     let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
     let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
     // When opening the Transcript tab (about to jump to bottom), virtualize around the bottom immediately.
@@ -3399,23 +3595,28 @@ pub fn render_transcript_page(
     let min_vis_y = (eff_scroll_y - overscan_rem).max(0.0);
     let max_vis_y = eff_scroll_y + vp_h_rem + overscan_rem;
 
-    let vis_start = layouts.partition_point(|(_, _, _, top, h)| top + h < min_vis_y);
-    let vis_end = layouts.partition_point(|(_, _, _, top, _)| *top <= max_vis_y);
-    let vis_start = vis_start.min(layouts.len());
-    let vis_end = vis_end.max(vis_start).min(layouts.len());
+    let vis_start = rows
+        .partition_point(|r| r.top_rem + r.height_rem < min_vis_y)
+        .min(rows.len());
+    let vis_end = rows
+        .partition_point(|r| r.top_rem <= max_vis_y)
+        .max(vis_start)
+        .min(rows.len());
 
-    let top_spacer_rem = if vis_start > 0 {
-        (layouts[vis_start].3 - row_gap_rem).max(0.0)
-    } else {
+    let top_spacer_rem = if vis_start == 0 {
         0.0
+    } else if vis_start < rows.len() {
+        (rows[vis_start].top_rem - TRANSCRIPT_ROW_GAP_REM).max(0.0)
+    } else {
+        total_list_h
     };
-    let bottom_spacer_rem = if vis_end < layouts.len() {
+    let bottom_spacer_rem = if vis_end < rows.len() {
         let rendered_end_y = if vis_end > 0 {
-            layouts[vis_end - 1].3 + layouts[vis_end - 1].4
+            rows[vis_end - 1].top_rem + rows[vis_end - 1].height_rem
         } else {
             0.0
         };
-        (total_list_h - rendered_end_y - row_gap_rem).max(0.0)
+        (total_list_h - rendered_end_y - TRANSCRIPT_ROW_GAP_REM).max(0.0)
     } else {
         0.0
     };
@@ -3427,8 +3628,8 @@ pub fn render_transcript_page(
         .when(hidden_for_scroll, |el| el.opacity(0.0))
         .flex()
         .flex_col()
-        .gap(rem(5.))
-        .when(layouts.is_empty() && live_ch.is_none(), |el| {
+        .gap(rem(TRANSCRIPT_ROW_GAP_REM))
+        .when(rows.is_empty() && live_ch.is_none(), |el| {
             el.child(
                 div()
                     .py(rem(40.))
@@ -3449,10 +3650,14 @@ pub fn render_transcript_page(
             el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())
         })
         .children(
-            layouts[vis_start..vis_end]
+            rows[vis_start..vis_end]
                 .iter()
                 .enumerate()
-                .map(|(local_i, &(seg_idx, seg, ref ts_opt, _, est_h))| {
+                .map(|(local_i, row)| {
+            let seg_idx = row.seg_idx;
+            let seg = &segments[seg_idx];
+            let ts_opt = &row.ts_label;
+            let est_h = row.height_rem;
             let is_mic = seg.channel == SpeakerChannel::Mic;
             let sp_acc = if !is_mic && diarize_enabled {
                 seg.speaker_color.map(|c| t_copy.speaker_accent(c))
@@ -3461,7 +3666,7 @@ pub fn render_transcript_page(
             };
             // Show speaker header whenever the speaker changes (Me, recognized speaker, or Unknown speaker).
             let prev_seg = if vis_start + local_i > 0 {
-                Some(layouts[vis_start + local_i - 1].1)
+                Some(&segments[rows[vis_start + local_i - 1].seg_idx])
             } else {
                 None
             };
@@ -4186,4 +4391,177 @@ pub fn render_transcript_jump_pill(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_segment(id: i64, start_ms: i64, channel: SpeakerChannel, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id,
+            meeting_id: 1,
+            channel,
+            speaker_id: None,
+            speaker_label: String::new(),
+            speaker_color: None,
+            start_ms,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn transcript_layout_cache_warm_hits_and_invalidation_tiers() {
+        let mut segments = vec![
+            sample_segment(1, 0, SpeakerChannel::Mic, "Hello team, let's discuss the roadmap."),
+            sample_segment(2, 15_000, SpeakerChannel::Desktop, "Sounds good! Shipping virtualized lists."),
+            sample_segment(3, 35_000, SpeakerChannel::Mic, "Let's benchmark 5000 segments next."),
+            sample_segment(4, 70_000, SpeakerChannel::Desktop, "Roadmap looks solid."),
+        ];
+        let mut cache = TranscriptLayoutCache::new();
+        let mut heights = TranscriptRowHeights::new();
+
+        // 1) Cold build with empty search query: tier1 + tier2 build, lowered_texts stays lazy (empty).
+        cache.ensure_fresh(&segments, 1, "", 610.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.lowered_rebuilds, 0);
+        assert_eq!(cache.tier2_rebuilds, 1);
+        assert!(cache.lowered_texts.is_empty());
+        assert_eq!(cache.rows.len(), 4);
+        // Timestamps at 0ms, 35_000ms, 70_000ms (15_000ms is < 30s after 0ms).
+        assert_eq!(cache.ts_marks.len(), 3);
+        assert_eq!(cache.ts_marks[0].seg_idx, 0);
+        assert_eq!(cache.ts_marks[1].seg_idx, 2);
+        assert_eq!(cache.ts_marks[2].seg_idx, 3);
+
+        // 2) Warm hit on repeated frames (hover/scroll): zero rebuilds in either tier.
+        cache.ensure_fresh(&segments, 1, "", 610.0, &mut heights);
+        cache.ensure_fresh(&segments, 1, "", 610.1, &mut heights); // same 0.5-rem bucket
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.lowered_rebuilds, 0);
+        assert_eq!(cache.tier2_rebuilds, 1);
+
+        // 3) Search query activates lazy lowered_texts ONCE and rebuilds tier2 only.
+        cache.ensure_fresh(&segments, 1, "ROADMAP", 610.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.lowered_rebuilds, 1);
+        assert_eq!(cache.tier2_rebuilds, 2);
+        assert_eq!(cache.rows.len(), 2);
+        assert_eq!(cache.rows[0].seg_idx, 0);
+        assert_eq!(cache.rows[1].seg_idx, 3);
+
+        // Refining search query reuses lowered_texts and only rebuilds tier2.
+        cache.ensure_fresh(&segments, 1, "benchmark", 610.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.lowered_rebuilds, 1);
+        assert_eq!(cache.tier2_rebuilds, 3);
+        assert_eq!(cache.rows.len(), 1);
+        assert_eq!(cache.rows[0].seg_idx, 2);
+
+        // Clearing search returns to all rows without rebuilding tier1 or lowered_texts.
+        cache.ensure_fresh(&segments, 1, "", 610.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.lowered_rebuilds, 1);
+        assert_eq!(cache.tier2_rebuilds, 4);
+        assert_eq!(cache.rows.len(), 4);
+
+        // 4) Paint-canvas measured height insertion bumps heights gen -> tier2 rebuild only.
+        let before_total = cache.total_list_h;
+        assert!(heights.insert(2, 95.0));
+        cache.ensure_fresh(&segments, 1, "", 610.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 1);
+        assert_eq!(cache.tier2_rebuilds, 5);
+        assert!((cache.total_list_h - before_total).abs() > 1.0);
+        assert!((cache.rows[1].height_rem - 95.0).abs() < 1e-3);
+
+        // Inserting nearly identical height (<= 0.5 rem diff) does NOT invalidate tier2.
+        assert!(!heights.insert(2, 95.2));
+        cache.ensure_fresh(&segments, 1, "", 610.0, &mut heights);
+        assert_eq!(cache.tier2_rebuilds, 5);
+
+        // 5) Resize (col_w_rem bucket change) clears measured heights, rebuilds tier1 + tier2,
+        //    and preserves lowered_texts.
+        cache.ensure_fresh(&segments, 1, "", 420.0, &mut heights);
+        assert!(heights.heights.is_empty());
+        assert_eq!(cache.tier1_rebuilds, 2);
+        assert_eq!(cache.lowered_rebuilds, 1);
+        assert_eq!(cache.tier2_rebuilds, 6);
+
+        // 6) Segment mutation (segments_gen bump) rebuilds tier1 + tier2 and clears lowered_texts
+        //    until search is used again.
+        segments.push(sample_segment(5, 105_000, SpeakerChannel::Mic, "Added live segment."));
+        cache.ensure_fresh(&segments, 2, "", 420.0, &mut heights);
+        assert_eq!(cache.tier1_rebuilds, 3);
+        assert_eq!(cache.lowered_rebuilds, 1);
+        assert!(cache.lowered_texts.is_empty());
+        assert_eq!(cache.tier2_rebuilds, 7);
+        assert_eq!(cache.rows.len(), 5);
+        assert_eq!(cache.ts_marks.len(), 4);
+
+        // Searching after mutation lazily repopulates lowered_texts.
+        cache.ensure_fresh(&segments, 2, "live", 420.0, &mut heights);
+        assert_eq!(cache.lowered_rebuilds, 2);
+        assert_eq!(cache.rows.len(), 1);
+        assert_eq!(cache.rows[0].seg_idx, 4);
+    }
+
+    #[test]
+    fn compute_sticky_timestamp_binary_search_matches_linear_reference() {
+        fn linear_reference(
+            marks: &[TranscriptTsMark],
+            scroll_y: f32,
+            scale: f32,
+        ) -> Option<(usize, String, bool, f32)> {
+            const PIN_REST_REM: f32 = 11.0;
+            const TS_PUSH_DIST: f32 = 30.0;
+            let mut active: Option<(usize, &TranscriptTsMark)> = None;
+            for (pos, m) in marks.iter().enumerate() {
+                let ts_rel_y = (m.content_y_rem * scale - scroll_y) / scale + PIN_REST_REM;
+                if ts_rel_y <= PIN_REST_REM {
+                    active = Some((pos, m));
+                } else {
+                    break;
+                }
+            }
+            active.map(|(pos, m)| {
+                let pin_y = if let Some(next) = marks.get(pos + 1) {
+                    let next_ts_y = (next.content_y_rem * scale - scroll_y) / scale + PIN_REST_REM;
+                    (next_ts_y - TS_PUSH_DIST).min(PIN_REST_REM)
+                } else {
+                    PIN_REST_REM
+                };
+                (m.seg_idx, m.label.clone(), m.is_mic, pin_y)
+            })
+        }
+
+        assert_eq!(compute_sticky_timestamp_from_marks(&[], 0.0, 1.0), None);
+
+        let marks = vec![
+            TranscriptTsMark { seg_idx: 0, content_y_rem: 40.0, label: "00:00".into(), is_mic: true },
+            TranscriptTsMark { seg_idx: 4, content_y_rem: 120.0, label: "00:45".into(), is_mic: false },
+            TranscriptTsMark { seg_idx: 8, content_y_rem: 220.0, label: "01:30".into(), is_mic: true },
+            TranscriptTsMark { seg_idx: 12, content_y_rem: 360.0, label: "02:15".into(), is_mic: false },
+        ];
+
+        for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+            for scroll_y in [
+                0.0_f32, 39.0, 40.0, 40.0 * scale, 110.0 * scale, 140.0 * scale,
+                195.0 * scale, 200.0 * scale, 220.0 * scale, 345.0 * scale, 500.0 * scale,
+            ] {
+                let actual = compute_sticky_timestamp_from_marks(&marks, scroll_y, scale);
+                let expected = linear_reference(&marks, scroll_y, scale);
+                match (actual, expected) {
+                    (None, None) => {}
+                    (Some((ai, al, am, ay)), Some((ei, el, em, ey))) => {
+                        assert_eq!((ai, al, am), (ei, el, em), "meta mismatch at scroll_y={scroll_y}, scale={scale}");
+                        assert!(
+                            (ay - ey).abs() < 1e-4,
+                            "pin_y mismatch at scroll_y={scroll_y}, scale={scale}: actual={ay}, expected={ey}"
+                        );
+                    }
+                    (a, e) => panic!("mismatch at scroll_y={scroll_y}, scale={scale}: actual={a:?}, expected={e:?}"),
+                }
+            }
+        }
+    }
 }

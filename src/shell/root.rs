@@ -36,8 +36,9 @@ use super::overlay_manager::{
 };
 use super::note_editor::{
     ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, SpeakerPickerState,
-    col_for_pos_in_block, col_for_pos_in_speaker_chip_block, has_speaker_chips,
-    render_block_editor, render_enhanced_view, shape_text_line,
+    col_for_pos_in_block, col_for_pos_in_speaker_chip_block, estimate_block_editor_offset_rem,
+    find_first_note_search_match, has_speaker_chips, render_block_editor, render_enhanced_view,
+    shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
 use super::settings_modal::{
@@ -501,6 +502,8 @@ pub struct RootView {
     enhanced_selecting: bool,
     enhanced_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     enhanced_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
+    block_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
+    last_note_col_width: Cell<f32>,
 }
 
 impl RootView {
@@ -774,6 +777,8 @@ impl RootView {
             enhanced_selecting: false,
             enhanced_text_bounds: Rc::new(RefCell::new(HashMap::new())),
             enhanced_row_heights: Rc::new(RefCell::new(HashMap::new())),
+            block_row_heights: Rc::new(RefCell::new(HashMap::new())),
+            last_note_col_width: Cell::new(610.0),
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -861,7 +866,7 @@ impl RootView {
                 self.commit_placeholder_title_if_empty();
                 self.flush_pending_saves();
                 self.active_meeting_id = Some(mid);
-                self.block_text_bounds.borrow_mut().clear();
+                self.invalidate_note_block_layout();
                 self.enhanced_text_bounds.borrow_mut().clear();
         self.enhanced_row_heights.borrow_mut().clear();
                 self.enhanced_selecting = false;
@@ -2301,9 +2306,43 @@ impl RootView {
         }
     }
 
+    fn invalidate_note_block_layout(&self) {
+        self.block_row_heights.borrow_mut().clear();
+        self.block_text_bounds.borrow_mut().clear();
+    }
+
+    fn invalidate_note_block_height(&self, idx: usize) {
+        self.block_row_heights.borrow_mut().remove(&idx);
+    }
+
+    fn scroll_note_block_into_view(&self, target_idx: usize, window: &Window) {
+        let Some((top_rem, h_rem)) = estimate_block_editor_offset_rem(
+            &self.note_doc.blocks,
+            &self.block_row_heights.borrow(),
+            self.note_col_width,
+            target_idx,
+        ) else {
+            return;
+        };
+        let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+        let vp_h_rem = (self.meeting_scroll.bounds().size.height.as_f32() / scale).max(700.0);
+        let scroll_y_rem = (-self.meeting_scroll.offset().y.as_f32() / scale).max(0.0);
+        let pad_rem = 60.0_f32;
+        if top_rem < scroll_y_rem {
+            let target_y = (top_rem - pad_rem).max(0.0);
+            self.meeting_scroll
+                .set_offset(point(px(0.0), px(-target_y * scale)));
+        } else if top_rem + h_rem > scroll_y_rem + vp_h_rem {
+            let target_y = (top_rem + h_rem - vp_h_rem + pad_rem).max(0.0);
+            self.meeting_scroll
+                .set_offset(point(px(0.0), px(-target_y * scale)));
+        }
+    }
+
     pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
         let clamped = scale.clamp(UI_SCALE_STEPS[0], UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1]);
         self.ui_scale = clamped;
+        self.invalidate_note_block_layout();
         self.store.set("ui.scale", &format!("{clamped:.2}"));
         cx.notify();
     }
@@ -2421,6 +2460,7 @@ impl RootView {
         if let Some(prev) = self.undo_stack.pop_back() {
             self.redo_stack.push(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&prev);
+            self.invalidate_note_block_layout();
             self.save_active_notes(cx);
             cx.notify();
         }
@@ -2430,6 +2470,7 @@ impl RootView {
         if let Some(next) = self.redo_stack.pop() {
             self.push_undo(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&next);
+            self.invalidate_note_block_layout();
             self.save_active_notes(cx);
             cx.notify();
         }
@@ -3231,7 +3272,13 @@ impl RootView {
     pub fn execute_slash_command(&mut self, cmd: SlashCommand, cx: &mut Context<Self>) {
         if let Some(sm) = self.slash_menu.take() {
             let prev = self.note_doc.to_markdown();
+            let len_before = self.note_doc.blocks.len();
             if self.note_doc.apply_slash_command(sm.block_idx, sm.slash_col, cmd) {
+                if self.note_doc.blocks.len() != len_before {
+                    self.invalidate_note_block_layout();
+                } else {
+                    self.invalidate_note_block_height(sm.block_idx);
+                }
                 if cmd == SlashCommand::Speaker {
                     if !self.speakers.is_empty() {
                         self.speaker_picker = Some(SpeakerPickerState {
@@ -3241,6 +3288,7 @@ impl RootView {
                         });
                     } else {
                         self.note_doc.insert_str("@speaker[]");
+                        self.invalidate_note_block_height(self.note_doc.cursor_block);
                         if self.note_doc.cursor_col > 0 {
                             self.note_doc.cursor_col -= 1;
                         }
@@ -3261,6 +3309,7 @@ impl RootView {
 
     pub fn insert_speaker_chip(&mut self, name: &str, cx: &mut Context<Self>) {
         let prev = self.note_doc.to_markdown();
+        let len_before = self.note_doc.blocks.len();
         if let Some(sp) = self.speaker_picker.take() {
             self.note_doc.cursor_block = sp.block_idx.min(self.note_doc.blocks.len().saturating_sub(1));
             let max_col = self.note_doc.blocks[self.note_doc.cursor_block]
@@ -3271,6 +3320,11 @@ impl RootView {
             self.note_doc.anchor = None;
         }
         self.note_doc.insert_str(&format!("@speaker[{name}] "));
+        if self.note_doc.blocks.len() != len_before {
+            self.invalidate_note_block_layout();
+        } else {
+            self.invalidate_note_block_height(self.note_doc.cursor_block);
+        }
         self.push_undo(prev);
         self.redo_stack.clear();
         self.save_active_notes(cx);
@@ -3709,6 +3763,7 @@ impl RootView {
     pub fn toggle_note_checkbox(&mut self, idx: usize, cx: &mut Context<Self>) {
         let prev = self.note_doc.to_markdown();
         if self.note_doc.toggle_checkbox(idx) {
+            self.invalidate_note_block_height(idx);
             let now_checked = matches!(
                 self.note_doc.blocks.get(idx).map(|b| &b.kind),
                 Some(
@@ -3960,6 +4015,7 @@ impl RootView {
                         self.store.update_meeting_raw_notes(meeting_id, &updated);
                         if self.active_meeting_id == Some(meeting_id) {
                             self.note_doc = NoteDoc::from_markdown(&updated);
+                            self.invalidate_note_block_layout();
                             self.note_doc.set_cursor(
                                 block_idx,
                                 self.note_doc
@@ -4057,6 +4113,7 @@ impl RootView {
                         self.store.update_meeting_raw_notes(meeting_id, &updated);
                         if self.active_meeting_id == Some(meeting_id) {
                             self.note_doc = NoteDoc::from_markdown(&updated);
+                            self.invalidate_note_block_layout();
                         }
                     }
                 }
@@ -8027,7 +8084,13 @@ impl RootView {
                         if let Some(sel) = self.note_doc.selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(sel));
                             let prev = self.note_doc.to_markdown();
+                            let len_before = self.note_doc.blocks.len();
                             if self.note_doc.delete_selection() {
+                                if self.note_doc.blocks.len() != len_before {
+                                    self.invalidate_note_block_layout();
+                                } else {
+                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                                }
                                 self.push_undo(prev);
                                 self.redo_stack.clear();
                                 self.save_active_notes(cx);
@@ -8043,7 +8106,13 @@ impl RootView {
                             .and_then(|item| item.text().map(|s| s.to_string()))
                         {
                             let prev = self.note_doc.to_markdown();
+                            let len_before = self.note_doc.blocks.len();
                             if self.note_doc.insert_str(&text) {
+                                if self.note_doc.blocks.len() != len_before {
+                                    self.invalidate_note_block_layout();
+                                } else {
+                                    self.invalidate_note_block_height(self.note_doc.cursor_block);
+                                }
                                 self.push_undo(prev);
                                 self.redo_stack.clear();
                                 self.save_active_notes(cx);
@@ -8226,6 +8295,13 @@ impl RootView {
             FocusTarget::TranscriptSearch => match key {
                 "backspace" => {
                     self.transcript_search_query.pop();
+                    if self.view_mode == NoteViewMode::MyNotes {
+                        if let Some(m) =
+                            find_first_note_search_match(&self.note_doc, &self.transcript_search_query)
+                        {
+                            self.scroll_note_block_into_view(m, window);
+                        }
+                    }
                     cx.notify();
                 }
                 "escape" => {
@@ -8236,11 +8312,26 @@ impl RootView {
                 }
                 "space" => {
                     self.transcript_search_query.push(' ');
+                    if self.view_mode == NoteViewMode::MyNotes {
+                        if let Some(m) =
+                            find_first_note_search_match(&self.note_doc, &self.transcript_search_query)
+                        {
+                            self.scroll_note_block_into_view(m, window);
+                        }
+                    }
                     cx.notify();
                 }
                 _ => {
                     if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
                         self.transcript_search_query.push_str(ch);
+                        if self.view_mode == NoteViewMode::MyNotes {
+                            if let Some(m) = find_first_note_search_match(
+                                &self.note_doc,
+                                &self.transcript_search_query,
+                            ) {
+                                self.scroll_note_block_into_view(m, window);
+                            }
+                        }
                         cx.notify();
                     }
                 }
@@ -8436,6 +8527,7 @@ impl RootView {
                     self.event_edit_block = None;
                 }
 
+                let len_before = self.note_doc.blocks.len();
                 let (prev, changed, clear_slash_menu) = apply_note_key(
                     &mut self.note_doc,
                     key,
@@ -8468,11 +8560,20 @@ impl RootView {
                 }
 
                 if changed {
+                    if self.note_doc.blocks.len() != len_before {
+                        self.invalidate_note_block_layout();
+                    } else {
+                        self.invalidate_note_block_height(block_before);
+                        self.invalidate_note_block_height(self.note_doc.cursor_block);
+                    }
                     if let Some(prev) = prev {
                         self.push_undo(prev);
                         self.redo_stack.clear();
                     }
                     self.save_active_notes(cx);
+                }
+                if changed || self.note_doc.cursor_block != block_before {
+                    self.scroll_note_block_into_view(self.note_doc.cursor_block, window);
                 }
                 cx.notify();
             }
@@ -9705,22 +9806,35 @@ impl RootView {
                                     .flex()
                                     .flex_col()
                                     .child(match self.view_mode {
-                                        NoteViewMode::MyNotes => render_block_editor(
-                                            t,
-                                            root.clone(),
-                                            &self.note_doc,
-                                            &self.speakers,
-                                            self.focus_target == FocusTarget::Notes,
-                                            self.caret_visible(),
-                                            &self.fades,
-                                            self.block_text_bounds.clone(),
-                                            self.slash_menu.as_ref(),
-                                            self.speaker_picker.as_ref(),
-                                            &self.transcript_search_query,
-                                            (self.event_edit_stage == 2)
-                                                .then_some(self.event_edit_block)
-                                                .flatten(),
-                                        ),
+                                        NoteViewMode::MyNotes => {
+                                            if (self.last_note_col_width.get() - self.note_col_width)
+                                                .abs()
+                                                > 0.5
+                                            {
+                                                self.last_note_col_width.set(self.note_col_width);
+                                                self.invalidate_note_block_layout();
+                                            }
+                                            render_block_editor(
+                                                t,
+                                                root.clone(),
+                                                &self.note_doc,
+                                                &self.speakers,
+                                                self.focus_target == FocusTarget::Notes,
+                                                self.caret_visible(),
+                                                &self.fades,
+                                                self.block_text_bounds.clone(),
+                                                self.block_row_heights.clone(),
+                                                &self.meeting_scroll,
+                                                self.note_col_width,
+                                                self.slash_menu.as_ref(),
+                                                self.speaker_picker.as_ref(),
+                                                &self.transcript_search_query,
+                                                (self.event_edit_stage == 2)
+                                                    .then_some(self.event_edit_block)
+                                                    .flatten(),
+                                                window,
+                                            )
+                                        }
                                         NoteViewMode::Enhanced => render_enhanced_view(
                                             t,
                                             root.clone(),

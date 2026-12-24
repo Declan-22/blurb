@@ -60,11 +60,33 @@ pub struct OverlayEntry {
 #[derive(Default, Debug, Clone)]
 pub struct OverlayManager {
     stack: Vec<OverlayEntry>,
+    /// True only after keyboard navigation (`Tab` or menu arrow keys) inside the active overlay;
+    /// cleared on overlay open/close and mouse interaction so mouse users never see accent focus rings.
+    keyboard_focus_visible: bool,
 }
 
 impl OverlayManager {
     pub fn new() -> Self {
-        Self { stack: Vec::new() }
+        Self {
+            stack: Vec::new(),
+            keyboard_focus_visible: false,
+        }
+    }
+
+    pub fn set_keyboard_focus_visible(&mut self, visible: bool) {
+        self.keyboard_focus_visible = visible;
+    }
+
+    pub fn is_keyboard_focus_visible(&self) -> bool {
+        self.keyboard_focus_visible
+    }
+
+    pub fn visual_focus_index_of(&self, kind: OverlayKind) -> Option<usize> {
+        if self.keyboard_focus_visible {
+            self.focus_index_of(kind)
+        } else {
+            None
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,6 +126,7 @@ impl OverlayManager {
     /// Pushes `kind` onto the top of the stack (or moves it to the top if already present).
     /// Preserves the original `saved_focus` from the bottom-most entry when nested overlays push.
     pub fn push(&mut self, kind: OverlayKind, initial_focus: usize, current_focus: FocusTarget) {
+        self.keyboard_focus_visible = false;
         let saved_focus = self
             .stack
             .first()
@@ -127,6 +150,7 @@ impl OverlayManager {
     pub fn pop(&mut self) -> Option<(OverlayEntry, Option<FocusTarget>)> {
         let popped = self.stack.pop()?;
         let restore = if self.stack.is_empty() {
+            self.keyboard_focus_visible = false;
             Some(popped.saved_focus)
         } else {
             None
@@ -144,6 +168,7 @@ impl OverlayManager {
         let before = self.stack.len();
         self.stack.retain(|e| !predicate(e.kind));
         if before > 0 && self.stack.is_empty() {
+            self.keyboard_focus_visible = false;
             original_saved
         } else {
             None
@@ -160,6 +185,7 @@ impl OverlayManager {
     pub fn clear(&mut self) -> Option<FocusTarget> {
         let original_saved = self.stack.first().map(|e| e.saved_focus);
         self.stack.clear();
+        self.keyboard_focus_visible = false;
         original_saved
     }
 

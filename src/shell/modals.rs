@@ -2888,6 +2888,8 @@ pub fn render_speaker_merge_modal(
                         let input_focused = focused_control.is_none()
                             || focused_control
                                 == Some(&SpeakerMergeControl::NewSpeakerNameInput);
+                        let input_ring = focused_control
+                            == Some(&SpeakerMergeControl::NewSpeakerNameInput);
                         el.child(
                             div()
                                 .w_full()
@@ -2895,11 +2897,11 @@ pub fn render_speaker_merge_modal(
                                 .px(rem(8.))
                                 .rounded(rem(8.))
                                 .bg(rgba(t_copy.bg_sunken))
-                                .border(px(if input_focused { 1.5 } else { 1.0 }))
-                                .border_color(rgba(if input_focused {
+                                .border(px(if input_ring { 1.5 } else { 1.0 }))
+                                .border_color(rgba(if input_ring {
                                     t_copy.accent
                                 } else {
-                                    t_copy.border_strong
+                                    t_copy.border_color
                                 }))
                                 .flex()
                                 .flex_row()

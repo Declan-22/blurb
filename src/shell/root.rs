@@ -2106,6 +2106,7 @@ impl RootView {
 
     pub fn set_dict_field(&mut self, field: DictField, cx: &mut Context<Self>) {
         self.dict_focus_field = field;
+        self.overlays.set_keyboard_focus_visible(false);
         let idx = match field {
             DictField::Term => 2,
             DictField::Hint => 4,
@@ -2126,6 +2127,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.dict_focus_field = field;
+        self.overlays.set_keyboard_focus_visible(false);
         let idx = match field {
             DictField::Term => 2,
             DictField::Hint => 4,
@@ -2170,6 +2172,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.create_modal.as_mut() {
+            let kind = modal.kind;
             modal.focused_field = field;
             modal.picker_open = false;
             modal.space_dropdown_open = false;
@@ -2179,6 +2182,16 @@ impl RootView {
                 CreateModalField::Description => (&mut modal.description, 13.0),
             };
             state.handle_mouse_down(window, abs_x, fsize, clicks, shift);
+            self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+            let ring = create_modal_focus_ring(kind);
+            let target_ctrl = match field {
+                CreateModalField::Name => CreateModalControl::NameInput,
+                CreateModalField::Description => CreateModalControl::DescriptionInput,
+            };
+            if let Some(idx) = ring.iter().position(|&c| c == target_ctrl) {
+                self.overlays.set_focus_index(OverlayKind::CreateModal, idx);
+            }
+            self.overlays.set_keyboard_focus_visible(false);
             self.reset_caret_blink();
             cx.notify();
         }
@@ -2214,6 +2227,15 @@ impl RootView {
         if let Some(modal) = self.speaker_merge_modal.as_mut() {
             modal.new_speaker_name
                 .handle_mouse_down(window, abs_x, 13.0, clicks, shift);
+            let ring = self.speaker_merge_focus_ring();
+            if let Some(idx) = ring
+                .iter()
+                .position(|c| matches!(c, SpeakerMergeControl::NewSpeakerNameInput))
+            {
+                self.overlays
+                    .set_focus_index(OverlayKind::SpeakerMergeModal, idx);
+            }
+            self.overlays.set_keyboard_focus_visible(false);
             self.reset_caret_blink();
             cx.notify();
         }
@@ -2245,6 +2267,7 @@ impl RootView {
             modal
                 .title
                 .handle_mouse_down(window, abs_x, 15.0, clicks, shift);
+            self.overlays.set_keyboard_focus_visible(false);
             self.reset_caret_blink();
             cx.notify();
         }
@@ -2898,6 +2921,7 @@ impl RootView {
             if let Some(idx) = ring.iter().position(|&c| c == target_ctrl) {
                 self.overlays.set_focus_index(OverlayKind::CreateModal, idx);
             }
+            self.overlays.set_keyboard_focus_visible(false);
             self.reset_caret_blink();
             cx.notify();
         }
@@ -6937,6 +6961,21 @@ impl RootView {
             return;
         }
 
+        // Only reveal the keyboard focus outline (`:focus-visible`) when the user actively
+        // navigates via Tab, or uses arrow keys inside a non-text menu/grid overlay.
+        if key == "tab" {
+            self.overlays.set_keyboard_focus_visible(true);
+        } else if matches!(key, "up" | "down" | "left" | "right")
+            && !matches!(
+                top.kind,
+                OverlayKind::CreateModal
+                    | OverlayKind::SettingsModal
+                    | OverlayKind::SpeakerMergeModal
+            )
+        {
+            self.overlays.set_keyboard_focus_visible(true);
+        }
+
         match top.kind {
             OverlayKind::CreateModalIconPicker => {
                 let Some(is_speaker) = self
@@ -9617,7 +9656,8 @@ impl RootView {
                                         self.selected_output_device.as_deref(),
                                         &self.selected_asr,
                                         &self.model_readiness,
-                                        self.overlays.focus_index_of(OverlayKind::AudioSettings),
+                                        self.overlays
+                                            .visual_focus_index_of(OverlayKind::AudioSettings),
                                         self.fade("rec-modal-fade"),
                                     ))
                                 },
@@ -10292,7 +10332,9 @@ impl RootView {
         let show_regen_tt = self.toolbar_tooltip_display.as_deref() == Some("enh-regen")
             && self.toolbar_tooltip_progress > 0.005;
 
-        let focused_idx = self.overlays.focus_index_of(OverlayKind::EnhancedMenu);
+        let focused_idx = self
+            .overlays
+            .visual_focus_index_of(OverlayKind::EnhancedMenu);
 
         deferred(
             div()
@@ -10466,7 +10508,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t_copy = *t;
-        let focused_idx = self.overlays.focus_index_of(OverlayKind::FolderPicker);
+        let focused_idx = self
+            .overlays
+            .visual_focus_index_of(OverlayKind::FolderPicker);
         let mut rows: Vec<AnyElement> = Vec::new();
         for sp in &self.spaces {
             let sid = sp.id;
@@ -11109,7 +11153,8 @@ impl Render for RootView {
                 176.0,
                 self.tab_context_menu_progress,
                 entries,
-                self.overlays.focus_index_of(OverlayKind::TabContextMenu),
+                self.overlays
+                    .visual_focus_index_of(OverlayKind::TabContextMenu),
                 move |_, cx| {
                     let _ = r_dismiss.update(cx, |root, cx| root.close_tab_context_menu(cx));
                 },
@@ -11355,14 +11400,14 @@ impl Render for RootView {
             .when(self.menu_open || self.menu_animation > 0.01, |el| {
                 let focused_submenu_item = self.active_menu.and_then(|mi| {
                     self.overlays
-                        .focus_index_of(OverlayKind::AppMenuSubmenu { menu_index: mi })
+                        .visual_focus_index_of(OverlayKind::AppMenuSubmenu { menu_index: mi })
                 });
                 el.child(
                     deferred(AppMenu {
                         root: root.clone(),
                         active: self.active_menu,
                         animation: self.menu_animation,
-                        focused_menu: self.overlays.focus_index_of(OverlayKind::AppMenu),
+                        focused_menu: self.overlays.visual_focus_index_of(OverlayKind::AppMenu),
                         focused_submenu_item,
                     })
                     .with_priority(1000),
@@ -11377,7 +11422,8 @@ impl Render for RootView {
                     root.clone(),
                     menu,
                     self.sidebar_item_menu_progress,
-                    self.overlays.focus_index_of(OverlayKind::SidebarItemMenu),
+                    self.overlays
+                        .visual_focus_index_of(OverlayKind::SidebarItemMenu),
                     &self.fades,
                     window,
                 ))
@@ -11386,13 +11432,18 @@ impl Render for RootView {
             .when_some(self.create_modal.as_ref(), |el, modal| {
                 let sub_popover_focus = if modal.picker_open {
                     self.overlays
-                        .focus_index_of(OverlayKind::CreateModalIconPicker)
+                        .visual_focus_index_of(OverlayKind::CreateModalIconPicker)
                 } else if modal.space_dropdown_open {
                     self.overlays
-                        .focus_index_of(OverlayKind::CreateModalSpaceDropdown)
+                        .visual_focus_index_of(OverlayKind::CreateModalSpaceDropdown)
                 } else if modal.template_dropdown_open {
                     self.overlays
-                        .focus_index_of(OverlayKind::CreateModalTemplateDropdown)
+                        .visual_focus_index_of(OverlayKind::CreateModalTemplateDropdown)
+                } else {
+                    None
+                };
+                let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
+                    self.current_create_modal_control()
                 } else {
                     None
                 };
@@ -11402,30 +11453,45 @@ impl Render for RootView {
                     modal,
                     &self.spaces,
                     self.caret_visible(),
-                    self.current_create_modal_control(),
+                    vis_ctrl,
                     sub_popover_focus,
                     &self.fades,
                 ))
             })
             .when_some(self.delete_modal.as_ref(), |el, modal| {
+                let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
+                    self.current_delete_modal_control()
+                } else {
+                    None
+                };
                 el.child(render_delete_confirm_modal(
                     &t,
                     root.clone(),
                     modal,
-                    self.current_delete_modal_control(),
+                    vis_ctrl,
                     &self.fades,
                 ))
             })
             .when_some(self.event_modal.as_ref(), |el, modal| {
+                let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
+                    self.current_event_popover_control()
+                } else {
+                    None
+                };
                 el.child(render_event_popover(
                     &t,
                     root.clone(),
                     modal,
-                    self.current_event_popover_control(),
+                    vis_ctrl,
                     window,
                 ))
             })
             .when(self.settings_modal_open || settings_modal_progress > 0.01, |el| {
+                let vis_ctrl = if self.overlays.is_keyboard_focus_visible() {
+                    self.current_settings_modal_control()
+                } else {
+                    None
+                };
                 el.child(render_settings_modal(
                     &t,
                     root.clone(),
@@ -11440,13 +11506,17 @@ impl Render for RootView {
                     &self.dict_aliases_input,
                     self.dict_focus_field,
                     self.caret_visible(),
-                    self.current_settings_modal_control(),
+                    vis_ctrl,
                     settings_modal_progress,
                     &self.fades,
                 ))
             })
             .when_some(self.speaker_merge_modal.as_ref(), |el, modal| {
-                let sm_ctrl = self.current_speaker_merge_control();
+                let sm_ctrl = if self.overlays.is_keyboard_focus_visible() {
+                    self.current_speaker_merge_control()
+                } else {
+                    None
+                };
                 el.child(render_speaker_merge_modal(
                     &t,
                     root.clone(),

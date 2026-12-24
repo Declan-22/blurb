@@ -16,6 +16,12 @@ pub enum SmoothScrollId {
     Sidebar,
     Transcript,
     SpeakerMergeList,
+    SettingsDictList,
+    SpeakerClipsList,
+    SpeakerPickerMenu,
+    AudioSettingsPopover,
+    RecordingSettingsModal,
+    DiarizeSpeakersList,
 }
 
 /// Exponential decay rate (1/s) tuned so a discrete mouse wheel notch (48–120 px)

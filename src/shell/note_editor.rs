@@ -15,6 +15,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use crate::events::{
     EventSchedule, format_checklist_markdown, format_event_markdown, parse_event_line,
     strip_trailing_schedule,
@@ -111,6 +112,7 @@ pub struct SpeakerPickerState {
     pub block_idx: usize,
     pub col: usize,
     pub selected: usize,
+    pub scroll_handle: ScrollHandle,
 }
 
 /// Shape a single line of text with GPUI's text system for pixel-accurate hit-testing
@@ -1400,6 +1402,7 @@ pub fn render_block_editor(
                     Some(render_speaker_picker(
                         &t_copy,
                         root.clone(),
+                        &sp.scroll_handle,
                         speakers,
                         sp.selected.min(speakers.len() - 1),
                     ))
@@ -1876,6 +1879,7 @@ fn render_slash_menu(
 fn render_speaker_picker(
     t: &Theme,
     root: WeakEntity<RootView>,
+    scroll_handle: &ScrollHandle,
     speakers: &[SpeakerProfileRecord],
     selected: usize,
 ) -> AnyElement {
@@ -1883,6 +1887,7 @@ fn render_speaker_picker(
     deferred(
         div()
             .id("speaker-picker-menu")
+            .track_scroll(scroll_handle)
             .occlude()
             .absolute()
             .top(rem(28.))
@@ -1890,18 +1895,25 @@ fn render_speaker_picker(
             .w(rem(210.))
             .max_h(rem(220.))
             .overflow_y_scroll()
-            .px(rem(PANEL_PADDING_X))
-            .py(rem(PANEL_PADDING_Y))
-            .gap(rem(2.))
             .rounded(rem(10.))
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])
-            .flex()
-            .flex_col()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(speakers.iter().enumerate().map(|(i, sp)| {
+            .child(
+                smooth_scroll_wrapper(
+                    SmoothScrollId::SpeakerPickerMenu,
+                    scroll_handle.clone(),
+                    root.clone(),
+                )
+                .px(rem(PANEL_PADDING_X))
+                .py(rem(PANEL_PADDING_Y))
+                .flex()
+                .flex_col()
+                .gap(rem(2.))
+                .children(speakers.iter().enumerate().map(|(i, sp)| {
                 let is_sel = i == selected;
                 let acc = t_copy.speaker_accent(sp.color_idx);
                 let sp_name = sp.name.clone();
@@ -1979,6 +1991,7 @@ fn render_speaker_picker(
                         )
                     })
             })),
+            ),
     )
     .with_priority(980)
     .into_any_element()

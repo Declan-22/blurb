@@ -78,6 +78,7 @@ pub fn render_transcript_rail(
     anim_secs: f32,
     status_text: Option<&str>,
     scroll_handle: &ScrollHandle,
+    audio_settings_scroll: &ScrollHandle,
     scrollbar_dragging: bool,
     audio_settings_open: bool,
     model_picker_open: bool,
@@ -943,6 +944,7 @@ pub fn render_transcript_rail(
                                                         el.child(render_audio_settings_popover(
                                                             &t_copy,
                                                             root.clone(),
+                                                            audio_settings_scroll,
                                                             popover_progress,
                                                             audio_inputs,
                                                             audio_outputs,
@@ -1172,6 +1174,7 @@ pub fn render_live_waveform(
 fn render_audio_settings_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
+    scroll_handle: &ScrollHandle,
     progress: f32,
     inputs: &[String],
     outputs: &[String],
@@ -1183,28 +1186,17 @@ fn render_audio_settings_popover(
     let opacity = progress.clamp(0.0, 1.0);
     let out_base = 1 + inputs.len();
 
-    let mut panel = div()
-        .id("audio-settings-popover")
-        .occlude()
-        .absolute()
-        .bottom(rem(32.))
-        .right_0()
-        .w(rem(248.))
-        .max_h(rem(280.))
-        .overflow_y_scroll()
-        .px(rem(PANEL_PADDING_X))
-        .py(rem(PANEL_PADDING_Y))
-        .gap(rem(2.))
-        .rounded(rem(10.))
-        .bg(rgba(t.bg_canvas))
-        .border_1()
-        .border_color(rgba(t.border_color))
-        .shadow(vec![t.shadow_lg()])
-        .opacity(opacity)
-        .flex()
-        .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
+    let mut content = smooth_scroll_wrapper(
+        SmoothScrollId::AudioSettingsPopover,
+        scroll_handle.clone(),
+        root.clone(),
+    )
+    .px(rem(PANEL_PADDING_X))
+    .py(rem(PANEL_PADDING_Y))
+    .flex()
+    .flex_col()
+    .gap(rem(2.))
+    .child(
             div()
                 .px(rem(6.))
                 .pt(rem(4.))
@@ -1289,7 +1281,7 @@ fn render_audio_settings_popover(
         }));
 
     if inputs.is_empty() && outputs.is_empty() {
-        panel = panel.child(
+        content = content.child(
             div()
                 .px(rem(6.))
                 .py(rem(4.))
@@ -1299,6 +1291,26 @@ fn render_audio_settings_popover(
                 .child("No audio devices detected"),
         );
     }
+
+    let panel = div()
+        .id("audio-settings-popover")
+        .track_scroll(scroll_handle)
+        .occlude()
+        .absolute()
+        .bottom(rem(32.))
+        .right_0()
+        .w(rem(248.))
+        .max_h(rem(280.))
+        .overflow_y_scroll()
+        .rounded(rem(10.))
+        .bg(rgba(t.bg_canvas))
+        .border_1()
+        .border_color(rgba(t.border_color))
+        .shadow(vec![t.shadow_lg()])
+        .opacity(opacity)
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(content);
 
     deferred(panel).with_priority(1070).into_any_element()
 }
@@ -1559,6 +1571,7 @@ fn render_device_row(
 pub fn render_recording_settings_modal(
     t: &Theme,
     root: WeakEntity<RootView>,
+    scroll_handle: &ScrollHandle,
     inputs: &[String],
     outputs: &[String],
     selected_input: Option<&str>,
@@ -1603,6 +1616,7 @@ pub fn render_recording_settings_modal(
 
     let panel = div()
         .id("recording-settings-modal")
+        .track_scroll(scroll_handle)
         .occlude()
         .absolute()
         .top(rem(34.))
@@ -1610,21 +1624,27 @@ pub fn render_recording_settings_modal(
         .w(rem(252.))
         .max_h(rem(380.))
         .overflow_y_scroll()
-        .px(rem(PANEL_PADDING_X))
-        .py(rem(PANEL_PADDING_Y))
         .rounded(rem(12.))
         .bg(rgba(t.bg_canvas))
         .border_1()
         .border_color(rgba(t.border_color))
         .shadow(vec![t.shadow_lg()])
         .opacity(p)
-        .flex()
-        .flex_col()
-        .gap(rem(2.))
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        // Section 1: Microphone
         .child(
+            smooth_scroll_wrapper(
+                SmoothScrollId::RecordingSettingsModal,
+                scroll_handle.clone(),
+                root.clone(),
+            )
+            .px(rem(PANEL_PADDING_X))
+            .py(rem(PANEL_PADDING_Y))
+            .flex()
+            .flex_col()
+            .gap(rem(2.))
+            // Section 1: Microphone
+            .child(
             div()
                 .px(rem(6.))
                 .pt(rem(4.))
@@ -1793,7 +1813,8 @@ pub fn render_recording_settings_modal(
                             )
                         }),
                 )
-        }));
+        })),
+        );
 
     deferred(panel).with_priority(1070).into_any_element()
 }
@@ -1828,6 +1849,7 @@ pub fn render_transcript_header_actions(
     diarize_count_draft: &str,
     diarize_count_caret_visible: bool,
     speakers: &[SpeakerProfileRecord],
+    diarize_speakers_scroll: &ScrollHandle,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
 ) -> AnyElement {
@@ -2503,12 +2525,22 @@ pub fn render_transcript_header_actions(
                                             } else {
                                                 div()
                                                     .id("tr-dz-speakers-list")
+                                                    .track_scroll(diarize_speakers_scroll)
                                                     .max_h(rem(216.))
                                                     .overflow_y_scroll()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(rem(2.))
-                                                    .children(speakers.iter().map(|sp| {
+                                                    .on_scroll_wheel(|_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .child(
+                                                        smooth_scroll_wrapper(
+                                                            SmoothScrollId::DiarizeSpeakersList,
+                                                            diarize_speakers_scroll.clone(),
+                                                            root.clone(),
+                                                        )
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(rem(2.))
+                                                        .children(speakers.iter().map(|sp| {
                                                         let sid = sp.id;
                                                         let is_locked = restricted_speaker_ids
                                                             .contains(&sid);
@@ -2637,7 +2669,8 @@ pub fn render_transcript_header_actions(
                                                                         )),
                                                                 )
                                                             })
-                                                    }))
+                                                    })),
+                                                    )
                                                     .into_any_element()
                                             }),
                                     ))

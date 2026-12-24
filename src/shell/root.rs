@@ -618,6 +618,7 @@ pub struct RootView {
     settings_modal_open: bool,
     settings_tab: SettingsTab,
     dictionary: Vec<DictionaryEntry>,
+    compiled_dictionary: crate::dictionary::CompiledDictionary,
     dict_term_input: TextFieldState,
     dict_hint_input: TextFieldState,
     dict_aliases_input: TextFieldState,
@@ -736,6 +737,7 @@ impl RootView {
             .get("copy.transcript_default")
             .is_some_and(|v| v == "raw");
         let dictionary = store.dictionary_entries();
+        let compiled_dictionary = crate::dictionary::CompiledDictionary::new(&dictionary);
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -800,6 +802,7 @@ impl RootView {
             settings_modal_open: false,
             settings_tab: SettingsTab::Appearance,
             dictionary,
+            compiled_dictionary,
             dict_term_input: TextFieldState::default(),
             dict_hint_input: TextFieldState::default(),
             dict_aliases_input: TextFieldState::default(),
@@ -2516,6 +2519,7 @@ impl RootView {
             self.dict_aliases_input.as_str().trim(),
         );
         self.dictionary = self.store.dictionary_entries();
+        self.compiled_dictionary = crate::dictionary::CompiledDictionary::new(&self.dictionary);
         self.dict_term_input.clear();
         self.dict_hint_input.clear();
         self.dict_aliases_input.clear();
@@ -2527,6 +2531,7 @@ impl RootView {
     pub fn delete_dictionary_entry(&mut self, id: i64, cx: &mut Context<Self>) {
         self.store.delete_dictionary_entry(id);
         self.dictionary = self.store.dictionary_entries();
+        self.compiled_dictionary = crate::dictionary::CompiledDictionary::new(&self.dictionary);
         self.clear_fades_with_prefix(&format!("dict-del-{id}"));
         cx.notify();
     }
@@ -6422,10 +6427,7 @@ impl RootView {
                                             root.meeting_scroll.max_offset().y.as_f32().max(0.0);
                                         let was_at_bottom =
                                             max_y <= 1.0 || (max_y - cur_y) <= 36.0;
-                                        let text = crate::dictionary::apply_dictionary_to_transcript(
-                                            &text,
-                                            &root.dictionary,
-                                        );
+                                        let text = root.compiled_dictionary.apply(&text);
                                         root.recording_partial = Some((channel, text));
                                         root.animate_live_bubble(cx);
                                         if root.view_mode == NoteViewMode::Transcript
@@ -6524,10 +6526,7 @@ impl RootView {
                                     start_ms,
                                     text,
                                 } => {
-                                    let text = crate::dictionary::apply_dictionary_to_transcript(
-                                        &text,
-                                        &root.dictionary,
-                                    );
+                                    let text = root.compiled_dictionary.apply(&text);
                                     if root
                                         .recording_partial
                                         .as_ref()

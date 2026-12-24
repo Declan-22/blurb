@@ -225,19 +225,13 @@ impl EventModalState {
     }
 }
 
-/// Estimate the exact height (in rem) of the Home events body so the outer container
-/// smoothly slides its height up or down when switching days or weeks.
-pub fn compute_home_events_height(selected_date: NaiveDate, scheduled: &[HomeEventItem]) -> f32 {
-    let day_events: Vec<&HomeEventItem> = scheduled
-        .iter()
-        .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
-        .take(5)
-        .collect();
+/// Estimate the exact height (in rem) of the Home events body from already-filtered day events.
+pub fn compute_day_events_height(day_events: &[&HomeEventItem]) -> f32 {
     if day_events.is_empty() {
         return 46.0;
     }
     let mut h = 0.0_f32;
-    for (i, item) in day_events.iter().enumerate() {
+    for (i, item) in day_events.iter().take(5).enumerate() {
         if i > 0 {
             h += 7.0;
         }
@@ -246,6 +240,50 @@ pub fn compute_home_events_height(selected_date: NaiveDate, scheduled: &[HomeEve
         h += if has_sub { 62.0 } else { 44.0 };
     }
     h
+}
+
+/// Estimate the exact height (in rem) of the Home events body so the outer container
+/// smoothly slides its height up or down when switching days or weeks.
+pub fn compute_home_events_height(selected_date: NaiveDate, scheduled: &[HomeEventItem]) -> f32 {
+    let day_events: Vec<&HomeEventItem> = scheduled
+        .iter()
+        .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
+        .take(5)
+        .collect();
+    compute_day_events_height(&day_events)
+}
+
+/// Compute a 7-day event presence array `[bool; 7]` for the Monday-anchored week starting at
+/// `week_start` in a single pass over `scheduled`.
+pub fn compute_week_event_presence(
+    week_start: NaiveDate,
+    scheduled: &[HomeEventItem],
+) -> [bool; 7] {
+    let mut presence = [false; 7];
+    let week_end = week_start + Duration::days(6);
+    let mut filled = 0usize;
+    for e in scheduled {
+        let Some(sched) = e.schedule.as_ref() else {
+            continue;
+        };
+        let ev_start = sched.start_date;
+        let ev_end = sched.effective_end_date();
+        if ev_end < week_start || ev_start > week_end {
+            continue;
+        }
+        let start_idx = (ev_start.max(week_start) - week_start).num_days() as usize;
+        let end_idx = (ev_end.min(week_end) - week_start).num_days() as usize;
+        for day_has in &mut presence[start_idx..=end_idx] {
+            if !*day_has {
+                *day_has = true;
+                filled += 1;
+            }
+        }
+        if filled == 7 {
+            break;
+        }
+    }
+    presence
 }
 
 /// Renders the Home page "Upcoming" section above the Notes list:
@@ -287,7 +325,7 @@ pub fn render_home_coming_up(
     let next_wk_hov = fades.get("home-wk-next").copied().unwrap_or(0.0);
     let slide_k = fades.get("home-wk-slide").copied().unwrap_or(1.0);
     let is_sliding = slide_k < 0.995 && prev_week_start.is_some();
-    let target_ev_h = compute_home_events_height(selected_date, scheduled);
+    let target_ev_h = compute_day_events_height(&day_events);
     let anim_ev_h = fades.get("home-ev-h").copied().unwrap_or(target_ev_h);
 
     let root_today = root.clone();
@@ -746,6 +784,7 @@ fn render_week_days_row(
     fades: &HashMap<String, f32>,
     interactive: bool,
 ) -> AnyElement {
+    let week_presence = compute_week_event_presence(week_start, scheduled);
     div()
         .flex()
         .flex_row()
@@ -757,9 +796,7 @@ fn render_week_days_row(
             let wd_letter = ["M", "T", "W", "T", "F", "S", "S"][offset as usize];
             let is_sel = interactive && d == selected_date;
             let is_past = d < today;
-            let has_events = scheduled
-                .iter()
-                .any(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(d)));
+            let has_events = week_presence[offset as usize];
             let day_key = format!(
                 "home-wk-{}-{offset}",
                 if interactive { "day" } else { "prev-day" }
@@ -2406,4 +2443,88 @@ fn render_time_stepper(
                 .child("+"),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventSource;
+
+    fn make_event(
+        id: i64,
+        schedule_tag: Option<&str>,
+        container_name: Option<&str>,
+    ) -> HomeEventItem {
+        HomeEventItem {
+            source: EventSource::Standalone(id),
+            title: format!("Event {id}"),
+            schedule: schedule_tag.and_then(EventSchedule::parse),
+            checkable: false,
+            checked: false,
+            meeting_title: None,
+            container_name: container_name.map(ToString::to_string),
+            container_color: None,
+        }
+    }
+
+    #[test]
+    fn compute_day_events_height_matches_compute_home_events_height() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let other = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let scheduled = vec![
+            make_event(1, Some("2026-12-24 09:00"), Some("Work")),
+            make_event(2, Some("2026-12-24 10:00"), None),
+            make_event(3, Some("2026-12-24 11:00"), Some("Personal")),
+            make_event(4, Some("2026-12-24 12:00"), Some("Work")),
+            make_event(5, Some("2026-12-24 13:00"), Some("Work")),
+            make_event(6, Some("2026-12-24 14:00"), Some("Work")),
+            make_event(7, Some("2026-12-26 10:00"), Some("Work")),
+        ];
+
+        for target_day in [day, other] {
+            let filtered: Vec<&HomeEventItem> = scheduled
+                .iter()
+                .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(target_day)))
+                .collect();
+            assert_eq!(
+                compute_day_events_height(&filtered),
+                compute_home_events_height(target_day, &scheduled)
+            );
+        }
+        assert_eq!(compute_day_events_height(&[]), 46.0);
+    }
+
+    #[test]
+    fn compute_week_event_presence_matches_occurs_on() {
+        let week_start = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(); // Monday
+        let scheduled = vec![
+            // Ends before week
+            make_event(1, Some("2026-12-18..2026-12-20"), None),
+            // Starts before week, overlaps Mon-Tue
+            make_event(2, Some("2026-12-19..2026-12-22"), None),
+            // Single-day on Thu
+            make_event(3, Some("2026-12-24 15:00"), None),
+            // Spans Sat into next week
+            make_event(4, Some("2026-12-26..2026-12-30"), None),
+            // Starts after week
+            make_event(5, Some("2026-12-28"), None),
+            // Unscheduled item
+            make_event(6, None, None),
+        ];
+
+        let actual = compute_week_event_presence(week_start, &scheduled);
+        let mut expected = [false; 7];
+        for offset in 0..7 {
+            let d = week_start + Duration::days(offset);
+            expected[offset as usize] = scheduled
+                .iter()
+                .any(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(d)));
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(actual, [true, true, false, true, false, true, true]);
+
+        // Full-week span should set all 7 days to true.
+        let full_week = vec![make_event(7, Some("2026-12-15..2027-01-05"), None)];
+        assert_eq!(compute_week_event_presence(week_start, &full_week), [true; 7]);
+    }
 }

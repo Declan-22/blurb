@@ -2284,43 +2284,108 @@ fn render_block_text(
         .into_any_element()
 }
 
+fn normalize_note_text(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn block_matches_candidate<'a>(
+    cand: &str,
+    cand_words: &[&str],
+    u: &str,
+    u_words: impl Iterator<Item = &'a str> + ExactSizeIterator,
+) -> bool {
+    if cand == u || (u.len() >= 4 && (cand.contains(u) || u.contains(cand))) {
+        return true;
+    }
+    let u_len = u_words.len();
+    if u_len >= 2 && cand_words.len() >= 2 {
+        let shared = u_words.filter(|w| cand_words.contains(w)).count();
+        let min_len = u_len.min(cand_words.len());
+        if shared * 100 >= min_len * 65 {
+            return true;
+        }
+    }
+    false
+}
+
+struct NormalizedUserBlock {
+    text: String,
+    words: Vec<String>,
+}
+
+/// Precomputed normalized representation of a user's `NoteDoc` so checking many enhanced
+/// blocks against user notes avoids re-normalizing every user block on each call.
+pub struct UserNotesIndex {
+    blocks: Vec<NormalizedUserBlock>,
+}
+
+impl UserNotesIndex {
+    pub fn new(user_doc: &NoteDoc) -> Self {
+        let blocks = user_doc
+            .blocks
+            .iter()
+            .filter_map(|ub| {
+                let text = normalize_note_text(&ub.text);
+                if text.len() < 2 {
+                    return None;
+                }
+                let words = text.split_whitespace().map(str::to_string).collect();
+                Some(NormalizedUserBlock { text, words })
+            })
+            .collect();
+        Self { blocks }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let cand = normalize_note_text(text);
+        if cand.len() < 2 {
+            return false;
+        }
+        let cand_words: Vec<&str> = cand.split_whitespace().collect();
+        for ub in &self.blocks {
+            if block_matches_candidate(
+                &cand,
+                &cand_words,
+                &ub.text,
+                ub.words.iter().map(String::as_str),
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Returns true when an enhanced block's text was reused from the user's own `My notes`
 /// (exact normalized match, substring match on headings/short lines, or >=65% word overlap).
 pub fn is_from_user_notes(text: &str, user_doc: &NoteDoc) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let cand = norm(text);
+    let cand = normalize_note_text(text);
     if cand.len() < 2 {
         return false;
     }
     let cand_words: Vec<&str> = cand.split_whitespace().collect();
     for ub in &user_doc.blocks {
-        let u = norm(&ub.text);
+        let u = normalize_note_text(&ub.text);
         if u.len() < 2 {
             continue;
         }
-        if cand == u || (u.len() >= 4 && (cand.contains(&u) || u.contains(&cand))) {
-            return true;
-        }
         let u_words: Vec<&str> = u.split_whitespace().collect();
-        if u_words.len() >= 2 && cand_words.len() >= 2 {
-            let shared = u_words.iter().filter(|w| cand_words.contains(w)).count();
-            let min_len = u_words.len().min(cand_words.len());
-            if shared * 100 >= min_len * 65 {
-                return true;
-            }
+        if block_matches_candidate(&cand, &cand_words, &u, u_words.into_iter()) {
+            return true;
         }
     }
     false
@@ -3206,6 +3271,110 @@ fn render_event_chip(
                 .child(label),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc_from_lines(lines: &[&str]) -> NoteDoc {
+        let blocks = lines
+            .iter()
+            .map(|line| NoteBlock {
+                kind: BlockKind::Bullet,
+                indent: 0,
+                text: (*line).to_string(),
+                trailing_text: String::new(),
+                bold_ranges: Vec::new(),
+                schedule: None,
+            })
+            .collect();
+        NoteDoc {
+            blocks,
+            cursor_block: 0,
+            cursor_col: 0,
+            anchor: None,
+        }
+    }
+
+    #[test]
+    fn user_notes_index_handles_empty_and_short_inputs() {
+        let empty_doc = doc_from_lines(&[]);
+        let empty_idx = UserNotesIndex::new(&empty_doc);
+        assert!(!empty_idx.matches("Quarterly planning"));
+        assert!(!is_from_user_notes("Quarterly planning", &empty_doc));
+
+        let short_doc = doc_from_lines(&["", "   ", "a", "!", "ok"]);
+        let idx = UserNotesIndex::new(&short_doc);
+
+        for (text, expected) in [
+            ("", false),
+            ("   ", false),
+            ("a", false),
+            ("!", false),
+            ("OK!", true),         // exact normalized match on 2-char "ok"
+            ("okay later", false), // "ok" has len < 4 so no substring match
+        ] {
+            assert_eq!(idx.matches(text), expected, "index mismatch for {text:?}");
+            assert_eq!(
+                is_from_user_notes(text, &short_doc),
+                expected,
+                "direct mismatch for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_notes_index_matches_exact_and_substring_rules() {
+        let doc = doc_from_lines(&["Q3 Roadmap", "api", "Launch checklist for beta"]);
+        let idx = UserNotesIndex::new(&doc);
+
+        let cases = [
+            ("q3-roadmap!", true),                         // exact normalized match
+            ("Discuss Q3 Roadmap priorities today", true), // cand contains u (len >= 4)
+            ("Launch checklist", true),                    // u contains cand (len >= 4)
+            ("api", true),                                 // exact 3-char match
+            ("rapid api gateway", false),                  // u="api" len < 4, no substring match
+            ("Completely unrelated note", false),
+        ];
+
+        for (text, expected) in cases {
+            assert_eq!(idx.matches(text), expected, "index mismatch for {text:?}");
+            assert_eq!(
+                is_from_user_notes(text, &doc),
+                expected,
+                "direct mismatch for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_notes_index_respects_65_percent_overlap_boundary() {
+        // 20 distinct words in user note: 13/20 = 65% (match), 12/20 = 60% (no match)
+        let user_note =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20";
+        let doc = doc_from_lines(&[user_note]);
+        let idx = UserNotesIndex::new(&doc);
+
+        let exact_65 =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 x14 x15 x16 x17 x18 x19 x20";
+        let below_65 =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 x13 x14 x15 x16 x17 x18 x19 x20";
+
+        assert!(idx.matches(exact_65));
+        assert!(is_from_user_notes(exact_65, &doc));
+
+        assert!(!idx.matches(below_65));
+        assert!(!is_from_user_notes(below_65, &doc));
+
+        // Smaller min_len boundary: 2/3 = 66.7% (match), 1/3 = 33.3% (no match)
+        let small_doc = doc_from_lines(&["alpha beta gamma"]);
+        let small_idx = UserNotesIndex::new(&small_doc);
+        assert!(small_idx.matches("alpha beta delta"));
+        assert!(is_from_user_notes("alpha beta delta", &small_doc));
+        assert!(!small_idx.matches("alpha delta epsilon"));
+        assert!(!is_from_user_notes("alpha delta epsilon", &small_doc));
+    }
 }
 
 

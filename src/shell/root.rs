@@ -4,7 +4,7 @@
 //! and floating collapsible transcript card.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,6 +75,150 @@ use crate::theme::{
 use crate::transcribe::{RecordingSession, TranscriptEvent};
 
 pub const TAB_FALLBACK_WIDTH: f32 = 128.0;
+const MAX_UNDO_HISTORY: usize = 200;
+const SAVE_DEBOUNCE_MS: u64 = 400;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSaveState {
+    notes_meeting_id: Option<i64>,
+    title_meeting_id: Option<i64>,
+    generation: u64,
+}
+
+impl PendingSaveState {
+    fn mark_notes_dirty(&mut self, mid: i64) -> u64 {
+        self.notes_meeting_id = Some(mid);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn mark_title_dirty(&mut self, mid: i64) -> u64 {
+        self.title_meeting_id = Some(mid);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn has_pending_for(&self, mid: i64) -> bool {
+        self.notes_meeting_id == Some(mid) || self.title_meeting_id == Some(mid)
+    }
+
+    fn clear_for(&mut self, mid: i64) {
+        let mut cleared = false;
+        if self.notes_meeting_id == Some(mid) {
+            self.notes_meeting_id = None;
+            cleared = true;
+        }
+        if self.title_meeting_id == Some(mid) {
+            self.title_meeting_id = None;
+            cleared = true;
+        }
+        if cleared {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn clear_title_for(&mut self, mid: i64) {
+        if self.title_meeting_id == Some(mid) {
+            self.title_meeting_id = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn take_if_epoch(&mut self, epoch: u64) -> Option<(Option<i64>, Option<i64>)> {
+        if self.generation != epoch {
+            return None;
+        }
+        Some(self.take_all())
+    }
+
+    fn take_all(&mut self) -> (Option<i64>, Option<i64>) {
+        let notes_mid = self.notes_meeting_id.take();
+        let title_mid = self.title_meeting_id.take();
+        if notes_mid.is_some() || title_mid.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        (notes_mid, title_mid)
+    }
+}
+
+fn push_undo_capped(stack: &mut VecDeque<String>, snapshot: String, max_len: usize) {
+    if max_len == 0 {
+        stack.clear();
+        return;
+    }
+    while stack.len() >= max_len {
+        stack.pop_front();
+    }
+    stack.push_back(snapshot);
+}
+
+/// Dispatch a keydown event against `note_doc`, invoking `snapshot_before_edit`
+/// only for mutating keys (`tab`, `enter`, `backspace`, `space`, printable chars)
+/// and never for cursor movement keys (`left`, `right`, `up`, `down`, `home`, `end`).
+/// Returns `(pre_edit_snapshot, changed, clear_slash_menu)`.
+fn apply_note_key(
+    note_doc: &mut NoteDoc,
+    key: &str,
+    key_char: Option<&str>,
+    shift: bool,
+    mut snapshot_before_edit: impl FnMut(&NoteDoc) -> String,
+) -> (Option<String>, bool, bool) {
+    match key {
+        "left" => {
+            note_doc.move_left(shift);
+            (None, false, false)
+        }
+        "right" => {
+            note_doc.move_right(shift);
+            (None, false, false)
+        }
+        "up" => {
+            note_doc.move_up(shift);
+            (None, false, false)
+        }
+        "down" => {
+            note_doc.move_down(shift);
+            (None, false, false)
+        }
+        "home" => {
+            note_doc.move_home(shift);
+            (None, false, false)
+        }
+        "end" => {
+            note_doc.move_end(shift);
+            (None, false, false)
+        }
+        "tab" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.indent_current(shift);
+            (Some(prev), changed, false)
+        }
+        "enter" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.enter();
+            (Some(prev), changed, false)
+        }
+        "backspace" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.backspace();
+            (Some(prev), changed, false)
+        }
+        "space" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.insert_str(" ");
+            (Some(prev), changed, true)
+        }
+        _ => {
+            if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
+                let prev = snapshot_before_edit(note_doc);
+                let changed = note_doc.insert_str(ch);
+                (Some(prev), changed, false)
+            } else {
+                (None, false, false)
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct NoteTab {
@@ -204,8 +348,9 @@ pub struct RootView {
     title_anchor: Option<usize>,
     title_selecting: bool,
     title_origin_x: Rc<Cell<f32>>,
-    undo_stack: Vec<String>,
+    undo_stack: VecDeque<String>,
     redo_stack: Vec<String>,
+    pending_saves: PendingSaveState,
     view_mode: NoteViewMode,
     view_mode_progress: f32,
     view_mode_target: f32,
@@ -495,8 +640,9 @@ impl RootView {
             title_anchor: None,
             title_selecting: false,
             title_origin_x: Rc::new(Cell::new(0.0)),
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            pending_saves: PendingSaveState::default(),
             view_mode: NoteViewMode::MyNotes,
             view_mode_progress: 0.0,
             view_mode_target: 0.0,
@@ -638,6 +784,7 @@ impl RootView {
                 m.title = "Untitled meeting".into();
             }
             self.store.update_meeting_title(mid, "Untitled meeting");
+            self.pending_saves.clear_title_for(mid);
             self.sync_tab_title_for(mid, "Untitled meeting");
             self.title_cursor = "Untitled meeting".len();
             self.title_anchor = None;
@@ -649,6 +796,7 @@ impl RootView {
         if let Some(TabTarget::Meeting(mid)) = target {
             if self.active_meeting_id != Some(mid) {
                 self.commit_placeholder_title_if_empty();
+                self.flush_pending_saves();
                 self.active_meeting_id = Some(mid);
                 self.block_text_bounds.borrow_mut().clear();
                 self.enhanced_text_bounds.borrow_mut().clear();
@@ -697,6 +845,7 @@ impl RootView {
             }
         } else {
             self.commit_placeholder_title_if_empty();
+            self.flush_pending_saves();
             self.active_meeting_id = None;
             self.selected_segments.clear();
             self.clear_fades_with_prefix("tr-bub-");
@@ -1097,6 +1246,9 @@ impl RootView {
         if self.recording_meeting_id == Some(leaving_mid) {
             return false;
         }
+        if self.pending_saves.has_pending_for(leaving_mid) {
+            self.flush_pending_saves();
+        }
         let is_empty = self
             .meetings
             .iter()
@@ -1110,6 +1262,7 @@ impl RootView {
         if !is_empty {
             return false;
         }
+        self.pending_saves.clear_for(leaving_mid);
         self.store.delete_meeting(leaving_mid);
         self.meetings.retain(|m| m.id != leaving_mid);
         if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == leaving_mid) {
@@ -1300,9 +1453,13 @@ impl RootView {
             cx.notify();
             return;
         }
+        if self.active_meeting_id == Some(tab_id) {
+            self.flush_pending_saves();
+        }
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == tab_id && m.title.trim().is_empty()) {
             m.title = "Untitled meeting".into();
             self.store.update_meeting_title(tab_id, "Untitled meeting");
+            self.pending_saves.clear_title_for(tab_id);
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.tabs.remove(idx);
@@ -1900,6 +2057,7 @@ impl RootView {
                 cx.notify();
             }
             TrayCommand::Quit => {
+                self.flush_pending_saves();
                 if self.recording_session.is_some() {
                     self.stop_active_recording(cx);
                 }
@@ -1926,19 +2084,19 @@ impl RootView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(prev) = self.undo_stack.pop_back() {
             self.redo_stack.push(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&prev);
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.note_doc.to_markdown());
+            self.push_undo(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&next);
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
@@ -2578,14 +2736,14 @@ impl RootView {
                         if self.note_doc.cursor_col > 0 {
                             self.note_doc.cursor_col -= 1;
                         }
-                        self.undo_stack.push(prev);
+                        self.push_undo(prev);
                         self.redo_stack.clear();
-                        self.save_active_notes();
+                        self.save_active_notes(cx);
                     }
                 } else {
-                    self.undo_stack.push(prev);
+                    self.push_undo(prev);
                     self.redo_stack.clear();
-                    self.save_active_notes();
+                    self.save_active_notes(cx);
                 }
             }
             self.reset_caret_blink();
@@ -2605,9 +2763,9 @@ impl RootView {
             self.note_doc.anchor = None;
         }
         self.note_doc.insert_str(&format!("@speaker[{name}] "));
-        self.undo_stack.push(prev);
+        self.push_undo(prev);
         self.redo_stack.clear();
-        self.save_active_notes();
+        self.save_active_notes(cx);
         self.focus_target = FocusTarget::Notes;
         self.reset_caret_blink();
         cx.notify();
@@ -3000,9 +3158,9 @@ impl RootView {
                 .entry(val_key.clone())
                 .or_insert(if now_checked { 0.0 } else { 1.0 });
             self.animate_fade(&val_key, if now_checked { 1.0 } else { 0.0 }, cx);
-            self.undo_stack.push(prev);
+            self.push_undo(prev);
             self.redo_stack.clear();
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
@@ -3201,6 +3359,9 @@ impl RootView {
                 } else {
                     None
                 };
+                if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
+                    self.flush_pending_saves();
+                }
                 if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                     if is_enhanced {
                         let updated = update_note_markdown_block(
@@ -3286,6 +3447,9 @@ impl RootView {
                 is_enhanced,
                 block_idx,
             } => {
+                if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
+                    self.flush_pending_saves();
+                }
                 if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                     let src = if is_enhanced {
                         &m.enhanced_notes
@@ -3838,6 +4002,7 @@ impl RootView {
             }
             self.persist_tabs();
         }
+        self.pending_saves.clear_for(meeting_id);
         self.store.delete_meeting(meeting_id);
         self.meetings = self.store.meetings();
         self.fades.remove(&format!("row-hov-{meeting_id}"));
@@ -4642,6 +4807,7 @@ impl RootView {
             return;
         };
 
+        self.flush_pending_saves();
         let Some(meeting) = self.meetings.iter().find(|m| m.id == mid).cloned() else {
             return;
         };
@@ -5529,12 +5695,59 @@ impl RootView {
         .detach();
     }
 
-    fn save_active_notes(&mut self) {
+    fn push_undo(&mut self, snapshot: String) {
+        push_undo_capped(&mut self.undo_stack, snapshot, MAX_UNDO_HISTORY);
+    }
+
+    fn save_active_notes(&mut self, cx: &mut Context<Self>) {
         if let Some(mid) = self.active_meeting_id {
-            let md = self.note_doc.to_markdown();
-            self.store.update_meeting_raw_notes(mid, &md);
-            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
-                m.raw_notes = md;
+            let epoch = self.pending_saves.mark_notes_dirty(mid);
+            self.schedule_debounced_save(epoch, cx);
+        }
+    }
+
+    fn schedule_title_save(&mut self, mid: i64, cx: &mut Context<Self>) {
+        let epoch = self.pending_saves.mark_title_dirty(mid);
+        self.schedule_debounced_save(epoch, cx);
+    }
+
+    fn schedule_debounced_save(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |root, _| {
+                if let Some((notes_mid, title_mid)) = root.pending_saves.take_if_epoch(epoch) {
+                    root.commit_pending_saves(notes_mid, title_mid);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn flush_pending_saves(&mut self) {
+        let (notes_mid, title_mid) = self.pending_saves.take_all();
+        self.commit_pending_saves(notes_mid, title_mid);
+    }
+
+    fn commit_pending_saves(&mut self, notes_mid: Option<i64>, title_mid: Option<i64>) {
+        if let Some(mid) = notes_mid {
+            if self.active_meeting_id == Some(mid) && self.meetings.iter().any(|m| m.id == mid) {
+                let md = self.note_doc.to_markdown();
+                self.store.update_meeting_raw_notes(mid, &md);
+                if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                    m.raw_notes = md;
+                }
+            }
+        }
+        if let Some(mid) = title_mid {
+            if let Some(title) = self
+                .meetings
+                .iter()
+                .find(|m| m.id == mid)
+                .map(|m| m.title.clone())
+            {
+                self.store.update_meeting_title(mid, &title);
             }
         }
     }
@@ -5932,7 +6145,7 @@ impl RootView {
                                 updated = Some(m.title.clone());
                             }
                             if let Some(t) = updated {
-                                self.store.update_meeting_title(mid, &t);
+                                self.schedule_title_save(mid, cx);
                                 self.sync_tab_title_for(mid, &t);
                                 self.reset_caret_blink();
                                 cx.notify();
@@ -5962,7 +6175,7 @@ impl RootView {
                                 updated = Some(m.title.clone());
                             }
                             if let Some(t) = updated {
-                                self.store.update_meeting_title(mid, &t);
+                                self.schedule_title_save(mid, cx);
                                 self.sync_tab_title_for(mid, &t);
                                 self.reset_caret_blink();
                                 cx.notify();
@@ -6007,9 +6220,9 @@ impl RootView {
                             cx.write_to_clipboard(ClipboardItem::new_string(sel));
                             let prev = self.note_doc.to_markdown();
                             if self.note_doc.delete_selection() {
-                                self.undo_stack.push(prev);
+                                self.push_undo(prev);
                                 self.redo_stack.clear();
-                                self.save_active_notes();
+                                self.save_active_notes(cx);
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6023,9 +6236,9 @@ impl RootView {
                         {
                             let prev = self.note_doc.to_markdown();
                             if self.note_doc.insert_str(&text) {
-                                self.undo_stack.push(prev);
+                                self.push_undo(prev);
                                 self.redo_stack.clear();
-                                self.save_active_notes();
+                                self.save_active_notes(cx);
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6171,7 +6384,7 @@ impl RootView {
                     }
                 }
                 if let Some(t) = updated_title {
-                    self.store.update_meeting_title(mid, &t);
+                    self.schedule_title_save(mid, cx);
                     self.sync_tab_title_for(mid, &t);
                     cx.notify();
                 }
@@ -6332,7 +6545,6 @@ impl RootView {
                     }
                 }
 
-                let prev = self.note_doc.to_markdown();
                 let extend = mods.shift;
                 let typed_slash = key_char == Some("/");
                 let col_before = self.note_doc.cursor_col;
@@ -6366,14 +6578,23 @@ impl RootView {
                         } else if key == "tab" {
                             return;
                         } else if key == "backspace" {
-                            if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
-                                if b.trailing_text.pop().is_some() {
-                                    self.save_active_notes();
-                                } else {
-                                    // Empty trailing text -> step back before `@date`
-                                    self.event_edit_stage = 0;
-                                    self.event_edit_block = None;
+                            let has_trailing = self
+                                .note_doc
+                                .blocks
+                                .get(block_before)
+                                .is_some_and(|b| !b.trailing_text.is_empty());
+                            if has_trailing {
+                                let prev = self.note_doc.to_markdown();
+                                if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
+                                    b.trailing_text.pop();
                                 }
+                                self.push_undo(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes(cx);
+                            } else {
+                                // Empty trailing text -> step back before `@date`
+                                self.event_edit_stage = 0;
+                                self.event_edit_block = None;
                             }
                             self.reset_caret_blink();
                             cx.notify();
@@ -6387,10 +6608,13 @@ impl RootView {
                         } else if !mods.control && !mods.platform && !mods.alt {
                             if let Some(ch) = key_char {
                                 if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                    let prev = self.note_doc.to_markdown();
                                     if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
                                         b.trailing_text.push_str(ch);
                                     }
-                                    self.save_active_notes();
+                                    self.push_undo(prev);
+                                    self.redo_stack.clear();
+                                    self.save_active_notes(cx);
                                     self.reset_caret_blink();
                                     cx.notify();
                                     return;
@@ -6403,46 +6627,16 @@ impl RootView {
                     self.event_edit_block = None;
                 }
 
-                let changed = match key {
-                    "tab" => self.note_doc.indent_current(mods.shift),
-                    "enter" => self.note_doc.enter(),
-                    "backspace" => self.note_doc.backspace(),
-                    "left" => {
-                        self.note_doc.move_left(extend);
-                        false
-                    }
-                    "right" => {
-                        self.note_doc.move_right(extend);
-                        false
-                    }
-                    "up" => {
-                        self.note_doc.move_up(extend);
-                        false
-                    }
-                    "down" => {
-                        self.note_doc.move_down(extend);
-                        false
-                    }
-                    "home" => {
-                        self.note_doc.move_home(extend);
-                        false
-                    }
-                    "end" => {
-                        self.note_doc.move_end(extend);
-                        false
-                    }
-                    "space" => {
-                        self.slash_menu = None;
-                        self.note_doc.insert_str(" ")
-                    }
-                    _ => {
-                        if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
-                            self.note_doc.insert_str(ch)
-                        } else {
-                            false
-                        }
-                    }
-                };
+                let (prev, changed, clear_slash_menu) = apply_note_key(
+                    &mut self.note_doc,
+                    key,
+                    key_char,
+                    extend,
+                    |doc| doc.to_markdown(),
+                );
+                if clear_slash_menu {
+                    self.slash_menu = None;
+                }
 
                 if typed_slash && changed {
                     self.slash_menu = Some(SlashMenuState {
@@ -6465,9 +6659,11 @@ impl RootView {
                 }
 
                 if changed {
-                    self.undo_stack.push(prev);
-                    self.redo_stack.clear();
-                    self.save_active_notes();
+                    if let Some(prev) = prev {
+                        self.push_undo(prev);
+                        self.redo_stack.clear();
+                    }
+                    self.save_active_notes(cx);
                 }
                 cx.notify();
             }
@@ -9514,4 +9710,310 @@ fn markdown_to_raw_text(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+impl Drop for RootView {
+    fn drop(&mut self) {
+        self.flush_pending_saves();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn open_temp_sqlite() -> (rusqlite::Connection, std::path::PathBuf) {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "komma_root_test_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).expect("open temp sqlite db");
+        conn.execute_batch(
+            "CREATE TABLE meetings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                raw_notes TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO meetings (id, title, raw_notes) VALUES (1, 'Initial', '');",
+        )
+        .expect("init test schema");
+        (conn, path)
+    }
+
+    #[test]
+    fn cursor_movement_skips_to_markdown_while_mutating_keys_snapshot() {
+        let mut doc = NoteDoc::from_markdown("First line of notes\nSecond line of notes");
+        let mut serialize_calls = 0usize;
+
+        for key in ["left", "right", "up", "down", "home", "end"] {
+            let (prev, changed, clear_slash) =
+                apply_note_key(&mut doc, key, None, false, |d| {
+                    serialize_calls += 1;
+                    d.to_markdown()
+                });
+            assert!(prev.is_none(), "cursor key `{key}` should not snapshot");
+            assert!(!changed, "cursor key `{key}` should not report changed");
+            assert!(!clear_slash);
+        }
+        assert_eq!(
+            serialize_calls, 0,
+            "cursor movement keys must not invoke to_markdown()"
+        );
+
+        // Non-printable control key also skips serialization
+        let (prev, changed, _) = apply_note_key(&mut doc, "escape", Some("\u{1b}"), false, |d| {
+            serialize_calls += 1;
+            d.to_markdown()
+        });
+        assert!(prev.is_none());
+        assert!(!changed);
+        assert_eq!(serialize_calls, 0);
+
+        // Mutating keys invoke to_markdown() once before editing
+        let (prev, changed, _) = apply_note_key(&mut doc, "a", Some("a"), false, |d| {
+            serialize_calls += 1;
+            d.to_markdown()
+        });
+        assert!(prev.is_some());
+        assert!(changed);
+        assert_eq!(serialize_calls, 1);
+
+        let (prev, changed, clear_slash) =
+            apply_note_key(&mut doc, "space", Some(" "), false, |d| {
+                serialize_calls += 1;
+                d.to_markdown()
+            });
+        assert!(prev.is_some());
+        assert!(changed);
+        assert!(clear_slash);
+        assert_eq!(serialize_calls, 2);
+    }
+
+    #[test]
+    fn push_undo_evicts_oldest_entries_past_cap() {
+        let mut stack = VecDeque::new();
+        for i in 0..(MAX_UNDO_HISTORY + 25) {
+            push_undo_capped(&mut stack, format!("snap-{i}"), MAX_UNDO_HISTORY);
+        }
+
+        assert_eq!(stack.len(), MAX_UNDO_HISTORY);
+        assert_eq!(stack.front().map(String::as_str), Some("snap-25"));
+        assert_eq!(
+            stack.back().map(String::as_str),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 24).as_str())
+        );
+
+        // LIFO undo order is preserved
+        assert_eq!(
+            stack.pop_back().as_deref(),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 24).as_str())
+        );
+        assert_eq!(
+            stack.pop_back().as_deref(),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 23).as_str())
+        );
+    }
+
+    #[test]
+    fn rapid_note_and_title_edits_coalesce_into_single_sqlite_write() {
+        let (conn, path) = open_temp_sqlite();
+        let mut pending = PendingSaveState::default();
+        let mut doc = NoteDoc::from_markdown("");
+        let mut title = String::new();
+        let mut note_updates = 0usize;
+        let mut title_updates = 0usize;
+
+        let mut epochs = Vec::new();
+        for ch in "Meeting notes body".chars() {
+            let s = ch.to_string();
+            let (_, changed, _) = apply_note_key(&mut doc, &s, Some(&s), false, |d| d.to_markdown());
+            assert!(changed);
+            epochs.push(pending.mark_notes_dirty(1));
+        }
+        for ch in "Quarterly Sync".chars() {
+            title.push(ch);
+            epochs.push(pending.mark_title_dirty(1));
+        }
+
+        // All earlier debounce timer epochs are ignored
+        let last_epoch = *epochs.last().unwrap();
+        for &ep in &epochs[..epochs.len() - 1] {
+            assert!(
+                pending.take_if_epoch(ep).is_none(),
+                "stale epoch {ep} must not flush"
+            );
+        }
+        assert_eq!(note_updates, 0);
+        assert_eq!(title_updates, 0);
+
+        // Only the latest epoch flushes both dirty notes and dirty title once
+        let (notes_mid, title_mid) = pending
+            .take_if_epoch(last_epoch)
+            .expect("latest epoch should flush");
+        if let Some(mid) = notes_mid {
+            let md = doc.to_markdown();
+            conn.execute(
+                "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                rusqlite::params![md, mid],
+            )
+            .unwrap();
+            note_updates += 1;
+        }
+        if let Some(mid) = title_mid {
+            conn.execute(
+                "UPDATE meetings SET title = ?1 WHERE id = ?2",
+                rusqlite::params![title, mid],
+            )
+            .unwrap();
+            title_updates += 1;
+        }
+
+        assert_eq!(note_updates, 1);
+        assert_eq!(title_updates, 1);
+
+        let (db_title, db_notes): (String, String) = conn
+            .query_row(
+                "SELECT title, raw_notes FROM meetings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(db_title, "Quarterly Sync");
+        assert_eq!(db_notes, "Meeting notes body");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn meeting_switch_flushes_immediately_and_delete_clears_pending() {
+        let (conn, path) = open_temp_sqlite();
+        let mut pending = PendingSaveState::default();
+        let mut doc = NoteDoc::from_markdown("Draft");
+        let epoch = pending.mark_notes_dirty(1);
+        let _ = pending.mark_title_dirty(1);
+        doc.insert_str(" updated");
+
+        // Immediate lifecycle flush (e.g. meeting switch / tab close / quit)
+        let (notes_mid, title_mid) = pending.take_all();
+        assert_eq!(notes_mid, Some(1));
+        assert_eq!(title_mid, Some(1));
+        conn.execute(
+            "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+            rusqlite::params![doc.to_markdown(), 1],
+        )
+        .unwrap();
+
+        // Any previously scheduled timer epoch is now invalidated
+        assert!(pending.take_if_epoch(epoch).is_none());
+
+        // Deleting a meeting clears pending dirty flags so a stale timer cannot write
+        let delete_epoch = pending.mark_notes_dirty(1);
+        let _ = pending.mark_title_dirty(1);
+        assert!(pending.has_pending_for(1));
+        pending.clear_for(1);
+        assert!(!pending.has_pending_for(1));
+        assert!(pending.take_if_epoch(delete_epoch).is_none());
+        assert_eq!(pending.take_all(), (None, None));
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bench_100_keystroke_burst_before_and_after() {
+        // Build a realistic multi-kilobyte (~12 KB) meeting note
+        let mut seed = String::new();
+        for i in 0..120 {
+            seed.push_str(&format!(
+                "- Discussion item {i}: reviewed architecture, milestones, and follow-up action items for Q4 rollout.\n"
+            ));
+        }
+        assert!(seed.len() > 10_000, "seed note should be multi-kilobyte");
+
+        // BEFORE: 2x to_markdown() + synchronous SQLite UPDATE per keystroke + unbounded Vec
+        let (conn_before, path_before) = open_temp_sqlite();
+        let mut doc_before = NoteDoc::from_markdown(&seed);
+        let mut undo_before: Vec<String> = Vec::new();
+        let mut updates_before = 0usize;
+        let t0 = Instant::now();
+        for i in 0..100 {
+            let prev = doc_before.to_markdown();
+            let ch = if i % 10 == 0 { " " } else { "x" };
+            let changed = doc_before.insert_str(ch);
+            if changed {
+                undo_before.push(prev);
+                let md = doc_before.to_markdown();
+                conn_before
+                    .execute(
+                        "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                        rusqlite::params![md, 1],
+                    )
+                    .unwrap();
+                updates_before += 1;
+            }
+        }
+        let before_elapsed = t0.elapsed();
+
+        // AFTER: 1x to_markdown() on mutating key + bounded VecDeque + debounced single flush
+        let (conn_after, path_after) = open_temp_sqlite();
+        let mut doc_after = NoteDoc::from_markdown(&seed);
+        let mut undo_after: VecDeque<String> = VecDeque::new();
+        let mut pending = PendingSaveState::default();
+        let mut updates_after = 0usize;
+        let mut last_epoch = 0u64;
+        let t1 = Instant::now();
+        for i in 0..100 {
+            let key = if i % 10 == 0 { "space" } else { "x" };
+            let key_char = if i % 10 == 0 { Some(" ") } else { Some("x") };
+            let (prev, changed, _) =
+                apply_note_key(&mut doc_after, key, key_char, false, |d| d.to_markdown());
+            if changed {
+                if let Some(prev) = prev {
+                    push_undo_capped(&mut undo_after, prev, MAX_UNDO_HISTORY);
+                }
+                last_epoch = pending.mark_notes_dirty(1);
+            }
+        }
+        let after_keydown_elapsed = t1.elapsed();
+        if let Some((Some(mid), _)) = pending.take_if_epoch(last_epoch) {
+            let md = doc_after.to_markdown();
+            conn_after
+                .execute(
+                    "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                    rusqlite::params![md, mid],
+                )
+                .unwrap();
+            updates_after += 1;
+        }
+        let after_total_elapsed = t1.elapsed();
+
+        eprintln!(
+            "[bench_100_keystroke_burst] note_bytes={} | BEFORE: {:?} ({} SQLite UPDATEs) | AFTER keydown-only: {:?}, with debounced flush: {:?} ({} SQLite UPDATE)",
+            seed.len(),
+            before_elapsed,
+            updates_before,
+            after_keydown_elapsed,
+            after_total_elapsed,
+            updates_after
+        );
+
+        assert_eq!(updates_before, 100);
+        assert_eq!(updates_after, 1);
+        assert_eq!(doc_before.to_markdown(), doc_after.to_markdown());
+        assert!(
+            after_total_elapsed < before_elapsed,
+            "debounced path ({after_total_elapsed:?}) should be faster than synchronous per-keystroke SQLite writes ({before_elapsed:?})"
+        );
+
+        drop(conn_before);
+        drop(conn_after);
+        let _ = std::fs::remove_file(&path_before);
+        let _ = std::fs::remove_file(&path_after);
+    }
 }

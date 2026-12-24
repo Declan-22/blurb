@@ -55,7 +55,8 @@ use crate::diarize::{
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
-    EventSchedule, EventSource, HomeEventItem, collect_home_items, update_note_markdown_block,
+    EventSchedule, EventSource, HomeEventItem, collect_scheduled_home_items,
+    update_note_markdown_block,
 };
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
@@ -624,6 +625,18 @@ impl RootView {
             .or_else(|| self.tabs.get(self.active_tab).map(|t| TabTarget::Meeting(t.meeting_id)))
     }
 
+    /// Mark the cached Home scheduled events list dirty so the next Home render
+    /// recomputes it from `meetings`, `standalone_events`, `spaces`, and `folders`.
+    fn mark_home_events_dirty(&mut self) {
+        self.home_events_dirty = true;
+    }
+
+    /// Decide whether a render frame should refresh `home_scheduled_cache`.
+    /// Only Home frames consume `home_scheduled_cache`; `render_event_popover` does not.
+    pub(crate) fn should_refresh_home_events(on_home: bool, home_events_dirty: bool) -> bool {
+        on_home && home_events_dirty
+    }
+
     fn commit_placeholder_title_if_empty(&mut self) {
         let Some(mid) = self.active_meeting_id else {
             return;
@@ -637,6 +650,7 @@ impl RootView {
             if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
                 m.title = "Untitled meeting".into();
             }
+            self.mark_home_events_dirty();
             self.store.update_meeting_title(mid, "Untitled meeting");
             self.sync_tab_title_for(mid, "Untitled meeting");
             self.title_cursor = "Untitled meeting".len();
@@ -1112,6 +1126,7 @@ impl RootView {
         }
         self.store.delete_meeting(leaving_mid);
         self.meetings.retain(|m| m.id != leaving_mid);
+        self.mark_home_events_dirty();
         if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == leaving_mid) {
             self.tabs.remove(pos);
             if self.tabs.is_empty() {
@@ -1303,6 +1318,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == tab_id && m.title.trim().is_empty()) {
             m.title = "Untitled meeting".into();
             self.store.update_meeting_title(tab_id, "Untitled meeting");
+            self.mark_home_events_dirty();
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.tabs.remove(idx);
@@ -1963,6 +1979,7 @@ impl RootView {
             self.store.update_folder_icon(id, icon, color);
             self.folders = self.store.folders();
         }
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -2048,6 +2065,7 @@ impl RootView {
             "",
         );
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         self.open_or_focus(TabTarget::Meeting(mid), cx);
         self.untouched_new_meeting_id = Some(mid);
         self.focus_target = FocusTarget::Title;
@@ -2230,6 +2248,7 @@ impl RootView {
         self.spaces = self.store.spaces();
         self.folders = self.store.folders();
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         // Prune open tabs whose meeting was cascaded away
         let valid_ids: std::collections::HashSet<i64> =
             self.meetings.iter().map(|m| m.id).collect();
@@ -2257,6 +2276,7 @@ impl RootView {
         self.store.delete_folder(folder_id);
         self.folders = self.store.folders();
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         if matches!(self.active_page, Some(TabTarget::Folder(fid)) if fid == folder_id) {
             self.active_page = Some(TabTarget::Home);
         }
@@ -2478,17 +2498,20 @@ impl RootView {
                 self.store
                     .update_space(sid, name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
+                self.mark_home_events_dirty();
             }
             (Some(fid), CreateModalKind::Folder { space_id }) => {
                 self.store
                     .update_folder(fid, space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
+                self.mark_home_events_dirty();
             }
             (None, CreateModalKind::Space) => {
                 let sid = self
                     .store
                     .create_space(name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
+                self.mark_home_events_dirty();
                 self.open_or_focus(TabTarget::Space(sid), cx);
             }
             (None, CreateModalKind::Folder { space_id }) => {
@@ -2496,6 +2519,7 @@ impl RootView {
                     .store
                     .create_folder(space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
+                self.mark_home_events_dirty();
                 self.open_or_focus(TabTarget::Folder(fid), cx);
             }
             (Some(sp_id), CreateModalKind::Speaker) => {
@@ -3032,6 +3056,7 @@ impl RootView {
         );
         m.enhanced_notes = updated.clone();
         self.store.update_meeting_enhanced_notes(mid, &updated);
+        self.mark_home_events_dirty();
         self.enhanced_doc = NoteDoc::from_enhanced_markdown(&updated);
         cx.notify();
     }
@@ -3243,7 +3268,7 @@ impl RootView {
                 }
             }
         }
-        self.home_events_dirty = true;
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3254,7 +3279,7 @@ impl RootView {
                 self.standalone_events = self.store.list_standalone_events();
             }
         }
-        self.home_events_dirty = true;
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3326,6 +3351,7 @@ impl RootView {
                 }
             }
         }
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3840,6 +3866,7 @@ impl RootView {
         }
         self.store.delete_meeting(meeting_id);
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         self.fades.remove(&format!("row-hov-{meeting_id}"));
         self.fade_targets.remove(&format!("row-hov-{meeting_id}"));
         self.fades.remove(&format!("row-del-{meeting_id}"));
@@ -4111,6 +4138,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.restricted_speaker_ids.clear();
         }
+        self.mark_home_events_dirty();
         if self.recording_meeting_id == Some(mid) {
             if let Some(session) = self.recording_session.as_ref() {
                 session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
@@ -4142,6 +4170,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.restricted_speaker_ids = next_ids.clone();
         }
+        self.mark_home_events_dirty();
         if self.recording_meeting_id == Some(mid) {
             if let Some(session) = self.recording_session.as_ref() {
                 session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
@@ -4562,6 +4591,7 @@ impl RootView {
                     if let Some(m_mut) = self.meetings.iter_mut().find(|x| x.id == target_mid) {
                         m_mut.enhanced_notes = partial.clone();
                     }
+                    self.mark_home_events_dirty();
                     if self.active_meeting_id == Some(target_mid) {
                         self.enhanced_doc = NoteDoc::from_enhanced_markdown(&partial);
                         self.refresh_enhanced_caches();
@@ -4605,6 +4635,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
             m.template_id = template_id.to_string();
         }
+        self.mark_home_events_dirty();
         self.clear_fades_with_prefix("enh-menu-regen");
         // Keep the template menu open so the user can click Regenerate when ready.
         cx.notify();
@@ -4653,6 +4684,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.enhanced_notes.clear();
         }
+        self.mark_home_events_dirty();
         self.enhanced_doc = NoteDoc::from_markdown("");
         self.enhanced_from_user.clear();
         self.enhanced_grounded.clear();
@@ -4717,6 +4749,7 @@ impl RootView {
                                             root.enhanced_doc =
                                                 NoteDoc::from_enhanced_markdown(&preview);
                                         }
+                                        root.mark_home_events_dirty();
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
@@ -4734,6 +4767,7 @@ impl RootView {
                                         {
                                             m.enhanced_notes = final_md.clone();
                                         }
+                                        root.mark_home_events_dirty();
                                         if root.active_meeting_id == Some(target_mid) {
                                             root.enhanced_doc =
                                                 NoteDoc::from_enhanced_markdown(&final_md);
@@ -5536,6 +5570,7 @@ impl RootView {
             if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
                 m.raw_notes = md;
             }
+            self.mark_home_events_dirty();
         }
     }
 
@@ -5934,6 +5969,7 @@ impl RootView {
                             if let Some(t) = updated {
                                 self.store.update_meeting_title(mid, &t);
                                 self.sync_tab_title_for(mid, &t);
+                                self.mark_home_events_dirty();
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -5964,6 +6000,7 @@ impl RootView {
                             if let Some(t) = updated {
                                 self.store.update_meeting_title(mid, &t);
                                 self.sync_tab_title_for(mid, &t);
+                                self.mark_home_events_dirty();
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6173,6 +6210,7 @@ impl RootView {
                 if let Some(t) = updated_title {
                     self.store.update_meeting_title(mid, &t);
                     self.sync_tab_title_for(mid, &t);
+                    self.mark_home_events_dirty();
                     cx.notify();
                 }
             }
@@ -8238,6 +8276,7 @@ impl RootView {
                         cx.listener(move |this, _, _, cx| {
                             this.store.update_meeting_folder(meeting_id, sid, None);
                             this.meetings = this.store.meetings();
+                            this.mark_home_events_dirty();
                             this.folder_picker_open = false;
                             cx.notify();
                             cx.stop_propagation();
@@ -8286,6 +8325,7 @@ impl RootView {
                             cx.listener(move |this, _, _, cx| {
                                 this.store.update_meeting_folder(meeting_id, sid, Some(fid));
                                 this.meetings = this.store.meetings();
+                                this.mark_home_events_dirty();
                                 this.folder_picker_open = false;
                                 cx.notify();
                                 cx.stop_propagation();
@@ -8546,9 +8586,7 @@ impl Render for RootView {
 
         let on_home = matches!(active_target, Some(TabTarget::Home) | None);
         if !on_home {
-            // Mark events cache dirty so returning to Home picks up any edits made in notes/folders/spaces,
-            // and reset all Home hover fades so nothing stays stuck hovered on return.
-            self.home_events_dirty = true;
+            // Reset all Home hover fades so nothing stays stuck hovered on return.
             let is_home_hover = |k: &String| {
                 k.starts_with("home-evt-row-")
                     || k.starts_with("home-wk-day-")
@@ -8562,14 +8600,13 @@ impl Render for RootView {
             self.fade_targets.retain(|k, _| !is_home_hover(k));
         }
 
-        if (on_home || self.event_modal.is_some()) && self.home_events_dirty {
-            let (scheduled, _todos) = collect_home_items(
+        if Self::should_refresh_home_events(on_home, self.home_events_dirty) {
+            self.home_scheduled_cache = collect_scheduled_home_items(
                 &self.meetings,
                 &self.standalone_events,
                 &self.spaces,
                 &self.folders,
             );
-            self.home_scheduled_cache = scheduled;
             self.home_events_dirty = false;
         }
 
@@ -8620,6 +8657,7 @@ impl Render for RootView {
                     &self.home_scheduled_cache,
                     &self.fades,
                 );
+                let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                 render_collection_page(
                     &t,
                     root.clone(),
@@ -8628,7 +8666,7 @@ impl Render for RootView {
                         spaces: &self.spaces,
                         folders: &self.folders,
                     },
-                    &self.meetings,
+                    &items,
                     &self.page_scroll,
                     0.0,
                     &self.fades,
@@ -8664,11 +8702,10 @@ impl Render for RootView {
             Some(TabTarget::Space(sid)) => {
                 if let Some(sp) = self.spaces.iter().find(|s| s.id == sid) {
                     let folder_count = self.folders.iter().filter(|f| f.space_id == sid).count();
-                    let items: Vec<MeetingRecord> = self
+                    let items: Vec<&MeetingRecord> = self
                         .meetings
                         .iter()
                         .filter(|m| m.space_id == sid)
-                        .cloned()
                         .collect();
                     render_collection_page(
                         &t,
@@ -8680,6 +8717,7 @@ impl Render for RootView {
                         &self.fades,
                     )
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8688,7 +8726,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -8703,11 +8741,10 @@ impl Render for RootView {
                         .find(|s| s.id == fl.space_id)
                         .map(|s| s.name.as_str())
                         .unwrap_or("Space");
-                    let items: Vec<MeetingRecord> = self
+                    let items: Vec<&MeetingRecord> = self
                         .meetings
                         .iter()
                         .filter(|m| m.folder_id == Some(fid))
-                        .cloned()
                         .collect();
                     render_collection_page(
                         &t,
@@ -8719,6 +8756,7 @@ impl Render for RootView {
                         &self.fades,
                     )
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8727,7 +8765,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -8735,9 +8773,10 @@ impl Render for RootView {
                 }
             }
             Some(TabTarget::Meeting(mid)) => {
-                if let Some(m) = self.meetings.iter().find(|m| m.id == mid).cloned() {
-                    self.render_meeting_view(&t, &m, window, cx)
+                if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                    self.render_meeting_view(&t, m, window, cx)
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8746,7 +8785,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -9514,4 +9553,247 @@ fn markdown_to_raw_text(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use chrono::{Duration, NaiveDate};
+
+    use super::*;
+    use crate::events::collect_home_items;
+    use crate::shell::calendar_ui::{compute_day_events_height, compute_week_event_presence};
+    use crate::shell::pages::{build_home_badge_maps, resolve_home_note_badge};
+
+    #[test]
+    fn non_home_frames_and_event_modal_do_not_trigger_home_event_refresh() {
+        // Non-Home frames never refresh home_scheduled_cache, even if dirty.
+        assert!(!RootView::should_refresh_home_events(false, false));
+        assert!(!RootView::should_refresh_home_events(false, true));
+        // Clean Home frames do not refresh.
+        assert!(!RootView::should_refresh_home_events(true, false));
+        // Dirty Home frames refresh once.
+        assert!(RootView::should_refresh_home_events(true, true));
+    }
+
+    #[test]
+    fn regression_render_does_not_dirty_on_non_home_or_collect_undated_todos() {
+        let src = include_str!("root.rs");
+        let render_start = src
+            .find("impl Render for RootView")
+            .expect("impl Render for RootView must exist");
+        let tests_start = src[render_start..]
+            .find("#[cfg(test)]")
+            .map(|offset| render_start + offset)
+            .unwrap_or(src.len());
+        let render_body = &src[render_start..tests_start];
+        let on_home_block_start = render_body
+            .find("if !on_home {")
+            .expect("if !on_home block must exist in RootView::render");
+        let on_home_block_end = render_body[on_home_block_start..]
+            .find("if Self::should_refresh_home_events")
+            .expect("should_refresh_home_events check must exist in RootView::render");
+        let non_home_block =
+            &render_body[on_home_block_start..on_home_block_start + on_home_block_end];
+
+        assert!(
+            !non_home_block.contains("home_events_dirty = true")
+                && !non_home_block.contains("mark_home_events_dirty"),
+            "Regression: !on_home must not unconditionally dirty home_events_dirty"
+        );
+        assert!(
+            !render_body.contains("on_home || self.event_modal.is_some()"),
+            "Regression: event_modal.is_some() must not trigger Home event collection on non-Home tabs"
+        );
+        assert!(
+            !render_body.contains("collect_home_items("),
+            "Regression: RootView::render must use collect_scheduled_home_items instead of collect_home_items"
+        );
+        assert!(
+            !render_body.contains("let items: Vec<MeetingRecord>"),
+            "Regression: Space and Folder views must borrow Vec<&MeetingRecord> without cloning"
+        );
+    }
+
+    #[test]
+    fn benchmark_500_note_render_prep() {
+        let spaces: Vec<SpaceRecord> = (1..=10)
+            .map(|i| SpaceRecord {
+                id: i,
+                name: format!("Space {i}"),
+                icon: "briefcase".to_string(),
+                color: (i % 6) as u32,
+                description: String::new(),
+                default_template: String::new(),
+            })
+            .collect();
+        let folders: Vec<FolderRecord> = (1..=40)
+            .map(|i| FolderRecord {
+                id: i,
+                space_id: ((i - 1) % 10) + 1,
+                name: format!("Folder {i}"),
+                icon: "folder".to_string(),
+                color: (i % 6) as u32,
+                description: String::new(),
+                default_template: String::new(),
+            })
+            .collect();
+        let long_body = "Discussion notes about roadmap milestones, customer interviews, and architecture trade-offs. ".repeat(24);
+        let meetings: Vec<MeetingRecord> = (1..=500)
+            .map(|i| {
+                let day = 1 + (i % 28);
+                let raw = format!(
+                    "{long_body}\n@event [2026-12-{day:02} 10:00-11:00] Sync {i}\n- [ ] Action item A for {i}\n- [ ] Action item B for {i} @{{2026-12-{day:02}}}\n"
+                );
+                let enh = format!(
+                    "## Summary\n{long_body}\n- @event [2026-12-{day:02} 10:00-11:00] Sync {i}\n- [ ] Follow-up {i}\n"
+                );
+                MeetingRecord {
+                    id: i,
+                    space_id: ((i - 1) % 10) + 1,
+                    folder_id: if i % 4 == 0 {
+                        None
+                    } else {
+                        Some(((i - 1) % 40) + 1)
+                    },
+                    title: format!("Meeting Note {i}"),
+                    created_at: 1_766_500_000 - i * 3600,
+                    participants: "Alice, Bob".to_string(),
+                    participant_count: 2,
+                    raw_notes: raw,
+                    enhanced_notes: enh,
+                    template_id: String::new(),
+                    restricted_speaker_ids: Vec::new(),
+                    speaker_names: vec!["Alice".to_string(), "Bob".to_string()],
+                    first_transcript_text: "Opening remarks from the team.".to_string(),
+                }
+            })
+            .collect();
+        let standalone: Vec<StandaloneEventRecord> = (1..=50)
+            .map(|i| StandaloneEventRecord {
+                id: i,
+                title: format!("Standalone {i}"),
+                schedule_tag: format!("2026-12-{:02} 09:00", 1 + (i % 28)),
+                checkable: i % 3 == 0,
+                checked: false,
+                created_at: 1_766_500_000,
+            })
+            .collect();
+
+        let selected_date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let week_start = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let t = Theme::light();
+        let iters: usize = if cfg!(debug_assertions) { 5 } else { 50 };
+
+        // 1. Event collection: old collect_home_items vs new collect_scheduled_home_items
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (sched, _todos) = collect_home_items(&meetings, &standalone, &spaces, &folders);
+            black_box(sched.len());
+        }
+        let old_collect = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        let mut cached_scheduled = Vec::new();
+        for _ in 0..iters {
+            cached_scheduled =
+                collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+            black_box(cached_scheduled.len());
+        }
+        let new_collect = t0.elapsed() / iters as u32;
+
+        // 2. Home frame render-prep (badges + day_events + height + week strip)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut badges = 0usize;
+            for m in &meetings {
+                let b = if let Some(fl) = m
+                    .folder_id
+                    .and_then(|fid| folders.iter().find(|f| f.id == fid))
+                {
+                    Some((icon_by_name(&fl.icon), t.tag_color(fl.color).fg))
+                } else if let Some(sp) = spaces.iter().find(|s| s.id == m.space_id) {
+                    Some((icon_by_name(&sp.icon), t.tag_color(sp.color).fg))
+                } else {
+                    None
+                };
+                if b.is_some() {
+                    badges += 1;
+                }
+            }
+            let day_events: Vec<&HomeEventItem> = cached_scheduled
+                .iter()
+                .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
+                .collect();
+            let h = compute_home_events_height(selected_date, &cached_scheduled);
+            let mut week_hits = 0usize;
+            for offset in 0..7 {
+                let d = week_start + Duration::days(offset);
+                if cached_scheduled
+                    .iter()
+                    .any(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(d)))
+                {
+                    week_hits += 1;
+                }
+            }
+            black_box((badges, day_events.len(), h, week_hits));
+        }
+        let old_home_prep = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (folder_badges, space_badges) = build_home_badge_maps(&t, &folders, &spaces);
+            let mut badges = 0usize;
+            for m in &meetings {
+                if resolve_home_note_badge(m, &folder_badges, &space_badges).is_some() {
+                    badges += 1;
+                }
+            }
+            let day_events: Vec<&HomeEventItem> = cached_scheduled
+                .iter()
+                .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
+                .collect();
+            let h = compute_day_events_height(&day_events);
+            let presence = compute_week_event_presence(week_start, &cached_scheduled);
+            let week_hits = presence.into_iter().filter(|&b| b).count();
+            black_box((badges, day_events.len(), h, week_hits));
+        }
+        let new_home_prep = t0.elapsed() / iters as u32;
+
+        // 3. Space / Folder / Meeting view prep: owned clone vs borrowed references
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let sp_items: Vec<MeetingRecord> = meetings
+                .iter()
+                .filter(|m| m.space_id == 1)
+                .cloned()
+                .collect();
+            let fl_items: Vec<MeetingRecord> = meetings
+                .iter()
+                .filter(|m| m.folder_id == Some(1))
+                .cloned()
+                .collect();
+            let active = meetings.iter().find(|m| m.id == 250).cloned();
+            black_box((sp_items.len(), fl_items.len(), active.is_some()));
+        }
+        let old_views_prep = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let sp_items: Vec<&MeetingRecord> =
+                meetings.iter().filter(|m| m.space_id == 1).collect();
+            let fl_items: Vec<&MeetingRecord> =
+                meetings.iter().filter(|m| m.folder_id == Some(1)).collect();
+            let active = meetings.iter().find(|m| m.id == 250);
+            black_box((sp_items.len(), fl_items.len(), active.is_some()));
+        }
+        let new_views_prep = t0.elapsed() / iters as u32;
+
+        eprintln!(
+            "[500-note benchmark ({iters} iters)]\n  collect_events:  before={old_collect:?} -> after={new_collect:?}\n  home_frame_prep: before={old_home_prep:?} -> after={new_home_prep:?}\n  views_prep:      before={old_views_prep:?} -> after={new_views_prep:?}"
+        );
+        assert!(!cached_scheduled.is_empty());
+    }
 }

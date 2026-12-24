@@ -7,6 +7,7 @@ use gpui::{
     AnyElement, FontWeight, MouseButton, WeakEntity, deferred, div, prelude::*, px, rgba, svg,
 };
 
+use super::overlay_manager::SettingsModalControl;
 use super::render_dashed_divider;
 use super::root::RootView;
 use super::text_field::{TextFieldState, render_text_field_content};
@@ -102,6 +103,7 @@ pub fn render_settings_modal(
     dict_aliases: &TextFieldState,
     dict_focus: DictField,
     caret_visible: bool,
+    focused_control: Option<SettingsModalControl>,
     progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -177,6 +179,7 @@ pub fn render_settings_modal(
             dict_aliases,
             dict_focus,
             caret_visible,
+            focused_control,
             fades,
         ))
     } else {
@@ -253,6 +256,11 @@ pub fn render_settings_modal(
                                     } else {
                                         with_alpha(t.bg_active, app_hov * 0.65)
                                     }))
+                                    .when(
+                                        focused_control
+                                            == Some(SettingsModalControl::NavAppearance),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -309,6 +317,11 @@ pub fn render_settings_modal(
                                     } else {
                                         with_alpha(t.bg_active, dict_hov * 0.65)
                                     }))
+                                    .when(
+                                        focused_control
+                                            == Some(SettingsModalControl::NavDictionary),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -488,6 +501,15 @@ pub fn render_settings_modal(
                                                             .relative()
                                                             .w(rem(w_light))
                                                             .h_full()
+                                                            .rounded(rem(8.))
+                                                            .when(
+                                                                focused_control
+                                                                    == Some(SettingsModalControl::ThemeLight),
+                                                                |el| {
+                                                                    el.border(px(1.5))
+                                                                        .border_color(rgba(t.accent))
+                                                                },
+                                                            )
                                                             .cursor_pointer()
                                                             .flex()
                                                             .flex_row()
@@ -574,6 +596,15 @@ pub fn render_settings_modal(
                                                             .relative()
                                                             .w(rem(w_dark))
                                                             .h_full()
+                                                            .rounded(rem(8.))
+                                                            .when(
+                                                                focused_control
+                                                                    == Some(SettingsModalControl::ThemeDark),
+                                                                |el| {
+                                                                    el.border(px(1.5))
+                                                                        .border_color(rgba(t.accent))
+                                                                },
+                                                            )
                                                             .cursor_pointer()
                                                             .flex()
                                                             .flex_row()
@@ -744,6 +775,15 @@ pub fn render_settings_modal(
                                                                 .bg(rgba(with_alpha(
                                                                     t.bg_hover, reset_hov,
                                                                 )))
+                                                                .when(
+                                                                    focused_control
+                                                                        == Some(SettingsModalControl::ScaleReset),
+                                                                    |el| {
+                                                                        el.bg(rgba(t.accent_bg))
+                                                                            .border_1()
+                                                                            .border_color(rgba(t.accent))
+                                                                    },
+                                                                )
                                                                 .flex()
                                                                 .items_center()
                                                                 .cursor_pointer()
@@ -811,6 +851,15 @@ pub fn render_settings_modal(
                                                                             0.0
                                                                         },
                                                                     )))
+                                                                    .when(
+                                                                        focused_control
+                                                                            == Some(SettingsModalControl::ScaleDec),
+                                                                        |el| {
+                                                                            el.bg(rgba(t.accent_bg))
+                                                                                .border_1()
+                                                                                .border_color(rgba(t.accent))
+                                                                        },
+                                                                    )
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
@@ -888,6 +937,15 @@ pub fn render_settings_modal(
                                                                             0.0
                                                                         },
                                                                     )))
+                                                                    .when(
+                                                                        focused_control
+                                                                            == Some(SettingsModalControl::ScaleInc),
+                                                                        |el| {
+                                                                            el.bg(rgba(t.accent_bg))
+                                                                                .border_1()
+                                                                                .border_color(rgba(t.accent))
+                                                                        },
+                                                                    )
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
@@ -1029,12 +1087,28 @@ pub fn render_settings_modal(
                                                         t.accent,
                                                         hide_tabs_pos,
                                                     )))
-                                                    .border_1()
-                                                    .border_color(rgba(lerp_rgb(
-                                                        t.border_color,
-                                                        t.accent,
-                                                        hide_tabs_pos,
-                                                    )))
+                                                    .border(px(if focused_control
+                                                        == Some(SettingsModalControl::HideTabBarToggle)
+                                                    {
+                                                        2.0
+                                                    } else {
+                                                        1.0
+                                                    }))
+                                                    .border_color(rgba(if focused_control
+                                                        == Some(SettingsModalControl::HideTabBarToggle)
+                                                    {
+                                                        if hide_tab_bar {
+                                                            t.text_primary
+                                                        } else {
+                                                            t.accent
+                                                        }
+                                                    } else {
+                                                        lerp_rgb(
+                                                            t.border_color,
+                                                            t.accent,
+                                                            hide_tabs_pos,
+                                                        )
+                                                    }))
                                                     .flex_shrink_0()
                                                     .cursor_pointer()
                                                     .on_mouse_down(
@@ -1154,12 +1228,28 @@ pub fn render_settings_modal(
                                                         t.accent,
                                                         close_tray_pos,
                                                     )))
-                                                    .border_1()
-                                                    .border_color(rgba(lerp_rgb(
-                                                        t.border_color,
-                                                        t.accent,
-                                                        close_tray_pos,
-                                                    )))
+                                                    .border(px(if focused_control
+                                                        == Some(SettingsModalControl::CloseToTrayToggle)
+                                                    {
+                                                        2.0
+                                                    } else {
+                                                        1.0
+                                                    }))
+                                                    .border_color(rgba(if focused_control
+                                                        == Some(SettingsModalControl::CloseToTrayToggle)
+                                                    {
+                                                        if close_to_tray {
+                                                            t.text_primary
+                                                        } else {
+                                                            t.accent
+                                                        }
+                                                    } else {
+                                                        lerp_rgb(
+                                                            t.border_color,
+                                                            t.accent,
+                                                            close_tray_pos,
+                                                        )
+                                                    }))
                                                     .flex_shrink_0()
                                                     .cursor_pointer()
                                                     .on_mouse_down(
@@ -1214,6 +1304,7 @@ fn render_dictionary_tab(
     dict_aliases: &TextFieldState,
     dict_focus: DictField,
     caret_visible: bool,
+    focused_control: Option<SettingsModalControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -1225,7 +1316,16 @@ fn render_dictionary_tab(
                         state: &TextFieldState,
                         placeholder: &'static str|
      -> AnyElement {
-        let focused = dict_focus == field;
+        let ctrl_focused = match field {
+            DictField::Term => focused_control == Some(SettingsModalControl::DictTermInput),
+            DictField::Hint => focused_control == Some(SettingsModalControl::DictHintInput),
+            DictField::Aliases => focused_control == Some(SettingsModalControl::DictAliasesInput),
+        };
+        let focused = if focused_control.is_some() {
+            ctrl_focused
+        } else {
+            dict_focus == field
+        };
         let root_d = root.clone();
         let root_m = root.clone();
         div()
@@ -1236,8 +1336,12 @@ fn render_dictionary_tab(
             .px(rem(9.))
             .rounded(rem(9.))
             .bg(rgba(t_copy.bg_sunken))
-            .border_1()
-            .border_color(rgba(t_copy.border_color))
+            .border(px(if ctrl_focused { 1.5 } else { 1.0 }))
+            .border_color(rgba(if ctrl_focused {
+                t_copy.accent
+            } else {
+                t_copy.border_color
+            }))
             .flex()
             .flex_row()
             .items_center()
@@ -1307,8 +1411,20 @@ fn render_dictionary_tab(
                         .pr(rem(3.5))
                         .rounded(rem(9.))
                         .bg(rgba(t.bg_sunken))
-                        .border_1()
-                        .border_color(rgba(t.border_color))
+                        .border(px(if focused_control
+                            == Some(SettingsModalControl::DictTermInput)
+                        {
+                            1.5
+                        } else {
+                            1.0
+                        }))
+                        .border_color(rgba(if focused_control
+                            == Some(SettingsModalControl::DictTermInput)
+                        {
+                            t.accent
+                        } else {
+                            t.border_color
+                        }))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1319,7 +1435,11 @@ fn render_dictionary_tab(
                             dict_term,
                             "Term",
                             12.5,
-                            dict_focus == DictField::Term,
+                            if focused_control.is_some() {
+                                focused_control == Some(SettingsModalControl::DictTermInput)
+                            } else {
+                                dict_focus == DictField::Term
+                            },
                             caret_visible,
                             move |x, clicks, shift, window, cx| {
                                 let _ = root_term_d.update(cx, |r, cx| {
@@ -1350,6 +1470,16 @@ fn render_dictionary_tab(
                                 } else {
                                     t.bg_active
                                 }))
+                                .when(
+                                    focused_control == Some(SettingsModalControl::DictAddButton),
+                                    |el| {
+                                        el.border(px(1.5)).border_color(rgba(if can_add {
+                                            t.text_primary
+                                        } else {
+                                            t.accent
+                                        }))
+                                    },
+                                )
                                 .flex_shrink_0()
                                 .when(can_add, |el| el.cursor_pointer())
                                 .flex()
@@ -1529,7 +1659,18 @@ fn render_dictionary_tab(
                                         .w(rem(24.))
                                         .h(rem(24.))
                                         .rounded(rem(6.))
-                                        .bg(rgba(with_alpha(t_copy.bg_hover, del_hov)))
+                                        .bg(rgba(if focused_control
+                                            == Some(SettingsModalControl::DictDeleteEntry(eid))
+                                        {
+                                            t_copy.accent_bg
+                                        } else {
+                                            with_alpha(t_copy.bg_hover, del_hov)
+                                        }))
+                                        .when(
+                                            focused_control
+                                                == Some(SettingsModalControl::DictDeleteEntry(eid)),
+                                            |el| el.border_1().border_color(rgba(t_copy.accent)),
+                                        )
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()

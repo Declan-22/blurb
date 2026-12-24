@@ -23,6 +23,7 @@ pub enum ContextMenuEntry {
     Separator,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_context_menu(
     root: WeakEntity<RootView>,
     raw_x: f32,
@@ -30,6 +31,7 @@ pub fn render_context_menu(
     width: f32,
     progress: f32,
     entries: Vec<ContextMenuEntry>,
+    focused_index: Option<usize>,
     on_dismiss: impl Fn(&mut Window, &mut App) + Clone + 'static,
     window: &Window,
     t: &Theme,
@@ -75,6 +77,7 @@ pub fn render_context_menu(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
+    let mut actionable_idx = 0usize;
     for entry in entries {
         match entry {
             ContextMenuEntry::Separator => {
@@ -83,13 +86,26 @@ pub fn render_context_menu(
             ContextMenuEntry::Item(item) => {
                 let on_click = item.on_click;
                 let disabled = item.disabled;
+                let is_focused = if !disabled {
+                    let f = focused_index == Some(actionable_idx);
+                    actionable_idx += 1;
+                    f
+                } else {
+                    false
+                };
                 let fg = if disabled {
                     t.text_faint
                 } else {
                     t.text_primary
                 };
                 let fade_key = format!("ctx-item-{}", item.id);
-                let hov = if disabled { 0.0 } else { item.hover_fade };
+                let hov = if disabled {
+                    0.0
+                } else if is_focused {
+                    1.0
+                } else {
+                    item.hover_fade
+                };
 
                 let mut row = div()
                     .id(item.id)
@@ -99,6 +115,8 @@ pub fn render_context_menu(
                     .h(rem(ENTRY_HEIGHT))
                     .px(rem(ITEM_PADDING_X))
                     .rounded(rem(8.))
+                    .border_1()
+                    .border_color(rgba(if is_focused { t.accent } else { 0x00000000 }))
                     .text_sm()
                     .font_weight(WEIGHT_MEDIUM)
                     .text_color(rgba(fg))

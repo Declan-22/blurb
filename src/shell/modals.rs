@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
+use super::overlay_manager::{CreateModalControl, DeleteModalControl, SpeakerMergeControl};
 use super::root::RootView;
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::enhance::{DEFAULT_TEMPLATE_ID, NOTE_TEMPLATES, template_by_id};
@@ -244,12 +245,15 @@ impl CreateModalState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_create_modal(
     t: &Theme,
     root: WeakEntity<RootView>,
     modal: &CreateModalState,
     spaces: &[SpaceRecord],
     caret_visible: bool,
+    focused_control: Option<CreateModalControl>,
+    sub_popover_focus: Option<usize>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -362,7 +366,17 @@ pub fn render_create_modal(
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .bg(rgba(with_alpha(t.bg_active, close_fade)))
+                                    .bg(rgba(if focused_control
+                                        == Some(CreateModalControl::CloseButton)
+                                    {
+                                        t.accent_bg
+                                    } else {
+                                        with_alpha(t.bg_active, close_fade)
+                                    }))
+                                    .when(
+                                        focused_control == Some(CreateModalControl::CloseButton),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
                                     .on_hover({
                                         let root = root.clone();
                                         move |hovered, _, cx| {
@@ -418,8 +432,20 @@ pub fn render_create_modal(
                                     .px(rem(4.))
                                     .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
-                                    .border_1()
-                                    .border_color(rgba(t.border_color))
+                                    .border(px(if focused_control
+                                        == Some(CreateModalControl::NameInput)
+                                    {
+                                        1.5
+                                    } else {
+                                        1.0
+                                    }))
+                                    .border_color(rgba(if focused_control
+                                        == Some(CreateModalControl::NameInput)
+                                    {
+                                        t.accent
+                                    } else {
+                                        t.border_color
+                                    }))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -442,8 +468,20 @@ pub fn render_create_modal(
                                             .h(rem(24.))
                                             .rounded(rem(6.))
                                             .bg(rgba(badge_bg))
-                                            .border_1()
-                                            .border_color(rgba(badge_border))
+                                            .border(px(if focused_control
+                                                == Some(CreateModalControl::IconTrigger)
+                                            {
+                                                1.5
+                                            } else {
+                                                1.0
+                                            }))
+                                            .border_color(rgba(if focused_control
+                                                == Some(CreateModalControl::IconTrigger)
+                                            {
+                                                t.accent
+                                            } else {
+                                                badge_border
+                                            }))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -477,7 +515,11 @@ pub fn render_create_modal(
                                         &modal.name,
                                         "Name",
                                         13.5,
-                                        modal.focused_field == CreateModalField::Name,
+                                        if focused_control.is_some() {
+                                            focused_control == Some(CreateModalControl::NameInput)
+                                        } else {
+                                            modal.focused_field == CreateModalField::Name
+                                        },
                                         caret_visible,
                                         {
                                             let root = root.clone();
@@ -515,6 +557,7 @@ pub fn render_create_modal(
                                     &t_copy,
                                     root.clone(),
                                     modal,
+                                    sub_popover_focus,
                                     fades,
                                 ))
                             }),
@@ -540,8 +583,20 @@ pub fn render_create_modal(
                                     .px(rem(8.))
                                     .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
-                                    .border_1()
-                                    .border_color(rgba(t.border_color))
+                                    .border(px(if focused_control
+                                        == Some(CreateModalControl::DescriptionInput)
+                                    {
+                                        1.5
+                                    } else {
+                                        1.0
+                                    }))
+                                    .border_color(rgba(if focused_control
+                                        == Some(CreateModalControl::DescriptionInput)
+                                    {
+                                        t.accent
+                                    } else {
+                                        t.border_color
+                                    }))
                                     .cursor_text()
                                     .flex()
                                     .flex_row()
@@ -552,7 +607,12 @@ pub fn render_create_modal(
                                         &modal.description,
                                         desc_placeholder,
                                         13.0,
-                                        modal.focused_field == CreateModalField::Description,
+                                        if focused_control.is_some() {
+                                            focused_control
+                                                == Some(CreateModalControl::DescriptionInput)
+                                        } else {
+                                            modal.focused_field == CreateModalField::Description
+                                        },
                                         caret_visible,
                                         {
                                             let root = root.clone();
@@ -614,12 +674,20 @@ pub fn render_create_modal(
                                         .px(rem(6.))
                                         .rounded(rem(8.))
                                         .bg(rgba(t.bg_sunken))
-                                        .border_1()
-                                        .border_color(rgba(lerp_rgb(
-                                            t.border_color,
-                                            t.border_strong,
-                                            sel_fade,
-                                        )))
+                                        .border(px(if focused_control
+                                            == Some(CreateModalControl::SpaceSelect)
+                                        {
+                                            1.5
+                                        } else {
+                                            1.0
+                                        }))
+                                        .border_color(rgba(if focused_control
+                                            == Some(CreateModalControl::SpaceSelect)
+                                        {
+                                            t.accent
+                                        } else {
+                                            lerp_rgb(t.border_color, t.border_strong, sel_fade)
+                                        }))
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
@@ -694,6 +762,7 @@ pub fn render_create_modal(
                                         root.clone(),
                                         spaces,
                                         sp.id,
+                                        sub_popover_focus,
                                         modal.popover_progress,
                                         fades,
                                     ))
@@ -729,12 +798,20 @@ pub fn render_create_modal(
                                         .px(rem(8.))
                                         .rounded(rem(8.))
                                         .bg(rgba(t.bg_sunken))
-                                        .border_1()
-                                        .border_color(rgba(lerp_rgb(
-                                            t.border_color,
-                                            t.border_strong,
-                                            tpl_sel_fade,
-                                        )))
+                                        .border(px(if focused_control
+                                            == Some(CreateModalControl::TemplateSelect)
+                                        {
+                                            1.5
+                                        } else {
+                                            1.0
+                                        }))
+                                        .border_color(rgba(if focused_control
+                                            == Some(CreateModalControl::TemplateSelect)
+                                        {
+                                            t.accent
+                                        } else {
+                                            lerp_rgb(t.border_color, t.border_strong, tpl_sel_fade)
+                                        }))
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
@@ -797,6 +874,7 @@ pub fn render_create_modal(
                                         &t_copy,
                                         root.clone(),
                                         &modal.default_template,
+                                        sub_popover_focus,
                                         modal.popover_progress,
                                         fades,
                                     ))
@@ -818,13 +896,27 @@ pub fn render_create_modal(
                                     .h(rem(28.))
                                     .px(rem(12.))
                                     .rounded(rem(8.))
-                                    .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
-                                    .border_1()
-                                    .border_color(rgba(lerp_rgb(
-                                        t.border_color,
-                                        t.border_strong,
-                                        cancel_fade,
-                                    )))
+                                    .bg(rgba(if focused_control
+                                        == Some(CreateModalControl::CancelButton)
+                                    {
+                                        t.accent_bg
+                                    } else {
+                                        lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)
+                                    }))
+                                    .border(px(if focused_control
+                                        == Some(CreateModalControl::CancelButton)
+                                    {
+                                        1.5
+                                    } else {
+                                        1.0
+                                    }))
+                                    .border_color(rgba(if focused_control
+                                        == Some(CreateModalControl::CancelButton)
+                                    {
+                                        t.accent
+                                    } else {
+                                        lerp_rgb(t.border_color, t.border_strong, cancel_fade)
+                                    }))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -866,6 +958,16 @@ pub fn render_create_modal(
                                     } else {
                                         t.bg_active
                                     }))
+                                    .when(
+                                        focused_control == Some(CreateModalControl::SubmitButton),
+                                        |el| {
+                                            el.border(px(1.5)).border_color(rgba(if can_submit {
+                                                t.text_primary
+                                            } else {
+                                                t.accent
+                                            }))
+                                        },
+                                    )
                                     .when(can_submit, |el| el.cursor_pointer())
                                     .flex()
                                     .items_center()
@@ -914,6 +1016,7 @@ fn render_icon_color_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
     modal: &CreateModalState,
+    focused_index: Option<usize>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -946,6 +1049,8 @@ fn render_icon_color_popover(
     } else {
         vec![(0..10).collect(), (10..TAG_COLOR_COUNT).collect()]
     };
+    let color_count: usize = color_rows.iter().map(|r| r.len()).sum();
+    let icon_cols: usize = if is_speaker { 8 } else { 10 };
 
     deferred(
         div()
@@ -976,6 +1081,7 @@ fn render_icon_color_popover(
                     .gap(rem(5.))
                     .children(color_rows.into_iter().enumerate().map(
                         |(row_i, range)| {
+                            let row_base = row_i * 10;
                             div()
                                 .id(format!("modal-swatch-row-{row_i}"))
                                 .w_full()
@@ -983,7 +1089,9 @@ fn render_icon_color_popover(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .children(range.into_iter().map(|idx| {
+                                .children(range.into_iter().enumerate().map(|(col_i, idx)| {
+                                    let flat_idx = row_base + col_i;
+                                    let is_focused = focused_index == Some(flat_idx);
                                     let base_chip = if is_speaker {
                                         t_copy.speaker_accent(idx as u32).border
                                     } else {
@@ -993,7 +1101,9 @@ fn render_icon_color_popover(
                                     let key = format!("modal-chip-{idx}");
                                     let hov = fades.get(&key).copied().unwrap_or(0.0);
                                     let chip_bg = lerp_rgb(base_chip, 0x000000ff, hov * 0.18);
-                                    let chip_border = if is_dark {
+                                    let chip_border = if is_focused {
+                                        t_copy.accent
+                                    } else if is_dark {
                                         lerp_rgb(chip_bg, 0xffffffff, 0.28)
                                     } else {
                                         lerp_rgb(chip_bg, 0x000000ff, 0.24)
@@ -1007,7 +1117,7 @@ fn render_icon_color_popover(
                                         .h(rem(18.))
                                         .rounded(rem(7.))
                                         .bg(rgba(chip_bg))
-                                        .border_1()
+                                        .border(px(if is_focused { 2.0 } else { 1.0 }))
                                         .border_color(rgba(chip_border))
                                         .flex()
                                         .items_center()
@@ -1051,7 +1161,7 @@ fn render_icon_color_popover(
                     .gap(rem(1.))
                     .children(
                         (if is_speaker { SPEAKER_ICONS } else { FILLED_ICONS })
-                            .chunks(if is_speaker { 8 } else { 10 })
+                            .chunks(icon_cols)
                             .enumerate()
                             .map(|(row_i, row)| {
                                 div()
@@ -1061,7 +1171,9 @@ fn render_icon_color_popover(
                                     .flex_row()
                                     .justify_between()
                                     .gap(rem(1.))
-                                    .children(row.iter().map(|(name, svg_bytes)| {
+                                    .children(row.iter().enumerate().map(|(col_i, (name, svg_bytes))| {
+                                        let flat_idx = color_count + row_i * icon_cols + col_i;
+                                        let is_focused = focused_index == Some(flat_idx);
                                         let icon_name = (*name).to_string();
                                         let is_sel = selected_icon == *name;
                                         let root = root.clone();
@@ -1076,9 +1188,14 @@ fn render_icon_color_popover(
                                             .cursor_pointer()
                                             .bg(rgba(if is_sel {
                                                 active_tag_bg
+                                            } else if is_focused {
+                                                t_copy.accent_bg
                                             } else {
                                                 0x00000000
                                             }))
+                                            .when(is_focused, |el| {
+                                                el.border_1().border_color(rgba(t_copy.accent))
+                                            })
                                             .hover(|s| s.bg(rgba(t_copy.bg_hover)))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
@@ -1102,11 +1219,13 @@ fn render_icon_color_popover(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_space_dropdown(
     t: &Theme,
     root: WeakEntity<RootView>,
     spaces: &[SpaceRecord],
     selected_space_id: i64,
+    focused_index: Option<usize>,
     progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -1131,9 +1250,10 @@ fn render_space_dropdown(
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(spaces.iter().map(|sp| {
+            .children(spaces.iter().enumerate().map(|(i, sp)| {
                 let sid = sp.id;
                 let is_active = sid == selected_space_id;
+                let is_focused = focused_index == Some(i);
                 let sp_tag = t_copy.tag_color(sp.color);
                 let opt_key = format!("modal-sp-opt-{sid}");
                 let opt_fade = fades.get(&opt_key).copied().unwrap_or(0.0);
@@ -1147,9 +1267,14 @@ fn render_space_dropdown(
                     .cursor_pointer()
                     .bg(rgba(if is_active {
                         t_copy.popup_item_active()
+                    } else if is_focused {
+                        t_copy.popup_item_hover()
                     } else {
                         with_alpha(t_copy.popup_item_hover(), opt_fade)
                     }))
+                    .when(is_focused, |el| {
+                        el.border_1().border_color(rgba(t_copy.accent))
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1199,6 +1324,7 @@ fn render_template_dropdown(
     t: &Theme,
     root: WeakEntity<RootView>,
     selected_id: &str,
+    focused_index: Option<usize>,
     progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -1224,9 +1350,10 @@ fn render_template_dropdown(
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(NOTE_TEMPLATES.iter().map(|tpl| {
+            .children(NOTE_TEMPLATES.iter().enumerate().map(|(i, tpl)| {
                 let tid = tpl.id;
                 let is_active = tid == active_id;
+                let is_focused = focused_index == Some(i);
                 let opt_key = format!("modal-tpl-opt-{tid}");
                 let opt_fade = fades.get(&opt_key).copied().unwrap_or(0.0);
                 let root_h = root.clone();
@@ -1239,9 +1366,14 @@ fn render_template_dropdown(
                     .cursor_pointer()
                     .bg(rgba(if is_active {
                         t_copy.popup_item_active()
+                    } else if is_focused {
+                        t_copy.popup_item_hover()
                     } else {
                         with_alpha(t_copy.popup_item_hover(), opt_fade)
                     }))
+                    .when(is_focused, |el| {
+                        el.border_1().border_color(rgba(t_copy.accent))
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1302,6 +1434,7 @@ pub fn render_delete_confirm_modal(
     t: &Theme,
     root: WeakEntity<RootView>,
     modal: &DeleteConfirmModalState,
+    focused_control: Option<DeleteModalControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let opacity = modal.progress.clamp(0.0, 1.0);
@@ -1373,7 +1506,17 @@ pub fn render_delete_confirm_modal(
                                     .w(rem(24.))
                                     .h(rem(24.))
                                     .rounded(rem(7.))
-                                    .bg(rgba(with_alpha(t.bg_hover, close_fade)))
+                                    .bg(rgba(if focused_control
+                                        == Some(DeleteModalControl::CloseButton)
+                                    {
+                                        t.accent_bg
+                                    } else {
+                                        with_alpha(t.bg_hover, close_fade)
+                                    }))
+                                    .when(
+                                        focused_control == Some(DeleteModalControl::CloseButton),
+                                        |el| el.border_1().border_color(rgba(t.accent)),
+                                    )
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1442,13 +1585,27 @@ pub fn render_delete_confirm_modal(
                                     .h(rem(28.))
                                     .px(rem(12.))
                                     .rounded(rem(8.))
-                                    .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
-                                    .border_1()
-                                    .border_color(rgba(lerp_rgb(
-                                        t.border_color,
-                                        t.border_strong,
-                                        cancel_fade,
-                                    )))
+                                    .bg(rgba(if focused_control
+                                        == Some(DeleteModalControl::CancelButton)
+                                    {
+                                        t.accent_bg
+                                    } else {
+                                        lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)
+                                    }))
+                                    .border(px(if focused_control
+                                        == Some(DeleteModalControl::CancelButton)
+                                    {
+                                        1.5
+                                    } else {
+                                        1.0
+                                    }))
+                                    .border_color(rgba(if focused_control
+                                        == Some(DeleteModalControl::CancelButton)
+                                    {
+                                        t.accent
+                                    } else {
+                                        lerp_rgb(t.border_color, t.border_strong, cancel_fade)
+                                    }))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -1486,6 +1643,10 @@ pub fn render_delete_confirm_modal(
                                     .px(rem(14.))
                                     .rounded(rem(8.))
                                     .bg(rgba(lerp_rgb(t.error, 0x000000ff, confirm_fade * 0.14)))
+                                    .when(
+                                        focused_control == Some(DeleteModalControl::ConfirmButton),
+                                        |el| el.border(px(1.5)).border_color(rgba(t.text_primary)),
+                                    )
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -1759,6 +1920,7 @@ impl SpeakerMergeModalState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_speaker_merge_modal(
     t: &Theme,
     root: WeakEntity<RootView>,
@@ -1766,6 +1928,7 @@ pub fn render_speaker_merge_modal(
     speakers: &[SpeakerProfileRecord],
     caret_visible: bool,
     scrollbar_dragging: bool,
+    focused_control: Option<&SpeakerMergeControl>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
@@ -1967,7 +2130,18 @@ pub fn render_speaker_merge_modal(
                                             .w(rem(24.))
                                             .h(rem(24.))
                                             .rounded(rem(7.))
-                                            .bg(rgba(with_alpha(t.bg_hover, close_fade)))
+                                            .bg(rgba(if focused_control
+                                                == Some(&SpeakerMergeControl::CloseButton)
+                                            {
+                                                t.accent_bg
+                                            } else {
+                                                with_alpha(t.bg_hover, close_fade)
+                                            }))
+                                            .when(
+                                                focused_control
+                                                    == Some(&SpeakerMergeControl::CloseButton),
+                                                |el| el.border_1().border_color(rgba(t.accent)),
+                                            )
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2138,8 +2312,14 @@ pub fn render_speaker_merge_modal(
                                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                                             // 1. Create new speaker (top row)
                                             .child({
+                                                let is_focused = focused_control
+                                                    == Some(&SpeakerMergeControl::Target(
+                                                        SpeakerMergeTarget::NewSpeaker,
+                                                    ));
                                                 let bg = if is_new_target {
                                                     t_copy.bg_elevated
+                                                } else if is_focused {
+                                                    t_copy.accent_bg
                                                 } else {
                                                     lerp_rgb(
                                                         t_copy.bg_canvas,
@@ -2147,7 +2327,9 @@ pub fn render_speaker_merge_modal(
                                                         new_sp_fade,
                                                     )
                                                 };
-                                                let bd = if is_new_target {
+                                                let bd = if is_focused {
+                                                    t_copy.accent
+                                                } else if is_new_target {
                                                     t_copy.border_strong
                                                 } else {
                                                     lerp_rgb(
@@ -2227,8 +2409,14 @@ pub fn render_speaker_merge_modal(
                                             })
                                             // 2. Unknown speaker (second row, same primary text color)
                                             .child({
+                                                let is_focused = focused_control
+                                                    == Some(&SpeakerMergeControl::Target(
+                                                        SpeakerMergeTarget::Unknown,
+                                                    ));
                                                 let bg = if is_unk_target {
                                                     t_copy.bg_elevated
+                                                } else if is_focused {
+                                                    t_copy.accent_bg
                                                 } else {
                                                     lerp_rgb(
                                                         t_copy.bg_canvas,
@@ -2236,7 +2424,9 @@ pub fn render_speaker_merge_modal(
                                                         unk_fade,
                                                     )
                                                 };
-                                                let bd = if is_unk_target {
+                                                let bd = if is_focused {
+                                                    t_copy.accent
+                                                } else if is_unk_target {
                                                     t_copy.border_strong
                                                 } else {
                                                     lerp_rgb(
@@ -2316,12 +2506,18 @@ pub fn render_speaker_merge_modal(
                                                     let sp_id = sp.id;
                                                     let is_sel = modal.target
                                                         == SpeakerMergeTarget::SavedSpeaker(sp_id);
+                                                    let is_focused = focused_control
+                                                        == Some(&SpeakerMergeControl::Target(
+                                                            SpeakerMergeTarget::SavedSpeaker(sp_id),
+                                                        ));
                                                     let acc = t_copy.speaker_accent(sp.color_idx);
                                                     let key = format!("sm-tgt-sp-{sp_id}");
                                                     let hov =
                                                         fades.get(&key).copied().unwrap_or(0.0);
                                                     let bg = if is_sel {
                                                         t_copy.bg_elevated
+                                                    } else if is_focused {
+                                                        t_copy.accent_bg
                                                     } else {
                                                         lerp_rgb(
                                                             t_copy.bg_canvas,
@@ -2329,7 +2525,9 @@ pub fn render_speaker_merge_modal(
                                                             hov,
                                                         )
                                                     };
-                                                    let bd = if is_sel {
+                                                    let bd = if is_focused {
+                                                        t_copy.accent
+                                                    } else if is_sel {
                                                         t_copy.border_strong
                                                     } else {
                                                         lerp_rgb(
@@ -2446,12 +2644,23 @@ pub fn render_speaker_merge_modal(
                                                                 ..
                                                             } if *label == lbl
                                                         );
+                                                        let is_focused = matches!(
+                                                            focused_control,
+                                                            Some(SpeakerMergeControl::Target(
+                                                                SpeakerMergeTarget::TranscriptSpeaker {
+                                                                    label,
+                                                                    ..
+                                                                }
+                                                            )) if *label == lbl
+                                                        );
                                                         let acc = t_copy.speaker_accent(cidx);
                                                         let key = format!("sm-tgt-tr-{ti}");
                                                         let hov =
                                                             fades.get(&key).copied().unwrap_or(0.0);
                                                         let bg = if is_sel {
                                                             t_copy.bg_elevated
+                                                        } else if is_focused {
+                                                            t_copy.accent_bg
                                                         } else {
                                                             lerp_rgb(
                                                                 t_copy.bg_canvas,
@@ -2459,7 +2668,9 @@ pub fn render_speaker_merge_modal(
                                                                 hov,
                                                             )
                                                         };
-                                                        let bd = if is_sel {
+                                                        let bd = if is_focused {
+                                                            t_copy.accent
+                                                        } else if is_sel {
                                                             t_copy.border_strong
                                                         } else {
                                                             lerp_rgb(
@@ -2674,6 +2885,9 @@ pub fn render_speaker_merge_modal(
                     // Inline new speaker name input when "Create new speaker" is selected
                     .when(is_new_target, |el| {
                         let acc = t_copy.speaker_accent(modal.new_speaker_color_idx);
+                        let input_focused = focused_control.is_none()
+                            || focused_control
+                                == Some(&SpeakerMergeControl::NewSpeakerNameInput);
                         el.child(
                             div()
                                 .w_full()
@@ -2681,8 +2895,12 @@ pub fn render_speaker_merge_modal(
                                 .px(rem(8.))
                                 .rounded(rem(8.))
                                 .bg(rgba(t_copy.bg_sunken))
-                                .border_1()
-                                .border_color(rgba(t_copy.border_strong))
+                                .border(px(if input_focused { 1.5 } else { 1.0 }))
+                                .border_color(rgba(if input_focused {
+                                    t_copy.accent
+                                } else {
+                                    t_copy.border_strong
+                                }))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -2713,7 +2931,7 @@ pub fn render_speaker_merge_modal(
                                     &modal.new_speaker_name,
                                     "New speaker name",
                                     13.0,
-                                    true,
+                                    input_focused,
                                     caret_visible,
                                     {
                                         let root = root.clone();
@@ -2754,14 +2972,20 @@ pub fn render_speaker_merge_modal(
                                 .children(scope_options.into_iter().enumerate().map(
                                     |(si, (scope_val, title, desc, count_badge))| {
                                         let is_sel = modal.scope == scope_val;
+                                        let is_focused = focused_control
+                                            == Some(&SpeakerMergeControl::Scope(scope_val));
                                         let key = format!("sm-scope-{si}");
                                         let hov = fades.get(&key).copied().unwrap_or(0.0);
                                         let bg = if is_sel {
                                             t_copy.bg_elevated
+                                        } else if is_focused {
+                                            t_copy.accent_bg
                                         } else {
                                             lerp_rgb(t_copy.bg_canvas, t_copy.bg_hover, hov)
                                         };
-                                        let bd = if is_sel {
+                                        let bd = if is_focused {
+                                            t_copy.accent
+                                        } else if is_sel {
                                             t_copy.border_strong
                                         } else {
                                             lerp_rgb(
@@ -2857,13 +3081,27 @@ pub fn render_speaker_merge_modal(
                                     .h(rem(28.))
                                     .px(rem(12.))
                                     .rounded(rem(8.))
-                                    .bg(rgba(lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)))
-                                    .border_1()
-                                    .border_color(rgba(lerp_rgb(
-                                        t.border_color,
-                                        t.border_strong,
-                                        cancel_fade,
-                                    )))
+                                    .bg(rgba(if focused_control
+                                        == Some(&SpeakerMergeControl::CancelButton)
+                                    {
+                                        t.accent_bg
+                                    } else {
+                                        lerp_rgb(t.bg_sunken, t.bg_active, cancel_fade)
+                                    }))
+                                    .border(px(if focused_control
+                                        == Some(&SpeakerMergeControl::CancelButton)
+                                    {
+                                        1.5
+                                    } else {
+                                        1.0
+                                    }))
+                                    .border_color(rgba(if focused_control
+                                        == Some(&SpeakerMergeControl::CancelButton)
+                                    {
+                                        t.accent
+                                    } else {
+                                        lerp_rgb(t.border_color, t.border_strong, cancel_fade)
+                                    }))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -2906,6 +3144,17 @@ pub fn render_speaker_merge_modal(
                                     } else {
                                         t.bg_active
                                     }))
+                                    .when(
+                                        focused_control
+                                            == Some(&SpeakerMergeControl::ApplyButton),
+                                        |el| {
+                                            el.border(px(1.5)).border_color(rgba(if apply_enabled {
+                                                t.text_primary
+                                            } else {
+                                                t.accent
+                                            }))
+                                        },
+                                    )
                                     .when(apply_enabled, |b| {
                                         b.cursor_pointer()
                                             .on_hover({

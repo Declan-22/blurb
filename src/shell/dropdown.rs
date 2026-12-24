@@ -32,6 +32,8 @@ pub struct AppMenu {
     pub root: WeakEntity<RootView>,
     pub active: Option<usize>,
     pub animation: f32,
+    pub focused_menu: Option<usize>,
+    pub focused_submenu_item: Option<usize>,
 }
 
 impl RenderOnce for AppMenu {
@@ -48,7 +50,17 @@ impl RenderOnce for AppMenu {
             .children(
                 self.active
                     .and_then(|i| menus.get(i).map(|menu| (i, menu)))
-                    .map(|(i, menu)| render_submenu(i, menu, t, opacity, self.root.clone(), cx)),
+                    .map(|(i, menu)| {
+                        render_submenu(
+                            i,
+                            menu,
+                            t,
+                            opacity,
+                            self.focused_submenu_item,
+                            self.root.clone(),
+                            cx,
+                        )
+                    }),
             )
     }
 }
@@ -86,13 +98,14 @@ impl AppMenu {
 
     fn render_entry(&self, index: usize, menu: &Menu, t: Theme, cx: &App) -> impl IntoElement {
         let is_active = self.active == Some(index);
+        let is_focused = self.focused_menu == Some(index) && self.focused_submenu_item.is_none();
         let root = self.root.clone();
 
         let hov = root
             .upgrade()
             .map(|s| s.read(cx).fade(&format!("menu-entry-{index}")))
             .unwrap_or(0.0);
-        let k = hov.max(if is_active { 1.0 } else { 0.0 });
+        let k = hov.max(if is_active || is_focused { 1.0 } else { 0.0 });
         let bg = with_alpha(t.bg_hover, k);
 
         div()
@@ -104,6 +117,8 @@ impl AppMenu {
             .pl(rem(ITEM_PADDING_LEFT))
             .pr(rem(4.))
             .rounded(rem(8.))
+            .border_1()
+            .border_color(rgba(if is_focused { t.accent } else { 0x00000000 }))
             .text_sm()
             .font_weight(WEIGHT_MEDIUM)
             .text_color(rgba(t.text_primary))
@@ -180,10 +195,12 @@ fn render_submenu(
     menu: &Menu,
     t: Theme,
     opacity: f32,
+    focused_submenu_item: Option<usize>,
     root: WeakEntity<RootView>,
     cx: &App,
 ) -> impl IntoElement {
     let placement = submenu_placement(index, menu);
+    let mut entry_ordinal = 0usize;
 
     div()
         .occlude()
@@ -209,17 +226,23 @@ fn render_submenu(
                 let _ = root.update(cx, |root, _| root.record_cursor(event.position));
             }
         })
-        .children(
-            menu.items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| render_item(item, i, t, root.clone(), cx)),
-        )
+        .children(menu.items.iter().enumerate().map(|(i, item)| {
+            let is_focused = match item {
+                MenuItem::Entry(_) => {
+                    let focused = focused_submenu_item == Some(entry_ordinal);
+                    entry_ordinal += 1;
+                    focused
+                }
+                MenuItem::Separator => false,
+            };
+            render_item(item, i, is_focused, t, root.clone(), cx)
+        }))
 }
 
 fn render_item(
     item: &MenuItem,
     index: usize,
+    is_focused: bool,
     t: Theme,
     root: WeakEntity<RootView>,
     cx: &App,
@@ -231,7 +254,8 @@ fn render_item(
             let k = root
                 .upgrade()
                 .map(|s| s.read(cx).fade(&format!("submenu-{index}")))
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                .max(if is_focused { 1.0 } else { 0.0 });
             let bg = with_alpha(t.bg_hover, k);
 
             div()
@@ -244,6 +268,8 @@ fn render_item(
                 .pl(rem(ITEM_PADDING_LEFT))
                 .pr(rem(4.))
                 .rounded(rem(8.))
+                .border_1()
+                .border_color(rgba(if is_focused { t.accent } else { 0x00000000 }))
                 .text_sm()
                 .font_weight(WEIGHT_MEDIUM)
                 .text_color(rgba(t.text_primary))

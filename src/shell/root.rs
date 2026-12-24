@@ -539,6 +539,12 @@ pub struct RootView {
     meeting_scroll: ScrollHandle,
     page_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
+    settings_dict_scroll: ScrollHandle,
+    speaker_clips_scroll: ScrollHandle,
+    #[allow(dead_code)]
+    audio_settings_scroll: ScrollHandle,
+    recording_settings_scroll: ScrollHandle,
+    diarize_speakers_scroll: ScrollHandle,
     smooth_scroll: SmoothScrollController,
     autoscroll: Option<AutoScrollState>,
     autoscroll_task: Option<gpui::Task<()>>,
@@ -855,6 +861,11 @@ impl RootView {
             meeting_scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
+            settings_dict_scroll: ScrollHandle::new(),
+            speaker_clips_scroll: ScrollHandle::new(),
+            audio_settings_scroll: ScrollHandle::new(),
+            recording_settings_scroll: ScrollHandle::new(),
+            diarize_speakers_scroll: ScrollHandle::new(),
             smooth_scroll: SmoothScrollController::new(),
             autoscroll: None,
             autoscroll_task: None,
@@ -2278,12 +2289,16 @@ impl RootView {
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_modal_open {
             self.settings_modal_open = false;
+            self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
             self.remove_overlay(OverlayKind::SettingsModal);
             cx.notify();
         }
     }
 
     pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.settings_tab == SettingsTab::Dictionary && tab != SettingsTab::Dictionary {
+            self.cancel_scroll_animation(SmoothScrollId::SettingsDictList);
+        }
         self.settings_tab = tab;
         if tab == SettingsTab::Dictionary {
             self.dict_focus_field = DictField::Term;
@@ -3336,6 +3351,10 @@ impl RootView {
                     .store
                     .create_speaker_with_icon(name, &modal.icon, sp_color, &[], 0);
                 self.speakers = self.store.speakers();
+                self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+                if self.last_speaker_clips_id != Some(sp_id) {
+                    self.speaker_clips_scroll.set_offset(point(px(0.), px(0.)));
+                }
                 self.open_speaker_clips_id = Some(sp_id);
                 self.last_speaker_clips_id = Some(sp_id);
                 self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
@@ -3504,10 +3523,12 @@ impl RootView {
                 }
                 if cmd == SlashCommand::Speaker {
                     if !self.speakers.is_empty() {
+                        self.cancel_scroll_animation(SmoothScrollId::SpeakerPickerMenu);
                         self.speaker_picker = Some(SpeakerPickerState {
                             block_idx: sm.block_idx,
                             col: self.note_doc.cursor_col,
                             selected: 0,
+                            scroll_handle: ScrollHandle::new(),
                         });
                     } else {
                         self.note_doc.insert_str("@speaker[]");
@@ -3534,6 +3555,7 @@ impl RootView {
         let prev = self.note_doc.to_markdown();
         let len_before = self.note_doc.blocks.len();
         if let Some(sp) = self.speaker_picker.take() {
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerPickerMenu);
             self.note_doc.cursor_block = sp.block_idx.min(self.note_doc.blocks.len().saturating_sub(1));
             let max_col = self.note_doc.blocks[self.note_doc.cursor_block]
                 .text
@@ -3564,6 +3586,10 @@ impl RootView {
             .map(|s| s.id);
         self.open_or_focus(TabTarget::Speakers, cx);
         if let Some(sp_id) = matched_id {
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            if self.last_speaker_clips_id != Some(sp_id) {
+                self.speaker_clips_scroll.set_offset(point(px(0.), px(0.)));
+            }
             self.open_speaker_clips_id = Some(sp_id);
             self.last_speaker_clips_id = Some(sp_id);
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
@@ -3597,7 +3623,7 @@ impl RootView {
         self.folder_picker_open = false;
         self.remove_overlay(OverlayKind::FolderPicker);
         self.slash_menu = None;
-        self.speaker_picker = None;
+        self.close_speaker_picker();
         self.close_menu(cx);
         self.focus_target = FocusTarget::Notes;
         if double_click {
@@ -4808,6 +4834,7 @@ impl RootView {
                             }
                             if self.open_speaker_clips_id == Some(fid) {
                                 self.open_speaker_clips_id = None;
+                                self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
                                 self.speaker_clips_popover_gen =
                                     self.speaker_clips_popover_gen.wrapping_add(1);
                             }
@@ -4946,6 +4973,7 @@ impl RootView {
             self.push_overlay(OverlayKind::AudioSettings, 0);
             self.start_transcript_popover_fade(cx);
         } else {
+            self.cancel_audio_settings_scroll();
             self.remove_overlay(OverlayKind::AudioSettings);
         }
         cx.notify();
@@ -4955,6 +4983,7 @@ impl RootView {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.audio_settings_open = false;
+            self.cancel_audio_settings_scroll();
             self.remove_overlay(OverlayKind::AudioSettings);
             self.refresh_model_readiness(cx);
             self.push_overlay(OverlayKind::ModelPicker, 0);
@@ -5004,6 +5033,7 @@ impl RootView {
         {
             self.audio_settings_open = false;
             self.model_picker_open = false;
+            self.cancel_audio_settings_scroll();
             self.remove_overlays_matching(|k| {
                 matches!(k, OverlayKind::AudioSettings | OverlayKind::ModelPicker)
             });
@@ -5149,6 +5179,7 @@ impl RootView {
             .set("audio.input_device", name.as_deref().unwrap_or(""));
         self.selected_input_device = name;
         self.audio_settings_open = false;
+        self.cancel_audio_settings_scroll();
         self.remove_overlay(OverlayKind::AudioSettings);
         cx.notify();
     }
@@ -5158,6 +5189,7 @@ impl RootView {
             .set("audio.output_device", name.as_deref().unwrap_or(""));
         self.selected_output_device = name;
         self.audio_settings_open = false;
+        self.cancel_audio_settings_scroll();
         self.remove_overlay(OverlayKind::AudioSettings);
         cx.notify();
     }
@@ -5194,6 +5226,7 @@ impl RootView {
             self.animate_fade("tr-diarize-exp", 1.0, cx);
             self.animate_fade("tr-diarize-menu-fade", 1.0, cx);
         } else {
+            self.cancel_scroll_animation(SmoothScrollId::DiarizeSpeakersList);
             self.diarize_count_editor_open = false;
             if self.focus_target == FocusTarget::DiarizeCount {
                 self.focus_target = FocusTarget::Notes;
@@ -5210,6 +5243,7 @@ impl RootView {
     pub fn close_diarize_menu(&mut self, cx: &mut Context<Self>) {
         if self.diarize_menu_open {
             self.diarize_menu_open = false;
+            self.cancel_scroll_animation(SmoothScrollId::DiarizeSpeakersList);
             self.diarize_count_editor_open = false;
             if self.focus_target == FocusTarget::DiarizeCount {
                 self.focus_target = FocusTarget::Notes;
@@ -6460,6 +6494,7 @@ impl RootView {
                             root.recording_partial = None;
                             root.audio_level = 0.0;
                             root.audio_settings_open = false;
+                            root.cancel_audio_settings_scroll();
                             root.remove_overlay(OverlayKind::AudioSettings);
                             root.animate_fade("rec-pill-exp", 0.0, cx);
                             // Keep error text visible if one occurred, otherwise clear status
@@ -6628,6 +6663,7 @@ impl RootView {
         }
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         }
@@ -6655,9 +6691,14 @@ impl RootView {
     pub fn toggle_speaker_clips_popover(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         } else {
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
+            if self.last_speaker_clips_id != Some(speaker_id) {
+                self.speaker_clips_scroll.set_offset(point(px(0.), px(0.)));
+            }
             self.open_speaker_clips_id = Some(speaker_id);
             self.last_speaker_clips_id = Some(speaker_id);
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
@@ -6671,6 +6712,7 @@ impl RootView {
     pub fn close_speaker_clips_popover(&mut self, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id.is_some() {
             self.open_speaker_clips_id = None;
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerClipsList);
             self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
             cx.notify();
@@ -7147,6 +7189,16 @@ impl RootView {
 
     pub fn cancel_smooth_scroll(&mut self, id: SmoothScrollId) {
         self.cancel_scroll_animation(id);
+    }
+
+    fn cancel_audio_settings_scroll(&mut self) {
+        self.cancel_scroll_animation(SmoothScrollId::AudioSettingsPopover);
+        self.cancel_scroll_animation(SmoothScrollId::RecordingSettingsModal);
+    }
+
+    fn close_speaker_picker(&mut self) {
+        self.speaker_picker = None;
+        self.cancel_scroll_animation(SmoothScrollId::SpeakerPickerMenu);
     }
 
     pub fn stop_autoscroll(&mut self, cx: &mut Context<Self>) {
@@ -8860,11 +8912,11 @@ impl RootView {
                 if let Some(sp) = self.speaker_picker.clone() {
                     let count = self.speakers.len();
                     if count == 0 {
-                        self.speaker_picker = None;
+                        self.close_speaker_picker();
                     } else {
                         match key {
                             "escape" => {
-                                self.speaker_picker = None;
+                                self.close_speaker_picker();
                                 cx.notify();
                                 return;
                             }
@@ -8901,10 +8953,10 @@ impl RootView {
                                     self.insert_speaker_chip(&name, cx);
                                     return;
                                 }
-                                self.speaker_picker = None;
+                                self.close_speaker_picker();
                             }
                             _ => {
-                                self.speaker_picker = None;
+                                self.close_speaker_picker();
                             }
                         }
                     }
@@ -9803,6 +9855,7 @@ impl RootView {
                             &self.diarize_count_draft,
                             self.focus_target == FocusTarget::DiarizeCount && self.caret_visible(),
                             &self.speakers,
+                            &self.diarize_speakers_scroll,
                             self.toolbar_tooltip_display.as_deref(),
                             self.toolbar_tooltip_progress,
                         )
@@ -9989,6 +10042,7 @@ impl RootView {
                                     el.child(render_recording_settings_modal(
                                         &t_copy,
                                         root.clone(),
+                                        &self.recording_settings_scroll,
                                         &self.audio_inputs,
                                         &self.audio_outputs,
                                         self.selected_input_device.as_deref(),
@@ -11297,6 +11351,7 @@ impl Render for RootView {
                 &t,
                 root.clone(),
                 &self.page_scroll,
+                &self.speaker_clips_scroll,
                 &self.speakers,
                 self.open_speaker_clips_id.or(self.last_speaker_clips_id),
                 self.fade("sp-clips-pop"),
@@ -11832,6 +11887,7 @@ impl Render for RootView {
                     self.hide_tab_bar,
                     self.close_to_tray,
                     &self.dictionary,
+                    &self.settings_dict_scroll,
                     &self.dict_term_input,
                     &self.dict_hint_input,
                     &self.dict_aliases_input,
@@ -14523,6 +14579,150 @@ mod tests {
                 root.smooth_scroll
                     .enqueue_mock_for_test(SmoothScrollId::Page, 2000.0, -80.0);
                 root.sync_active_meeting();
+                assert!(!root.smooth_scroll.has_active_tracks());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn overlay_scroll_handles_cancel_on_close_coexist_and_reset_on_speaker_switch() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                // Seed two speaker profiles for speaker clips & picker tests
+                let sp_a = root
+                    .store
+                    .create_speaker_with_icon("Alice", "user", 0, &[], 0);
+                let sp_b = root
+                    .store
+                    .create_speaker_with_icon("Bob", "user", 1, &[], 0);
+                root.speakers = root.store.speakers();
+
+                // 1) Coexisting overlays: #sp-clips-scroll-{sp_id} + #settings-dict-list
+                //    keep independent offsets and independent smooth-scroll tracks.
+                root.toggle_speaker_clips_popover(sp_a, cx);
+                assert_eq!(root.open_speaker_clips_id, Some(sp_a));
+                root.speaker_clips_scroll.set_offset(point(px(0.), px(-96.)));
+
+                root.toggle_settings(cx);
+                assert!(root.settings_modal_open);
+                root.settings_dict_scroll.set_offset(point(px(0.), px(-140.)));
+
+                assert!(root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerClipsList,
+                    800.0,
+                    -60.0
+                ));
+                // Second concurrent track reuses the already-scheduled frame loop (returns false).
+                assert!(!root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SettingsDictList,
+                    800.0,
+                    -60.0
+                ));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictList));
+
+                // Closing settings modal cancels SettingsDictList without disturbing SpeakerClipsList
+                root.close_settings(cx);
+                assert!(!root.settings_modal_open);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SettingsDictList));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
+                assert!((root.speaker_clips_scroll.offset().y.as_f32() - (-96.0)).abs() < 0.01);
+                assert!((root.settings_dict_scroll.offset().y.as_f32() - (-140.0)).abs() < 0.01);
+
+                // 2) Switching active speaker ID in #sp-clips-scroll-{sp_id} cancels animation
+                //    and resets scroll offset to 0.
+                root.toggle_speaker_clips_popover(sp_b, cx);
+                assert_eq!(root.open_speaker_clips_id, Some(sp_b));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
+                assert!(root.speaker_clips_scroll.offset().y.as_f32().abs() < 0.01);
+
+                // Closing speaker clips popover cancels active animation
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerClipsList,
+                    800.0,
+                    -60.0,
+                );
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
+                root.close_speaker_clips_popover(cx);
+                assert_eq!(root.open_speaker_clips_id, None);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerClipsList));
+
+                // 3) Audio settings / recording settings modal close paths cancel both handles
+                root.toggle_audio_settings(cx);
+                assert!(root.audio_settings_open);
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::AudioSettingsPopover,
+                    600.0,
+                    -60.0,
+                );
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::RecordingSettingsModal,
+                    600.0,
+                    -60.0,
+                );
+                root.toggle_audio_settings(cx);
+                assert!(!root.audio_settings_open);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::AudioSettingsPopover));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::RecordingSettingsModal));
+
+                root.toggle_audio_settings(cx);
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::RecordingSettingsModal,
+                    600.0,
+                    -60.0,
+                );
+                root.close_transcript_popovers(cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::RecordingSettingsModal));
+
+                // 4) Diarize speakers menu close cancels DiarizeSpeakersList
+                root.toggle_diarize_menu(cx);
+                assert!(root.diarize_menu_open);
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::DiarizeSpeakersList,
+                    600.0,
+                    -60.0,
+                );
+                root.close_diarize_menu(cx);
+                assert!(!root.diarize_menu_open);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::DiarizeSpeakersList));
+
+                // 5) Speaker picker menu dismissal cancels SpeakerPickerMenu
+                root.speaker_picker = Some(SpeakerPickerState {
+                    block_idx: 0,
+                    col: 0,
+                    selected: 0,
+                    scroll_handle: ScrollHandle::new(),
+                });
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerPickerMenu,
+                    600.0,
+                    -60.0,
+                );
+                root.insert_speaker_chip("Alice", cx);
+                assert!(root.speaker_picker.is_none());
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerPickerMenu));
+
+                root.speaker_picker = Some(SpeakerPickerState {
+                    block_idx: 0,
+                    col: 0,
+                    selected: 0,
+                    scroll_handle: ScrollHandle::new(),
+                });
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerPickerMenu,
+                    600.0,
+                    -60.0,
+                );
+                root.close_speaker_picker();
+                assert!(root.speaker_picker.is_none());
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerPickerMenu));
                 assert!(!root.smooth_scroll.has_active_tracks());
             })
             .unwrap();

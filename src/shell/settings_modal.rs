@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, WeakEntity, deferred, div, prelude::*, px, rgba, svg,
+    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, deferred, div, prelude::*, px,
+    rgba, svg,
 };
 
 use super::overlay_manager::SettingsModalControl;
 use super::render_dashed_divider;
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::icons::ICON_TRASH;
 use crate::persist::DictionaryEntry;
@@ -98,6 +100,7 @@ pub fn render_settings_modal(
     hide_tab_bar: bool,
     close_to_tray: bool,
     dictionary: &[DictionaryEntry],
+    dict_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
     dict_aliases: &TextFieldState,
@@ -174,6 +177,7 @@ pub fn render_settings_modal(
             t,
             root.clone(),
             dictionary,
+            dict_scroll,
             dict_term,
             dict_hint,
             dict_aliases,
@@ -1299,6 +1303,7 @@ fn render_dictionary_tab(
     t: &Theme,
     root: WeakEntity<RootView>,
     dictionary: &[DictionaryEntry],
+    dict_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
     dict_hint: &TextFieldState,
     dict_aliases: &TextFieldState,
@@ -1540,6 +1545,7 @@ fn render_dictionary_tab(
         .child(
             div()
                 .id("settings-dict-list")
+                .track_scroll(dict_scroll)
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
@@ -1548,10 +1554,16 @@ fn render_dictionary_tab(
                 .border_1()
                 .border_color(rgba(t.border_color))
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(if dictionary.is_empty() {
+                .child(
+                    smooth_scroll_wrapper(
+                        SmoothScrollId::SettingsDictList,
+                        dict_scroll.clone(),
+                        root.clone(),
+                    )
+                    .flex()
+                    .flex_col()
+                    .child(if dictionary.is_empty() {
                     div()
                         .p(rem(16.))
                         .flex()
@@ -1707,6 +1719,7 @@ fn render_dictionary_tab(
                     }
                     col.into_any_element()
                 }),
+                ),
         )
         .into_any_element()
 }

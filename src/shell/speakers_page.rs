@@ -40,6 +40,7 @@ pub fn render_speakers_page(
     t: &Theme,
     root: WeakEntity<RootView>,
     scroll_handle: &ScrollHandle,
+    clips_scroll: &ScrollHandle,
     speakers: &[SpeakerProfileRecord],
     popover_speaker_id: Option<i64>,
     popover_progress: f32,
@@ -377,6 +378,7 @@ pub fn render_speakers_page(
                                 render_speaker_row(
                                     &t_copy,
                                     root.clone(),
+                                    clips_scroll,
                                     sp,
                                     show_pop,
                                     popover_progress,
@@ -397,6 +399,7 @@ pub fn render_speakers_page(
 fn render_speaker_row(
     t: &Theme,
     root: WeakEntity<RootView>,
+    clips_scroll: &ScrollHandle,
     sp: &SpeakerProfileRecord,
     show_popover: bool,
     popover_progress: f32,
@@ -583,6 +586,7 @@ fn render_speaker_row(
                             el.child(render_voice_clips_popover(
                                 t,
                                 root.clone(),
+                                clips_scroll,
                                 sp,
                                 popover_progress,
                                 clips,
@@ -667,6 +671,7 @@ fn render_speaker_row(
 fn render_voice_clips_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
+    clips_scroll: &ScrollHandle,
     sp: &SpeakerProfileRecord,
     popover_progress: f32,
     clips: &[SpeakerSampleFile],
@@ -1016,37 +1021,45 @@ fn render_voice_clips_popover(
             .child(
                 div()
                     .id(format!("sp-clips-scroll-{sp_id}"))
+                    .track_scroll(clips_scroll)
                     .w_full()
                     .max_h(rem(220.))
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(rem(6.))
                     .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .when(clips.is_empty(), |el_empty| {
-                        el_empty.child(
-                            div()
-                                .py(rem(14.))
-                                .text_center()
-                                .font_family(FONT_UI)
-                                .text_size(rem(12.))
-                                .text_color(rgba(t_copy.text_muted))
-                                .child("No voice clips yet."),
-                        )
-                    })
-                    .children(clips.iter().enumerate().map(|(idx, clip)| {
-                        render_voice_clip_row(
-                            &t_copy,
+                    .child(
+                        smooth_scroll_wrapper(
+                            SmoothScrollId::SpeakerClipsList,
+                            clips_scroll.clone(),
                             root.clone(),
-                            sp_id,
-                            idx,
-                            clip,
-                            playing_clip,
-                            fades,
                         )
-                    })),
+                        .flex()
+                        .flex_col()
+                        .gap(rem(6.))
+                        .when(clips.is_empty(), |el_empty| {
+                            el_empty.child(
+                                div()
+                                    .py(rem(14.))
+                                    .text_center()
+                                    .font_family(FONT_UI)
+                                    .text_size(rem(12.))
+                                    .text_color(rgba(t_copy.text_muted))
+                                    .child("No voice clips yet."),
+                            )
+                        })
+                        .children(clips.iter().enumerate().map(|(idx, clip)| {
+                            render_voice_clip_row(
+                                &t_copy,
+                                root.clone(),
+                                sp_id,
+                                idx,
+                                clip,
+                                playing_clip,
+                                fades,
+                            )
+                        })),
+                    ),
             ),
     )
     .with_priority(900)

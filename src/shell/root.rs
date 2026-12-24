@@ -40,7 +40,9 @@ use super::note_editor::{
     find_first_note_search_match, has_speaker_chips, render_block_editor, render_enhanced_view,
     shape_text_line,
 };
-use super::pages::{CollectionKind, render_collection_page, render_models_page};
+use super::pages::{
+    CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
+};
 use super::settings_modal::{
     DictField, SettingsTab, UI_SCALE_STEPS, render_settings_modal,
 };
@@ -52,6 +54,7 @@ use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
 use super::text_field::TextFieldState;
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
+    TranscriptLayoutCache, TranscriptRowHeights, compute_sticky_timestamp_from_marks,
     render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
     render_transcript_jump_pill, render_transcript_page, render_transcript_selection_pill,
 };
@@ -553,8 +556,11 @@ pub struct RootView {
     /// `Some(-1)` = Jump to top, `Some(1)` = Jump to bottom, `None` = hidden.
     transcript_jump_dir: Option<i8>,
     transcript_jump_last_dir: i8,
-    transcript_ts_marks: Rc<RefCell<HashMap<usize, (f32, String, bool)>>>,
-    transcript_row_heights: Rc<RefCell<HashMap<i64, f32>>>,
+    transcript_layout_cache: RefCell<TranscriptLayoutCache>,
+    transcript_segments_gen: u64,
+    transcript_row_heights: Rc<RefCell<TranscriptRowHeights>>,
+    meetings_rev: u64,
+    collection_display_cache: RefCell<CollectionDisplayCache>,
     sticky_ts_last_idx: Cell<Option<usize>>,
     sticky_ts_display_y: Cell<f32>,
     sticky_ts_target_y: Cell<f32>,
@@ -879,8 +885,11 @@ impl RootView {
             transcript_last_scroll_y: 0.0,
             transcript_jump_dir: None,
             transcript_jump_last_dir: 1,
-            transcript_ts_marks: Rc::new(RefCell::new(HashMap::new())),
-            transcript_row_heights: Rc::new(RefCell::new(HashMap::new())),
+            transcript_layout_cache: RefCell::new(TranscriptLayoutCache::new()),
+            transcript_segments_gen: 0,
+            transcript_row_heights: Rc::new(RefCell::new(TranscriptRowHeights::new())),
+            meetings_rev: 0,
+            collection_display_cache: RefCell::new(CollectionDisplayCache::new()),
             sticky_ts_last_idx: Cell::new(None),
             sticky_ts_display_y: Cell::new(11.0),
             sticky_ts_target_y: Cell::new(11.0),
@@ -977,6 +986,11 @@ impl RootView {
     /// recomputes it from `meetings`, `standalone_events`, `spaces`, and `folders`.
     fn mark_home_events_dirty(&mut self) {
         self.home_events_dirty = true;
+        self.meetings_rev = self.meetings_rev.wrapping_add(1);
+    }
+
+    fn bump_transcript_segments_gen(&mut self) {
+        self.transcript_segments_gen = self.transcript_segments_gen.wrapping_add(1);
     }
 
     /// Decide whether a render frame should refresh `home_scheduled_cache`.
@@ -1038,9 +1052,9 @@ impl RootView {
                 self.clear_fades_with_prefix("tr-chk-");
                 self.selected_segments.clear();
                 self.segments = self.store.segments_for_meeting(mid);
+                self.bump_transcript_segments_gen();
                 self.refresh_enhanced_caches();
                 self.view_mode = NoteViewMode::MyNotes;
-                self.transcript_ts_marks.borrow_mut().clear();
                 self.transcript_row_heights.borrow_mut().clear();
                 self.sticky_ts_last_idx.set(None);
                 self.sticky_ts_display_y.set(11.0);
@@ -3355,6 +3369,7 @@ impl RootView {
                 }
                 if let Some(mid) = self.active_meeting_id {
                     self.segments = self.store.segments_for_meeting(mid);
+                    self.bump_transcript_segments_gen();
                 }
             }
             (None, CreateModalKind::Speaker) => {
@@ -4016,7 +4031,6 @@ impl RootView {
 
     fn set_view_mode(&mut self, mode: NoteViewMode, cx: &mut Context<Self>) {
         self.view_mode = mode;
-        self.transcript_ts_marks.borrow_mut().clear();
         self.sticky_ts_last_idx.set(None);
         self.sticky_ts_display_y.set(11.0);
         self.sticky_ts_target_y.set(11.0);
@@ -4998,6 +5012,7 @@ impl RootView {
         }
         if let Some(mid) = self.active_meeting_id {
             self.segments = self.store.segments_for_meeting(mid);
+            self.bump_transcript_segments_gen();
             self.transcript_row_heights.borrow_mut().clear();
         }
         self.clear_selected_segments(cx);
@@ -6486,13 +6501,18 @@ impl RootView {
                                         });
                                     }
                                     if root.active_meeting_id == Some(rec_mid) {
+                                        let mut updated_any = false;
                                         for seg in &mut root.segments {
                                             if seg.speaker_id.is_none()
                                                 && seg.speaker_label == name
                                             {
                                                 seg.speaker_id = Some(new_id);
                                                 seg.speaker_color = Some(color_idx);
+                                                updated_any = true;
                                             }
+                                        }
+                                        if updated_any {
+                                            root.bump_transcript_segments_gen();
                                         }
                                     }
                                 }
@@ -6568,6 +6588,7 @@ impl RootView {
                                             start_ms,
                                             text,
                                         });
+                                        root.bump_transcript_segments_gen();
                                         if root.view_mode == NoteViewMode::Transcript
                                             && was_at_bottom
                                         {
@@ -6719,6 +6740,7 @@ impl RootView {
                 }
                 if let Some(mid) = self.active_meeting_id {
                     self.segments = self.store.segments_for_meeting(mid);
+                    self.bump_transcript_segments_gen();
                 }
             }
         }
@@ -6742,6 +6764,7 @@ impl RootView {
             }
             if let Some(mid) = self.active_meeting_id {
                 self.segments = self.store.segments_for_meeting(mid);
+                self.bump_transcript_segments_gen();
             }
             cx.notify();
         }
@@ -6798,6 +6821,7 @@ impl RootView {
         }
         if let Some(mid) = self.active_meeting_id {
             self.segments = self.store.segments_for_meeting(mid);
+            self.bump_transcript_segments_gen();
             self.transcript_row_heights.borrow_mut().clear();
         }
         cx.notify();
@@ -10457,18 +10481,27 @@ impl RootView {
                     0.0
                 };
                 let _scroll_vp_top = self.meeting_scroll.bounds().origin.y.as_f32();
-                // Compute scroll-sticky timestamp using scroll-invariant content_y - live scroll_y (ZERO lag):
-                // Each timestamp's true Y relative to scroll viewport is `(content_y - scroll_y) / scale + 11.0`.
+                // Refresh transcript layout/search/timestamp cache once per frame before computing
+                // sticky timestamp and rendering the virtualized transcript page.
+                if self.view_mode == NoteViewMode::Transcript {
+                    self.transcript_layout_cache.borrow_mut().ensure_fresh(
+                        &self.segments,
+                        self.transcript_segments_gen,
+                        &self.transcript_search_query,
+                        self.note_col_width,
+                        &mut self.transcript_row_heights.borrow_mut(),
+                    );
+                }
+                // Compute scroll-sticky timestamp via O(log M) binary search over pre-sorted `ts_marks`
+                // stored in scale-independent rem units (ZERO lag, ZERO per-frame sorting/allocation):
+                // Each timestamp's true Y relative to scroll viewport is `(content_y_rem - scroll_y / scale) + 11.0`.
                 // When a timestamp scrolls past `pin_rest_rem` (11px), it sticks at 11px.
                 // When the next timestamp reaches 30px below it, it pushes the sticky timestamp smoothly upward.
                 let sticky_ts: Option<(usize, String, bool, f32)> =
                     if self.view_mode == NoteViewMode::Transcript && !self.transcript_scroll_pending
                     {
-                        compute_sticky_timestamp(
-                            &self.transcript_ts_marks.borrow(),
-                            scroll_y,
-                            scale,
-                        )
+                        let cache = self.transcript_layout_cache.borrow();
+                        compute_sticky_timestamp_from_marks(&cache.ts_marks, scroll_y, scale)
                     } else {
                         None
                     };
@@ -10587,40 +10620,42 @@ impl RootView {
                                             &self.fades,
                                             window,
                                         ),
-                                        NoteViewMode::Transcript => render_transcript_page(
-                                            t,
-                                            root.clone(),
-                                            &self.segments,
-                                            &self.speakers,
-                                            &self.selected_segments,
-                                            &self.fades,
-                                            is_recording,
-                                            if is_recording {
-                                                self.recording_active_channel
-                                            } else {
-                                                None
-                                            },
-                                            if is_recording {
-                                                self.recording_partial
-                                                    .as_ref()
-                                                    .map(|(ch, s)| (*ch, s.as_str()))
-                                            } else {
-                                                None
-                                            },
-                                            self.recording_anim_epoch.elapsed().as_secs_f32(),
-                                            self.recording_status.as_deref(),
-                                            &self.transcript_search_query,
-                                            self.live_bubble_size,
-                                            &self.live_bubble_target,
-                                            &self.meeting_scroll,
-                                            self.transcript_ts_marks.clone(),
-                                            self.transcript_row_heights.clone(),
-                                            self.note_col_width,
-                                            pinned_ts_idx,
-                                            self.transcript_scroll_pending,
-                                            self.diarize_enabled,
-                                            window,
-                                        ),
+                                        NoteViewMode::Transcript => {
+                                            let cache = self.transcript_layout_cache.borrow();
+                                            render_transcript_page(
+                                                t,
+                                                root.clone(),
+                                                &self.segments,
+                                                &self.speakers,
+                                                &self.selected_segments,
+                                                &self.fades,
+                                                is_recording,
+                                                if is_recording {
+                                                    self.recording_active_channel
+                                                } else {
+                                                    None
+                                                },
+                                                if is_recording {
+                                                    self.recording_partial
+                                                        .as_ref()
+                                                        .map(|(ch, s)| (*ch, s.as_str()))
+                                                } else {
+                                                    None
+                                                },
+                                                self.recording_anim_epoch.elapsed().as_secs_f32(),
+                                                self.recording_status.as_deref(),
+                                                &self.transcript_search_query,
+                                                self.live_bubble_size,
+                                                &self.live_bubble_target,
+                                                &self.meeting_scroll,
+                                                &cache,
+                                                self.transcript_row_heights.clone(),
+                                                pinned_ts_idx,
+                                                self.transcript_scroll_pending,
+                                                self.diarize_enabled,
+                                                window,
+                                            )
+                                        }
                                     }),
                                 ),
                             ),
@@ -10831,12 +10866,12 @@ impl RootView {
         let ids: Vec<i64> = self.selected_segments.iter().copied().collect();
         self.store.delete_segments(&ids);
         self.segments.retain(|s| !self.selected_segments.contains(&s.id));
+        self.bump_transcript_segments_gen();
         self.selected_segments.clear();
         self.clear_tr_sel_pill_hovers();
         self.clear_fades_with_prefix("tr-bub-");
         self.clear_fades_with_prefix("tr-gut-");
         self.clear_fades_with_prefix("tr-chk-");
-        self.transcript_ts_marks.borrow_mut().clear();
         self.transcript_row_heights.borrow_mut().clear();
         self.sticky_ts_last_idx.set(None);
         self.sticky_ts_display_y.set(11.0);
@@ -11467,6 +11502,7 @@ impl Render for RootView {
             }
         }
 
+        let ui_scale = (window.rem_size().as_f32() / 16.0).max(0.5);
         let main_content: AnyElement = match active_target {
             Some(TabTarget::Home) | None => {
                 let coming_up = render_home_coming_up(
@@ -11488,7 +11524,10 @@ impl Render for RootView {
                         folders: &self.folders,
                     },
                     &items,
+                    self.meetings_rev,
+                    &mut self.collection_display_cache.borrow_mut(),
                     &self.page_scroll,
+                    ui_scale,
                     0.0,
                     &self.fades,
                 )
@@ -11537,7 +11576,10 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Space(sp, folder_count),
                         &items,
+                        self.meetings_rev,
+                        &mut self.collection_display_cache.borrow_mut(),
                         &self.page_scroll,
+                        ui_scale,
                         icon_picker_progress,
                         &self.fades,
                     )
@@ -11552,7 +11594,10 @@ impl Render for RootView {
                             folders: &self.folders,
                         },
                         &items,
+                        self.meetings_rev,
+                        &mut self.collection_display_cache.borrow_mut(),
                         &self.page_scroll,
+                        ui_scale,
                         0.0,
                         &self.fades,
                     )
@@ -11576,7 +11621,10 @@ impl Render for RootView {
                         root.clone(),
                         CollectionKind::Folder(fl, space_name),
                         &items,
+                        self.meetings_rev,
+                        &mut self.collection_display_cache.borrow_mut(),
                         &self.page_scroll,
+                        ui_scale,
                         icon_picker_progress,
                         &self.fades,
                     )
@@ -11591,7 +11639,10 @@ impl Render for RootView {
                             folders: &self.folders,
                         },
                         &items,
+                        self.meetings_rev,
+                        &mut self.collection_display_cache.borrow_mut(),
                         &self.page_scroll,
+                        ui_scale,
                         0.0,
                         &self.fades,
                     )
@@ -11611,7 +11662,10 @@ impl Render for RootView {
                             folders: &self.folders,
                         },
                         &items,
+                        self.meetings_rev,
+                        &mut self.collection_display_cache.borrow_mut(),
                         &self.page_scroll,
+                        ui_scale,
                         0.0,
                         &self.fades,
                     )
@@ -12628,41 +12682,6 @@ fn apply_speaker_clips_snapshot(
         }
         Some(_) => false,
     }
-}
-
-/// Locates the active sticky transcript timestamp and its vertical pin offset in a single
-/// zero-allocation scan over `marks`, avoiding per-frame `Vec` allocation, cloning, and sorting.
-fn compute_sticky_timestamp(
-    marks: &HashMap<usize, (f32, String, bool)>,
-    scroll_y: f32,
-    scale: f32,
-) -> Option<(usize, String, bool, f32)> {
-    const PIN_REST_REM: f32 = 11.0;
-    const TS_PUSH_DIST: f32 = 30.0;
-
-    let mut active: Option<(usize, &str, bool)> = None;
-    let mut next_after: Option<(usize, f32)> = None;
-
-    for (&idx, (content_y, ts, mic)) in marks.iter() {
-        let ts_rel_y = (*content_y - scroll_y) / scale + PIN_REST_REM;
-        if ts_rel_y <= PIN_REST_REM {
-            if active.is_none_or(|(best_idx, _, _)| idx > best_idx) {
-                active = Some((idx, ts.as_str(), *mic));
-            }
-        } else if next_after.is_none_or(|(min_idx, _)| idx < min_idx) {
-            next_after = Some((idx, ts_rel_y));
-        }
-    }
-
-    active.map(|(idx, ts, mic)| {
-        let pin_y = match next_after {
-            Some((next_idx, next_ts_y)) if next_idx > idx => {
-                (next_ts_y - TS_PUSH_DIST).min(PIN_REST_REM)
-            }
-            _ => PIN_REST_REM,
-        };
-        (idx, ts.to_string(), mic, pin_y)
-    })
 }
 
 #[cfg(test)]
@@ -15128,11 +15147,28 @@ mod tests {
             })
         }
 
+        let to_sorted_marks = |marks: &HashMap<usize, (f32, String, bool)>, scale: f32| {
+            let mut v: Vec<crate::shell::transcript_card::TranscriptTsMark> = marks
+                .iter()
+                .map(|(&idx, (content_y_px, ts, mic))| {
+                    crate::shell::transcript_card::TranscriptTsMark {
+                        seg_idx: idx,
+                        content_y_rem: *content_y_px / scale,
+                        label: ts.clone(),
+                        is_mic: *mic,
+                    }
+                })
+                .collect();
+            v.sort_by_key(|m| m.seg_idx);
+            v
+        };
+
         // 1) Empty map
         let empty: HashMap<usize, (f32, String, bool)> = HashMap::new();
-        assert_eq!(compute_sticky_timestamp(&empty, 0.0, 1.0), None);
+        let empty_marks = to_sorted_marks(&empty, 1.0);
+        assert_eq!(compute_sticky_timestamp_from_marks(&empty_marks, 0.0, 1.0), None);
         assert_eq!(
-            compute_sticky_timestamp(&empty, 0.0, 1.0),
+            compute_sticky_timestamp_from_marks(&empty_marks, 0.0, 1.0),
             sorted_reference(&empty, 0.0, 1.0)
         );
 
@@ -15142,37 +15178,47 @@ mod tests {
         marks.insert(0, (40.0, "00:00".to_string(), true));
         marks.insert(8, (220.0, "01:30".to_string(), true));
         marks.insert(4, (120.0, "00:45".to_string(), false));
+        let sorted_marks_1x = to_sorted_marks(&marks, 1.0);
 
         // 2) All marks below pin_rest_rem (scroll_y = 0 -> first mark at 51.0 > 11.0)
-        assert_eq!(compute_sticky_timestamp(&marks, 0.0, 1.0), None);
+        assert_eq!(compute_sticky_timestamp_from_marks(&sorted_marks_1x, 0.0, 1.0), None);
         assert_eq!(
-            compute_sticky_timestamp(&marks, 0.0, 1.0),
+            compute_sticky_timestamp_from_marks(&sorted_marks_1x, 0.0, 1.0),
             sorted_reference(&marks, 0.0, 1.0)
         );
 
         // 3) Active mark with next mark far below (no push-out: pin_y == 11.0)
-        let res_rest = compute_sticky_timestamp(&marks, 140.0, 1.0);
+        let res_rest = compute_sticky_timestamp_from_marks(&sorted_marks_1x, 140.0, 1.0);
         assert_eq!(res_rest, Some((4, "00:45".to_string(), false, 11.0)));
         assert_eq!(res_rest, sorted_reference(&marks, 140.0, 1.0));
 
         // 4) Active mark being pushed upward by next mark (next_ts_y = (220 - 200)/1 + 11 = 31.0 -> pin_y = 1.0)
-        let res_push = compute_sticky_timestamp(&marks, 200.0, 1.0);
+        let res_push = compute_sticky_timestamp_from_marks(&sorted_marks_1x, 200.0, 1.0);
         assert_eq!(res_push, Some((4, "00:45".to_string(), false, 1.0)));
         assert_eq!(res_push, sorted_reference(&marks, 200.0, 1.0));
 
         // 5) Active mark is the final mark (no next timestamp -> pin_y == 11.0)
-        let res_last = compute_sticky_timestamp(&marks, 500.0, 1.0);
+        let res_last = compute_sticky_timestamp_from_marks(&sorted_marks_1x, 500.0, 1.0);
         assert_eq!(res_last, Some((12, "02:15".to_string(), false, 11.0)));
         assert_eq!(res_last, sorted_reference(&marks, 500.0, 1.0));
 
         // 6) Non-1.0 UI scale across a sweep of scroll offsets
         for scale in [0.75_f32, 1.0, 1.25, 1.5] {
+            let scaled_marks = to_sorted_marks(&marks, scale);
             for scroll_y in [0.0_f32, 39.5, 40.0, 110.0, 195.0, 219.0, 220.0, 345.0, 400.0] {
-                assert_eq!(
-                    compute_sticky_timestamp(&marks, scroll_y, scale),
-                    sorted_reference(&marks, scroll_y, scale),
-                    "mismatch at scroll_y={scroll_y}, scale={scale}"
-                );
+                let actual = compute_sticky_timestamp_from_marks(&scaled_marks, scroll_y, scale);
+                let expected = sorted_reference(&marks, scroll_y, scale);
+                match (actual, expected) {
+                    (None, None) => {}
+                    (Some((ai, al, am, ay)), Some((ei, el, em, ey))) => {
+                        assert_eq!((ai, al, am), (ei, el, em), "meta mismatch at scroll_y={scroll_y}, scale={scale}");
+                        assert!(
+                            (ay - ey).abs() < 1e-4,
+                            "pin_y mismatch at scroll_y={scroll_y}, scale={scale}: actual={ay}, expected={ey}"
+                        );
+                    }
+                    (a, e) => panic!("mismatch at scroll_y={scroll_y}, scale={scale}: actual={a:?}, expected={e:?}"),
+                }
             }
         }
     }

@@ -3,12 +3,17 @@
 //! - Folder: Granola-style left-aligned icon + serif title, description, [Notes] + [+ Add notes] bar, compact note list.
 //! - Space: centered icon + serif title + subtitle, [Notes] + [+ Add notes] bar, compact note list.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
 
-use chrono::{Datelike, Duration, Local, TimeZone};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use gpui::{
-    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, deferred, div, prelude::*, px,
-    rgba, svg,
+    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, canvas, deferred, div,
+    prelude::*, px, rgba, svg,
 };
 
 use super::root::RootView;
@@ -40,8 +45,7 @@ const EDIT_BADGE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width
 	<path fill="currentColor" d="m33.82 8.32l-5.9-5.9a2.07 2.07 0 0 0-2.92 0L21.72 5.7l8.83 8.83l3.28-3.28a2.07 2.07 0 0 0-.01-2.93" />
 </svg>"#;
 
-fn date_bucket_label(timestamp_secs: i64) -> String {
-    let today = Local::now().date_naive();
+fn date_bucket_label_for_today(timestamp_secs: i64, today: NaiveDate) -> String {
     let dt = Local
         .timestamp_opt(timestamp_secs, 0)
         .single()
@@ -63,12 +67,11 @@ fn date_bucket_label(timestamp_secs: i64) -> String {
     )
 }
 
-fn format_meeting_time(timestamp_secs: i64) -> String {
+fn format_meeting_time_for_today(timestamp_secs: i64, today: NaiveDate) -> String {
     let dt = Local
         .timestamp_opt(timestamp_secs, 0)
         .single()
         .unwrap_or_else(Local::now);
-    let today = Local::now().date_naive();
     if dt.date_naive() == today {
         dt.format("%-I:%M %p").to_string()
     } else {
@@ -201,26 +204,279 @@ pub(crate) fn resolve_home_note_badge(
         .or_else(|| space_badges.get(&meeting.space_id).copied())
 }
 
+const COLLECTION_ROW_GAP_REM: f32 = 2.0;
+const COLLECTION_GROUP_EXTRA_TOP_REM: f32 = 12.0;
+const COLLECTION_HEADER_HEIGHT_REM: f32 = 19.0;
+const COLLECTION_ROW_HEIGHT_WITH_SUBTITLE_REM: f32 = 44.0;
+const COLLECTION_ROW_HEIGHT_NO_SUBTITLE_REM: f32 = 40.0;
+const COLLECTION_OVERSCAN_REM: f32 = 450.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollectionCacheKey {
+    Home,
+    Space(i64),
+    Folder(i64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedMeetingDisplay {
+    pub fingerprint: u64,
+    pub date_bucket: String,
+    pub time_str: String,
+    pub subtitle: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CollectionRowKind {
+    BucketHeader {
+        label: String,
+        is_first_group: bool,
+    },
+    Meeting {
+        meeting_idx: usize,
+        meeting_id: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollectionRow {
+    pub kind: CollectionRowKind,
+    pub top_rem: f32,
+    pub height_rem: f32,
+}
+
+fn meeting_display_fingerprint(m: &MeetingRecord) -> u64 {
+    let mut h = DefaultHasher::new();
+    m.created_at.hash(&mut h);
+    m.speaker_names.hash(&mut h);
+    m.raw_notes.hash(&mut h);
+    m.enhanced_notes.hash(&mut h);
+    m.first_transcript_text.hash(&mut h);
+    h.finish()
+}
+
+pub struct CollectionDisplayCache {
+    cached_today: Option<NaiveDate>,
+    entries: HashMap<i64, CachedMeetingDisplay>,
+    last_collection_key: Option<CollectionCacheKey>,
+    last_meetings_rev: u64,
+    last_meeting_count: usize,
+    pub rows: Vec<CollectionRow>,
+    pub total_list_h: f32,
+    pub list_top_rem: Rc<Cell<f32>>,
+    #[cfg(test)]
+    pub layout_rebuilds: usize,
+    #[cfg(test)]
+    pub entry_recomputes: usize,
+}
+
+impl Default for CollectionDisplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CollectionDisplayCache {
+    pub fn new() -> Self {
+        Self {
+            cached_today: None,
+            entries: HashMap::new(),
+            last_collection_key: None,
+            last_meetings_rev: u64::MAX,
+            last_meeting_count: 0,
+            rows: Vec::new(),
+            total_list_h: 0.0,
+            list_top_rem: Rc::new(Cell::new(0.0)),
+            #[cfg(test)]
+            layout_rebuilds: 0,
+            #[cfg(test)]
+            entry_recomputes: 0,
+        }
+    }
+
+    pub fn ensure_fresh(
+        &mut self,
+        key: CollectionCacheKey,
+        meetings: &[&MeetingRecord],
+        meetings_rev: u64,
+        today: NaiveDate,
+    ) {
+        let day_changed = self.cached_today != Some(today);
+        if day_changed {
+            self.entries.clear();
+            self.cached_today = Some(today);
+        }
+
+        if !day_changed
+            && self.last_collection_key == Some(key)
+            && self.last_meetings_rev == meetings_rev
+            && self.last_meeting_count == meetings.len()
+        {
+            return;
+        }
+
+        if self.last_collection_key != Some(key) {
+            self.list_top_rem.set(0.0);
+        }
+
+        let rev_changed = day_changed || self.last_meetings_rev != meetings_rev;
+
+        // Refresh per-meeting derived display strings only for new or modified meetings.
+        for &m in meetings {
+            let needs_update = match self.entries.get(&m.id) {
+                None => true,
+                Some(existing) => {
+                    rev_changed && existing.fingerprint != meeting_display_fingerprint(m)
+                }
+            };
+            if needs_update {
+                let fp = meeting_display_fingerprint(m);
+                let display = CachedMeetingDisplay {
+                    fingerprint: fp,
+                    date_bucket: date_bucket_label_for_today(m.created_at, today),
+                    time_str: format_meeting_time_for_today(m.created_at, today),
+                    subtitle: note_row_subtitle(m),
+                };
+                self.entries.insert(m.id, display);
+                #[cfg(test)]
+                {
+                    self.entry_recomputes += 1;
+                }
+            }
+        }
+
+        // Prune stale deleted meeting IDs when viewing Home (full meeting set) if map grew large.
+        if key == CollectionCacheKey::Home && self.entries.len() > meetings.len().saturating_mul(2) + 64 {
+            let live_ids: std::collections::HashSet<i64> = meetings.iter().map(|m| m.id).collect();
+            self.entries.retain(|id, _| live_ids.contains(id));
+        }
+
+        // Flatten grouped bucket headers + meeting rows into cumulative rem offsets.
+        self.rows.clear();
+        let mut cum_y_rem = 0.0_f32;
+        let mut last_bucket: Option<&str> = None;
+        let mut group_count = 0usize;
+
+        for (meeting_idx, &m) in meetings.iter().enumerate() {
+            let entry = &self.entries[&m.id];
+            if last_bucket != Some(entry.date_bucket.as_str()) {
+                let is_first_group = group_count == 0;
+                let header_h = if is_first_group {
+                    COLLECTION_HEADER_HEIGHT_REM
+                } else {
+                    COLLECTION_HEADER_HEIGHT_REM + COLLECTION_GROUP_EXTRA_TOP_REM
+                };
+                self.rows.push(CollectionRow {
+                    kind: CollectionRowKind::BucketHeader {
+                        label: entry.date_bucket.clone(),
+                        is_first_group,
+                    },
+                    top_rem: cum_y_rem,
+                    height_rem: header_h,
+                });
+                cum_y_rem += header_h + COLLECTION_ROW_GAP_REM;
+                last_bucket = Some(entry.date_bucket.as_str());
+                group_count += 1;
+            }
+
+            let row_h = if entry.subtitle.is_empty() {
+                COLLECTION_ROW_HEIGHT_NO_SUBTITLE_REM
+            } else {
+                COLLECTION_ROW_HEIGHT_WITH_SUBTITLE_REM
+            };
+            self.rows.push(CollectionRow {
+                kind: CollectionRowKind::Meeting {
+                    meeting_idx,
+                    meeting_id: m.id,
+                },
+                top_rem: cum_y_rem,
+                height_rem: row_h,
+            });
+            cum_y_rem += row_h + COLLECTION_ROW_GAP_REM;
+        }
+
+        self.total_list_h = (cum_y_rem - COLLECTION_ROW_GAP_REM).max(0.0);
+        self.last_collection_key = Some(key);
+        self.last_meetings_rev = meetings_rev;
+        self.last_meeting_count = meetings.len();
+        #[cfg(test)]
+        {
+            self.layout_rebuilds += 1;
+        }
+    }
+
+    pub fn entry(&self, meeting_id: i64) -> Option<&CachedMeetingDisplay> {
+        self.entries.get(&meeting_id)
+    }
+}
+
+/// Computes `(vis_range, top_spacer_rem, bottom_spacer_rem)` for a virtualized collection list.
+pub fn visible_collection_range(
+    rows: &[CollectionRow],
+    total_list_h: f32,
+    scroll_y_rem: f32,
+    list_top_rem: f32,
+    vp_h_rem: f32,
+    overscan_rem: f32,
+) -> (Range<usize>, f32, f32) {
+    if rows.is_empty() {
+        return (0..0, 0.0, 0.0);
+    }
+    let list_scroll_y = (scroll_y_rem - list_top_rem).max(0.0);
+    let min_vis_y = (list_scroll_y - overscan_rem).max(0.0);
+    let max_vis_y = list_scroll_y + vp_h_rem + overscan_rem;
+
+    let vis_start = rows
+        .partition_point(|r| r.top_rem + r.height_rem < min_vis_y)
+        .min(rows.len());
+    let vis_end = rows
+        .partition_point(|r| r.top_rem <= max_vis_y)
+        .max(vis_start)
+        .min(rows.len());
+
+    let top_spacer_rem = if vis_start == 0 {
+        0.0
+    } else if vis_start < rows.len() {
+        (rows[vis_start].top_rem - COLLECTION_ROW_GAP_REM).max(0.0)
+    } else {
+        total_list_h
+    };
+    let bottom_spacer_rem = if vis_end < rows.len() {
+        let rendered_end_y = if vis_end > 0 {
+            rows[vis_end - 1].top_rem + rows[vis_end - 1].height_rem
+        } else {
+            0.0
+        };
+        (total_list_h - rendered_end_y - COLLECTION_ROW_GAP_REM).max(0.0)
+    } else {
+        0.0
+    };
+
+    (vis_start..vis_end, top_spacer_rem, bottom_spacer_rem)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_collection_page(
     t: &Theme,
     root: WeakEntity<RootView>,
     kind: CollectionKind<'_>,
     meetings: &[&MeetingRecord],
+    meetings_rev: u64,
+    cache: &mut CollectionDisplayCache,
     scroll_handle: &ScrollHandle,
+    scale: f32,
     icon_picker_progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
-
-    let mut groups: Vec<(String, Vec<&MeetingRecord>)> = Vec::new();
-    for &m in meetings {
-        let label = date_bucket_label(m.created_at);
-        if let Some(last) = groups.last_mut().filter(|(l, _)| *l == label) {
-            last.1.push(m);
-        } else {
-            groups.push((label, vec![m]));
-        }
-    }
+    let scale = scale.max(0.5);
+    let cache_key = match &kind {
+        CollectionKind::Home { .. } => CollectionCacheKey::Home,
+        CollectionKind::Space(sp, _) => CollectionCacheKey::Space(sp.id),
+        CollectionKind::Folder(fl, _) => CollectionCacheKey::Folder(fl.id),
+    };
+    let today = Local::now().date_naive();
+    cache.ensure_fresh(cache_key, meetings, meetings_rev, today);
 
     let mut inner = div()
         .w_full()
@@ -613,17 +869,52 @@ pub fn render_collection_page(
 
     let allow_row_delete = !is_home;
 
-    // Compact grouped notes list:
+    let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
+    let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
+    let list_top_rem = cache.list_top_rem.get();
+    let (vis_range, top_spacer_rem, bottom_spacer_rem) = visible_collection_range(
+        &cache.rows,
+        cache.total_list_h,
+        scroll_y_rem,
+        list_top_rem,
+        vp_h_rem,
+        COLLECTION_OVERSCAN_REM,
+    );
+
+    let list_top_cell = cache.list_top_rem.clone();
+    let scroll_for_measure = scroll_handle.clone();
+
+    // Compact grouped notes list (virtualized to visible rows + overscan):
     // - On Home: inset by 18px + inner 8px = 26px to align with "Upcoming" / "Notes" headers.
     // - On Folder/Space: bleed -8px on both sides so row px(8) aligns icons/dates flush with the header & New note button.
     let list = div()
+        .relative()
         .mt(rem(12.))
         .when(is_home, |el| el.w_full().px(rem(18.)))
         .when(!is_home, |el| el.mx(rem(-8.)))
         .flex()
         .flex_col()
-        .gap(rem(14.))
-        .when(groups.is_empty(), |el| {
+        .gap(rem(COLLECTION_ROW_GAP_REM))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let s = (window.rem_size().as_f32() / 16.0).max(0.5);
+                    let scroll_origin_y = scroll_for_measure.bounds().origin.y.as_f32();
+                    let scroll_offset_y = scroll_for_measure.offset().y.as_f32();
+                    let top_rem =
+                        ((bounds.origin.y.as_f32() - scroll_origin_y - scroll_offset_y) / s)
+                            .max(0.0);
+                    list_top_cell.set(top_rem);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(1.))
+            .h(px(1.)),
+        )
+        .when(cache.rows.is_empty(), |el| {
             el.child(
                 div()
                     .when(!is_home, |e| e.px(rem(8.)))
@@ -634,201 +925,215 @@ pub fn render_collection_page(
                     .child("No notes yet."),
             )
         })
-        .children(groups.into_iter().map(|(bucket, items)| {
-            div()
+        .when(top_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(top_spacer_rem)).flex_shrink_0())
+        })
+        .children(cache.rows[vis_range].iter().map(|row| match &row.kind {
+            CollectionRowKind::BucketHeader {
+                label,
+                is_first_group,
+            } => div()
                 .w_full()
-                .flex()
-                .flex_col()
-                .gap(rem(2.))
-                .child(
-                    div()
-                        .px(rem(8.))
-                        .pb(rem(3.))
-                        .font_family(FONT_UI)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(rem(12.))
-                        .text_color(rgba(t_copy.text_muted))
-                        .child(bucket),
-                )
-                .children(items.into_iter().map(|m| {
-                    let mid = m.id;
-                    let subtitle = note_row_subtitle(m);
-                    let time_str = format_meeting_time(m.created_at);
-                    let row_hov_key = format!("row-hov-{mid}");
-                    let row_del_key = format!("row-del-{mid}");
-                    let row_fade = if allow_row_delete {
-                        fades.get(&row_hov_key).copied().unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let del_fade = if allow_row_delete {
-                        fades.get(&row_del_key).copied().unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let note_badge: Option<(&'static [u8], u32)> = if is_home {
-                        resolve_home_note_badge(m, &folder_badges, &space_badges)
-                    } else {
-                        None
-                    };
+                .px(rem(8.))
+                .when(!*is_first_group, |el| {
+                    el.pt(rem(COLLECTION_GROUP_EXTRA_TOP_REM))
+                })
+                .pb(rem(3.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rem(12.))
+                .text_color(rgba(t_copy.text_muted))
+                .child(label.clone())
+                .into_any_element(),
+            CollectionRowKind::Meeting {
+                meeting_idx,
+                meeting_id,
+            } => {
+                let m = meetings[*meeting_idx];
+                let mid = *meeting_id;
+                let (subtitle, time_str) = cache
+                    .entry(mid)
+                    .map(|e| (e.subtitle.as_str(), e.time_str.as_str()))
+                    .unwrap_or(("", ""));
+                let row_hov_key = format!("row-hov-{mid}");
+                let row_del_key = format!("row-del-{mid}");
+                let row_fade = if allow_row_delete {
+                    fades.get(&row_hov_key).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let del_fade = if allow_row_delete {
+                    fades.get(&row_del_key).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let note_badge: Option<(&'static [u8], u32)> = if is_home {
+                    resolve_home_note_badge(m, &folder_badges, &space_badges)
+                } else {
+                    None
+                };
 
-                    div()
-                        .id(format!("meeting-row-{mid}"))
-                        .w_full()
-                        .px(rem(8.))
-                        .py(rem(5.))
-                        .rounded(rem(12.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(rem(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                        .when(allow_row_delete, |el| {
-                            let root = root.clone();
-                            let key = row_hov_key.clone();
-                            el.on_hover(move |hovered, _, cx| {
-                                let _ = root.update(cx, |r, cx| {
-                                    r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
-                                });
-                            })
+                div()
+                    .id(format!("meeting-row-{mid}"))
+                    .w_full()
+                    .px(rem(8.))
+                    .py(rem(5.))
+                    .rounded(rem(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .when(allow_row_delete, |el| {
+                        let root = root.clone();
+                        let key = row_hov_key.clone();
+                        el.on_hover(move |hovered, _, cx| {
+                            let _ = root.update(cx, |r, cx| {
+                                r.animate_fade(&key, if *hovered { 1.0 } else { 0.0 }, cx);
+                            });
                         })
-                        .on_mouse_down(MouseButton::Left, {
-                            let root = root.clone();
-                            move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| {
-                                    r.open_or_focus(TabTarget::Meeting(mid), cx)
-                                });
-                                cx.stop_propagation();
-                            }
-                        })
-                        .child(
-                            div()
-                                .w(rem(30.))
-                                .h(rem(30.))
-                                .rounded(rem(8.))
-                                .bg(rgba(t_copy.bg_sunken))
-                                .border_1()
-                                .border_color(rgba(t_copy.border_subtle))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(
-                                    svg()
-                                        .data(ICON_NOTE)
-                                        .w(rem(16.))
-                                        .h(rem(16.))
-                                        .text_color(rgba(t_copy.text_secondary)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .child(
+                    })
+                    .on_mouse_down(MouseButton::Left, {
+                        let root = root.clone();
+                        move |_, _, cx| {
+                            let _ = root.update(cx, |r, cx| {
+                                r.open_or_focus(TabTarget::Meeting(mid), cx)
+                            });
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        div()
+                            .w(rem(30.))
+                            .h(rem(30.))
+                            .rounded(rem(8.))
+                            .bg(rgba(t_copy.bg_sunken))
+                            .border_1()
+                            .border_color(rgba(t_copy.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .data(ICON_NOTE)
+                                    .w(rem(16.))
+                                    .h(rem(16.))
+                                    .text_color(rgba(t_copy.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rem(13.5))
+                                    .line_height(rem(18.))
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(m.title.clone()),
+                            )
+                            .when(!subtitle.is_empty(), |el| {
+                                el.child(
                                     div()
                                         .font_family(FONT_UI)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_size(rem(13.5))
-                                        .line_height(rem(18.))
-                                        .text_color(rgba(t_copy.text_primary))
-                                        .child(m.title.clone()),
+                                        .text_size(rem(12.))
+                                        .line_height(rem(16.))
+                                        .text_color(rgba(t_copy.text_muted))
+                                        .child(subtitle.to_string()),
                                 )
-                                .when(!subtitle.is_empty(), |el| {
-                                    el.child(
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .h(rem(26.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .opacity((1.0 - row_fade).clamp(0.0, 1.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rem(6.))
+                                    .when_some(note_badge, |el, (ic, col)| {
+                                        el.child(
+                                            svg()
+                                                .data(ic)
+                                                .w(rem(13.))
+                                                .h(rem(13.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(col)),
+                                        )
+                                    })
+                                    .child(
                                         div()
                                             .font_family(FONT_UI)
                                             .text_size(rem(12.))
-                                            .line_height(rem(16.))
                                             .text_color(rgba(t_copy.text_muted))
-                                            .child(subtitle),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .flex_shrink_0()
-                                .h(rem(26.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(
+                                            .child(time_str.to_string()),
+                                    ),
+                            )
+                            .when(allow_row_delete && row_fade > 0.01, |el| {
+                                let root_h = root.clone();
+                                let root_c = root.clone();
+                                let key = row_del_key.clone();
+                                let del_bg = with_alpha(t_copy.bg_active, del_fade);
+                                let del_fg =
+                                    lerp_rgb(t_copy.text_muted, t_copy.error, del_fade);
+                                el.child(
                                     div()
-                                        .opacity((1.0 - row_fade).clamp(0.0, 1.0))
+                                        .id(format!("meeting-row-del-{mid}"))
+                                        .absolute()
+                                        .right_0()
+                                        .w(rem(26.))
+                                        .h(rem(26.))
+                                        .rounded(rem(7.))
+                                        .bg(rgba(del_bg))
+                                        .opacity(row_fade.clamp(0.0, 1.0))
+                                        .cursor_pointer()
                                         .flex()
-                                        .flex_row()
                                         .items_center()
-                                        .gap(rem(6.))
-                                        .when_some(note_badge, |el, (ic, col)| {
-                                            el.child(
-                                                svg()
-                                                    .data(ic)
-                                                    .w(rem(13.))
-                                                    .h(rem(13.))
-                                                    .flex_shrink_0()
-                                                    .text_color(rgba(col)),
-                                            )
+                                        .justify_center()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_c.update(cx, |r, cx| {
+                                                r.open_delete_meeting_modal(mid, cx);
+                                            });
+                                            cx.stop_propagation();
                                         })
                                         .child(
-                                            div()
-                                                .font_family(FONT_UI)
-                                                .text_size(rem(12.))
-                                                .text_color(rgba(t_copy.text_muted))
-                                                .child(time_str),
+                                            svg()
+                                                .data(ICON_TRASH)
+                                                .w(rem(17.))
+                                                .h(rem(17.))
+                                                .text_color(rgba(del_fg)),
                                         ),
                                 )
-                                .when(allow_row_delete && row_fade > 0.01, |el| {
-                                    let root_h = root.clone();
-                                    let root_c = root.clone();
-                                    let key = row_del_key.clone();
-                                    let del_bg = with_alpha(t_copy.bg_active, del_fade);
-                                    let del_fg =
-                                        lerp_rgb(t_copy.text_muted, t_copy.error, del_fade);
-                                    el.child(
-                                        div()
-                                            .id(format!("meeting-row-del-{mid}"))
-                                            .absolute()
-                                            .right_0()
-                                            .w(rem(26.))
-                                            .h(rem(26.))
-                                            .rounded(rem(7.))
-                                            .bg(rgba(del_bg))
-                                            .opacity(row_fade.clamp(0.0, 1.0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_hover(move |hovered, _, cx| {
-                                                let _ = root_h.update(cx, |r, cx| {
-                                                    r.animate_fade(
-                                                        &key,
-                                                        if *hovered { 1.0 } else { 0.0 },
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                let _ = root_c.update(cx, |r, cx| {
-                                                    r.open_delete_meeting_modal(mid, cx);
-                                                });
-                                                cx.stop_propagation();
-                                            })
-                                            .child(
-                                                svg()
-                                                    .data(ICON_TRASH)
-                                                    .w(rem(17.))
-                                                    .h(rem(17.))
-                                                    .text_color(rgba(del_fg)),
-                                            ),
-                                    )
-                                }),
-                        )
-                }))
-        }));
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }))
+        .when(bottom_spacer_rem > 0.5, |el| {
+            el.child(div().w_full().h(rem(bottom_spacer_rem)).flex_shrink_0())
+        });
 
     let root_as = root.clone();
     let scroll_as = scroll_handle.clone();
@@ -1824,5 +2129,195 @@ mod tests {
             let actual = resolve_home_note_badge(m, &folder_badges, &space_badges);
             assert_eq!(actual, expected, "badge mismatch for meeting {}", m.id);
         }
+    }
+
+    fn sample_meeting(id: i64, created_at: i64, raw_notes: &str) -> MeetingRecord {
+        MeetingRecord {
+            id,
+            space_id: 1,
+            folder_id: None,
+            title: format!("Meeting {id}"),
+            created_at,
+            participants: String::new(),
+            participant_count: 1,
+            raw_notes: raw_notes.to_string(),
+            enhanced_notes: String::new(),
+            template_id: String::new(),
+            restricted_speaker_ids: Vec::new(),
+            expected_speakers: None,
+            speaker_names: Vec::new(),
+            first_transcript_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn collection_display_cache_warm_hits_and_selective_invalidation() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let today_ts = Local
+            .with_ymd_and_hms(2026, 6, 15, 10, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let yesterday_ts = Local
+            .with_ymd_and_hms(2026, 6, 14, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        let mut meetings = vec![
+            sample_meeting(1, today_ts, "- [ ] **Ship** virtualization"),
+            sample_meeting(2, today_ts - 600, ""),
+            sample_meeting(3, yesterday_ts, "# Standup notes"),
+        ];
+        let mut cache = CollectionDisplayCache::new();
+
+        // Cold build: computes 3 entries and 1 layout.
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, 1, today);
+        }
+        assert_eq!(cache.layout_rebuilds, 1);
+        assert_eq!(cache.entry_recomputes, 3);
+        assert_eq!(cache.entry(1).unwrap().date_bucket, "Today");
+        assert_eq!(cache.entry(1).unwrap().subtitle, "Ship virtualization");
+        assert_eq!(cache.entry(2).unwrap().subtitle, "");
+        assert_eq!(cache.entry(3).unwrap().date_bucket, "Yesterday");
+        assert_eq!(cache.entry(3).unwrap().subtitle, "Standup notes");
+        // 2 bucket headers ("Today", "Yesterday") + 3 meetings = 5 rows.
+        assert_eq!(cache.rows.len(), 5);
+
+        // Warm hit on repeated frames (hover/scroll): zero layout or entry recomputes.
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, 1, today);
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, 1, today);
+        }
+        assert_eq!(cache.layout_rebuilds, 1);
+        assert_eq!(cache.entry_recomputes, 3);
+
+        // Switching to a folder subset with unchanged meetings_rev reuses cached display entries.
+        {
+            let refs: Vec<&MeetingRecord> = vec![&meetings[0], &meetings[2]];
+            cache.ensure_fresh(CollectionCacheKey::Folder(42), &refs, 1, today);
+        }
+        assert_eq!(cache.layout_rebuilds, 2);
+        assert_eq!(cache.entry_recomputes, 3);
+
+        // Mutating 1 meeting and bumping meetings_rev recomputes ONLY the changed meeting.
+        meetings[1].raw_notes = "Updated agenda".to_string();
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, 2, today);
+        }
+        assert_eq!(cache.layout_rebuilds, 3);
+        assert_eq!(cache.entry_recomputes, 4);
+        assert_eq!(cache.entry(2).unwrap().subtitle, "Updated agenda");
+
+        // Midnight rollover invalidates date buckets and recomputes all visible entries.
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, 2, tomorrow);
+        }
+        assert_eq!(cache.layout_rebuilds, 4);
+        assert_eq!(cache.entry_recomputes, 7);
+        assert_eq!(cache.entry(1).unwrap().date_bucket, "Yesterday");
+    }
+
+    #[test]
+    fn collection_virtualization_bounds_and_spacers() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let base_ts = Local
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        // Empty list returns empty range and zero spacers.
+        let (empty_range, empty_top, empty_bottom) =
+            visible_collection_range(&[], 0.0, 0.0, 0.0, 700.0, 450.0);
+        assert_eq!(empty_range, 0..0);
+        assert_eq!(empty_top, 0.0);
+        assert_eq!(empty_bottom, 0.0);
+
+        // 1,000 meetings spanning multiple weeks.
+        let meetings: Vec<MeetingRecord> = (0..1000)
+            .map(|i| {
+                let day_offset = (i / 10) as i64 * 86_400;
+                sample_meeting(
+                    i as i64 + 1,
+                    base_ts - day_offset,
+                    if i % 3 == 0 { "" } else { "Note snippet" },
+                )
+            })
+            .collect();
+        let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+        let mut cache = CollectionDisplayCache::new();
+        cache.ensure_fresh(CollectionCacheKey::Home, &refs, 1, today);
+        assert!(cache.rows.len() > 1000);
+
+        // Top of page: starts at 0, only a small slice of the 1,000+ rows is materialized.
+        let (top_range, top_sp, bot_sp) =
+            visible_collection_range(&cache.rows, cache.total_list_h, 0.0, 220.0, 700.0, 450.0);
+        assert_eq!(top_range.start, 0);
+        assert!(top_range.len() < 60, "expected virtualized slice, got {}", top_range.len());
+        assert_eq!(top_sp, 0.0);
+        assert!(bot_sp > 0.0);
+
+        // Mid-list scroll accounting for a 220 rem Home header offset.
+        let mid_scroll = cache.total_list_h * 0.5 + 220.0;
+        let (mid_range, mid_top, mid_bot) = visible_collection_range(
+            &cache.rows,
+            cache.total_list_h,
+            mid_scroll,
+            220.0,
+            700.0,
+            450.0,
+        );
+        assert!(mid_range.start > 0);
+        assert!(mid_range.end < cache.rows.len());
+        assert!(mid_range.len() < 60, "expected virtualized slice, got {}", mid_range.len());
+        assert!(mid_top > 0.0);
+        assert!(mid_bot > 0.0);
+
+        // Spacer + rendered span invariant:
+        // top_spacer + gap + (last_end - first_top) + gap + bottom_spacer == total_list_h
+        let first_top = cache.rows[mid_range.start].top_rem;
+        let last_row = &cache.rows[mid_range.end - 1];
+        let rendered_span = (last_row.top_rem + last_row.height_rem) - first_top;
+        let reconstructed =
+            mid_top + COLLECTION_ROW_GAP_REM + rendered_span + COLLECTION_ROW_GAP_REM + mid_bot;
+        assert!(
+            (reconstructed - cache.total_list_h).abs() < 1e-2,
+            "reconstructed={reconstructed}, total={}",
+            cache.total_list_h
+        );
+
+        // Bottom of list: reaches last row with zero bottom spacer.
+        let (end_range, end_top, end_bot) = visible_collection_range(
+            &cache.rows,
+            cache.total_list_h,
+            cache.total_list_h + 220.0,
+            220.0,
+            700.0,
+            450.0,
+        );
+        assert_eq!(end_range.end, cache.rows.len());
+        assert!(end_top > 0.0);
+        assert_eq!(end_bot, 0.0);
+
+        // Scroll far beyond total_list_h (e.g. stale offset after deletion) never panics.
+        let (past_range, past_top, past_bot) = visible_collection_range(
+            &cache.rows,
+            cache.total_list_h,
+            cache.total_list_h + 10_000.0,
+            0.0,
+            700.0,
+            450.0,
+        );
+        assert_eq!(past_range.start, cache.rows.len());
+        assert_eq!(past_range.end, cache.rows.len());
+        assert_eq!(past_top, cache.total_list_h);
+        assert_eq!(past_bot, 0.0);
     }
 }

@@ -214,7 +214,7 @@ pub struct RootView {
     // Peeklet-identical 530ms blinking cursor state
     caret_blink_epoch: Instant,
     last_caret_visible: bool,
-    blink_started: bool,
+    blink_task: Option<gpui::Task<()>>,
     segments: Vec<TranscriptSegment>,
     selected_segments: HashSet<i64>,
     transcript_expanded: bool,
@@ -228,6 +228,7 @@ pub struct RootView {
     recording_meeting_id: Option<i64>,
     sticky_pill_meeting_id: Option<i64>,
     recording_session: Option<RecordingSession>,
+    recording_poll_task: Option<gpui::Task<()>>,
     recording_status: Option<String>,
     recording_active_channel: Option<SpeakerChannel>,
     recording_partial: Option<(SpeakerChannel, String)>,
@@ -315,6 +316,7 @@ pub struct RootView {
     open_speaker_clips_id: Option<i64>,
     last_speaker_clips_id: Option<i64>,
     sample_player: Option<SamplePlayer>,
+    sample_poll_task: Option<gpui::Task<()>>,
     editing_speaker_id: Option<i64>,
     editing_speaker_name: String,
     enroll_session: Option<VoiceEnrollSession>,
@@ -510,7 +512,7 @@ impl RootView {
             focus_target: FocusTarget::Notes,
             caret_blink_epoch: Instant::now(),
             last_caret_visible: true,
-            blink_started: false,
+            blink_task: None,
             segments: Vec::new(),
             selected_segments: HashSet::new(),
             transcript_expanded: false,
@@ -523,6 +525,7 @@ impl RootView {
             recording_meeting_id: None,
             sticky_pill_meeting_id: None,
             recording_session: None,
+            recording_poll_task: None,
             recording_status: None,
             recording_active_channel: None,
             recording_partial: None,
@@ -575,6 +578,7 @@ impl RootView {
             open_speaker_clips_id: None,
             last_speaker_clips_id: None,
             sample_player: None,
+            sample_poll_task: None,
             editing_speaker_id: None,
             editing_speaker_name: String::new(),
             enroll_session: None,
@@ -2872,31 +2876,84 @@ impl RootView {
         self.last_caret_visible = true;
     }
 
-    fn ensure_blink_loop(&mut self, cx: &mut Context<Self>) {
-        if self.blink_started {
+    fn next_caret_blink_delay(&self) -> Duration {
+        const PERIOD_MS: u128 = 530;
+        let elapsed_ms = self.caret_blink_epoch.elapsed().as_millis();
+        let rem_ms = PERIOD_MS - (elapsed_ms % PERIOD_MS);
+        Duration::from_millis(rem_ms.max(1) as u64)
+    }
+
+    fn has_active_caret(&self, window: &Window) -> bool {
+        self.has_active_caret_for_focus(window.is_window_active(), self.focus.is_focused(window))
+    }
+
+    fn has_active_caret_for_focus(&self, window_active: bool, root_focused: bool) -> bool {
+        if !window_active || !root_focused {
+            return false;
+        }
+        if let Some(modal) = self.create_modal.as_ref() {
+            return !modal.closing
+                && (modal.focused_field == CreateModalField::Name
+                    || (modal.focused_field == CreateModalField::Description
+                        && modal.kind != CreateModalKind::Speaker));
+        }
+        if let Some(modal) = self.speaker_merge_modal.as_ref() {
+            return !modal.closing && matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
+        }
+        if self.settings_modal_open {
+            return self.settings_tab == SettingsTab::Dictionary;
+        }
+        if self.delete_modal.is_some() || self.event_modal.is_some() {
+            return false;
+        }
+        if !matches!(self.current_target(), Some(TabTarget::Meeting(_)))
+            || self.active_meeting_id.is_none()
+        {
+            return false;
+        }
+        match self.focus_target {
+            FocusTarget::Title => self.title_selection_range().is_none(),
+            FocusTarget::Notes => self.view_mode == NoteViewMode::MyNotes,
+            FocusTarget::TranscriptSearch => self.transcript_search_open,
+            FocusTarget::SpeakerName => false,
+        }
+    }
+
+    fn sync_blink_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.has_active_caret(window) {
+            self.blink_task = None;
             return;
         }
-        self.blink_started = true;
-        cx.spawn(async move |this, cx| {
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.last_caret_visible = self.caret_visible();
+        let initial_delay = self.next_caret_blink_delay();
+        self.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut delay = initial_delay;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let alive = this
-                    .update(cx, |root, cx| {
+                cx.background_executor().timer(delay).await;
+                let next_delay = this
+                    .update_in(cx, |root, window, cx| {
+                        if !root.has_active_caret(window) {
+                            root.blink_task = None;
+                            return None;
+                        }
                         let vis = root.caret_visible();
                         if vis != root.last_caret_visible {
                             root.last_caret_visible = vis;
                             cx.notify();
                         }
+                        Some(root.next_caret_blink_delay())
                     })
-                    .is_ok();
-                if !alive {
+                    .ok()
+                    .flatten();
+                let Some(next) = next_delay else {
                     break;
-                }
+                };
+                delay = next;
             }
-        })
-        .detach();
+        }));
     }
 
     fn sync_view_tab_expands(&mut self, cx: &mut Context<Self>) {
@@ -3927,6 +3984,7 @@ impl RootView {
             if let Some(session) = self.recording_session.take() {
                 session.stop();
             }
+            self.recording_poll_task = None;
             self.recording_meeting_id = None;
             self.recording_active_channel = None;
             self.recording_partial = None;
@@ -4731,6 +4789,7 @@ impl RootView {
         // Sequential memory lifecycle: stop & unload Parakeet before loading Qwen3
         if let Some(rec) = self.recording_session.take() {
             rec.stop();
+            self.recording_poll_task = None;
             self.recording_meeting_id = None;
             self.audio_level = 0.0;
         }
@@ -4908,6 +4967,11 @@ impl RootView {
         if let Some(session) = self.recording_session.take() {
             session.stop();
         }
+        self.recording_poll_task = None;
+        self.recording_meeting_id = None;
+        self.recording_active_channel = None;
+        self.recording_partial = None;
+        self.audio_level = 0.0;
 
         // Resolve active ASR model (fall back to Parakeet v3 if an unimplemented placeholder is selected)
         let active_asr_id = if models::is_asr_model_id(&self.selected_asr) {
@@ -4981,8 +5045,12 @@ impl RootView {
         self.animate_fade("rec-pill-exp", 1.0, cx);
         cx.notify();
 
+        self.start_recording_poll_loop(cx);
+    }
+
+    fn start_recording_poll_loop(&mut self, cx: &mut Context<Self>) {
         // Poll live audio levels & transcription events at ~15 FPS (low CPU, smooth animations)
-        cx.spawn(async move |this, cx| {
+        self.recording_poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(65))
@@ -4990,6 +5058,7 @@ impl RootView {
                 let keep_going = this
                     .update(cx, |root, cx| {
                         let Some(session) = root.recording_session.as_ref() else {
+                            root.recording_poll_task = None;
                             root.recording_meeting_id = None;
                             root.recording_active_channel = None;
                             root.recording_partial = None;
@@ -5194,6 +5263,7 @@ impl RootView {
 
                         if stopped {
                             root.recording_session = None;
+                            root.recording_poll_task = None;
                             root.recording_meeting_id = None;
                             root.recording_active_channel = None;
                             root.recording_partial = None;
@@ -5226,8 +5296,7 @@ impl RootView {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub fn toggle_diarization_enabled(&mut self, cx: &mut Context<Self>) {
@@ -5405,6 +5474,7 @@ impl RootView {
         if let Some(prev) = self.sample_player.take() {
             prev.stop();
         }
+        self.sample_poll_task = None;
         if same {
             cx.notify();
             return;
@@ -5412,34 +5482,38 @@ impl RootView {
         if let Some(player) = SamplePlayer::play(path) {
             self.sample_player = Some(player);
             cx.notify();
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(30))
-                        .await;
-                    let keep = this
-                        .update(cx, |root, cx| {
-                            if root
-                                .sample_player
-                                .as_ref()
-                                .is_none_or(|p| p.is_finished())
-                            {
-                                root.sample_player = None;
-                                cx.notify();
-                                false
-                            } else {
-                                cx.notify();
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            self.start_sample_poll_loop(cx);
         }
+    }
+
+    fn start_sample_poll_loop(&mut self, cx: &mut Context<Self>) {
+        self.sample_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let keep = this
+                    .update(cx, |root, cx| {
+                        if root
+                            .sample_player
+                            .as_ref()
+                            .is_none_or(|p| p.is_finished())
+                        {
+                            root.sample_player = None;
+                            root.sample_poll_task = None;
+                            cx.notify();
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn delete_speaker_sample(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -5451,6 +5525,7 @@ impl RootView {
             if let Some(prev) = self.sample_player.take() {
                 prev.stop();
             }
+            self.sample_poll_task = None;
         }
         let speaker_id = path
             .parent()
@@ -8473,7 +8548,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_blink_loop(cx);
+        self.sync_blink_loop(window, cx);
         let t = *theme::active(cx);
         let root = cx.entity().downgrade();
         let active_target = self.current_target();
@@ -10006,6 +10081,567 @@ mod cache_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_speaker_merge_modal(target: SpeakerMergeTarget) -> SpeakerMergeModalState {
+        SpeakerMergeModalState {
+            selected_desktop_ids: vec![1],
+            skipped_mic_count: 0,
+            groups: Vec::new(),
+            target,
+            scope: SpeakerMergeScope::SelectedOnly,
+            new_speaker_name: TextFieldState::default(),
+            new_speaker_color_idx: 0,
+            list_scroll: ScrollHandle::new(),
+            progress: 1.0,
+            closing: false,
+        }
+    }
+
+    #[test]
+    fn has_active_caret_gates_sidebar_modals_and_focus_targets() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, _cx| {
+                let mid = root.meetings[0].id;
+                root.tabs = vec![NoteTab {
+                    meeting_id: mid,
+                    title: "Test meeting".into(),
+                    pinned: false,
+                }];
+                root.active_tab = 0;
+                root.active_page = None;
+                root.active_meeting_id = Some(mid);
+                root.view_mode = NoteViewMode::MyNotes;
+                root.focus_target = FocusTarget::Notes;
+
+                // Window inactive or root unfocused -> never active
+                assert!(!root.has_active_caret_for_focus(false, true));
+                assert!(!root.has_active_caret_for_focus(true, false));
+                assert!(!root.has_active_caret_for_focus(false, false));
+
+                // Meeting tab + FocusTarget states
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                root.view_mode = NoteViewMode::Enhanced;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.view_mode = NoteViewMode::Transcript;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.view_mode = NoteViewMode::MyNotes;
+
+                root.focus_target = FocusTarget::Title;
+                root.title_anchor = None;
+                root.title_cursor = 0;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.title_anchor = Some(0);
+                root.title_cursor = 4;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.title_anchor = None;
+
+                root.focus_target = FocusTarget::TranscriptSearch;
+                root.transcript_search_open = false;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.transcript_search_open = true;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.transcript_search_open = false;
+
+                root.focus_target = FocusTarget::SpeakerName;
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                // Sidebar pages disable caret even if focus_target is Notes
+                root.focus_target = FocusTarget::Notes;
+                for page in [
+                    TabTarget::Home,
+                    TabTarget::Models,
+                    TabTarget::Speakers,
+                    TabTarget::Space(1),
+                    TabTarget::Folder(1),
+                ] {
+                    root.active_page = Some(page);
+                    assert!(
+                        !root.has_active_caret_for_focus(true, true),
+                        "expected no caret on sidebar page {page:?}"
+                    );
+                }
+
+                // Back to meeting tab for modal precedence checks
+                root.active_page = None;
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                // create_modal
+                let mut space_modal = CreateModalState::new_space();
+                space_modal.focused_field = CreateModalField::Name;
+                root.create_modal = Some(space_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                space_modal.focused_field = CreateModalField::Description;
+                root.create_modal = Some(space_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                space_modal.closing = true;
+                root.create_modal = Some(space_modal);
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                let mut speaker_modal = CreateModalState::new_speaker(0);
+                speaker_modal.focused_field = CreateModalField::Name;
+                root.create_modal = Some(speaker_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                speaker_modal.focused_field = CreateModalField::Description;
+                root.create_modal = Some(speaker_modal);
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.create_modal = None;
+
+                // speaker_merge_modal
+                root.speaker_merge_modal =
+                    Some(test_speaker_merge_modal(SpeakerMergeTarget::NewSpeaker));
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                root.speaker_merge_modal =
+                    Some(test_speaker_merge_modal(SpeakerMergeTarget::Unknown));
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                let mut closing_merge = test_speaker_merge_modal(SpeakerMergeTarget::NewSpeaker);
+                closing_merge.closing = true;
+                root.speaker_merge_modal = Some(closing_merge);
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.speaker_merge_modal = None;
+
+                // settings_modal_open
+                root.settings_modal_open = true;
+                root.settings_tab = SettingsTab::Appearance;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.settings_tab = SettingsTab::Dictionary;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.settings_modal_open = false;
+
+                // delete_modal occludes background editor
+                root.delete_modal = Some(DeleteConfirmModalState::new(mid, "Test".into()));
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.delete_modal = None;
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn next_caret_blink_delay_respects_reset_caret_blink() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, _cx| {
+                root.caret_blink_epoch = Instant::now() - Duration::from_millis(400);
+                let delay = root.next_caret_blink_delay();
+                assert!(
+                    delay <= Duration::from_millis(140) && delay >= Duration::from_millis(1),
+                    "expected remaining delay near 130ms, got {delay:?}"
+                );
+
+                // Rapid typing resets the epoch so the caret stays visible and does not toggle early.
+                root.reset_caret_blink();
+                assert!(root.caret_visible());
+                assert!(root.last_caret_visible);
+                let after_reset = root.next_caret_blink_delay();
+                assert!(
+                    after_reset >= Duration::from_millis(500)
+                        && after_reset <= Duration::from_millis(530),
+                    "expected delay reset near 530ms, got {after_reset:?}"
+                );
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn recording_poll_task_replaces_prior_loop_on_switch_and_cleans_up_on_stop() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            let meeting_id = view.read(cx).meetings[0].id;
+            let other_meeting_id = view.update(cx, |root, _| {
+                let sid = root.spaces[0].id;
+                let id2 = root
+                    .store
+                    .create_meeting(sid, None, "Second meeting", 0, "Me", 1, "", "");
+                root.meetings = root.store.meetings();
+                root.active_meeting_id = Some(meeting_id);
+                id2
+            });
+
+            // Simulate 5 consecutive recording switches; each replaces recording_poll_task.
+            for _ in 0..5 {
+                view.update(cx, |root, cx| {
+                    let session = RecordingSession::new_for_test(meeting_id);
+                    session.set_level_for_test(SpeakerChannel::Mic, 0.5);
+                    root.recording_meeting_id = Some(meeting_id);
+                    root.recording_session = Some(session);
+                    root.start_recording_poll_loop(cx);
+                    assert!(root.recording_poll_task.is_some());
+                });
+            }
+
+            let view_async = view.clone();
+            let notify_check = notify_count.clone();
+            cx.spawn(async move |cx| {
+                // Reset count after setup and measure 450ms (~6-7 ticks for 1 loop vs ~34 for 5 loops)
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let ticks = notify_check.load(Ordering::SeqCst);
+                assert!(
+                    (3..=11).contains(&ticks),
+                    "expected single 65ms recording poll loop (3..=11 ticks in 450ms), got {ticks}"
+                );
+
+                // Stopping the active meeting keeps recording_poll_task alive until TranscriptEvent::Stopped.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        root.toggle_recording(cx);
+                        assert!(
+                            root.recording_poll_task.is_some(),
+                            "stopping active recording must keep poll task alive to flush final segments"
+                        );
+                        let session = root.recording_session.as_ref().expect("session still present");
+                        assert!(session.is_stopped_for_test());
+                        session.push_event_for_test(TranscriptEvent::Segment {
+                            channel: SpeakerChannel::Mic,
+                            speaker_id: None,
+                            speaker_label: Some("Me".into()),
+                            speaker_color: None,
+                            start_ms: 1000,
+                            text: "Final flushed segment".into(),
+                        });
+                        session.push_event_for_test(TranscriptEvent::Stopped);
+                    });
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+
+                cx.update(|cx| {
+                    let root = view_async.read(cx);
+                    assert!(root.recording_session.is_none());
+                    assert!(root.recording_poll_task.is_none());
+                    assert!(root.recording_meeting_id.is_none());
+                    assert!(
+                        root.segments
+                            .iter()
+                            .any(|s| s.text == "Final flushed segment"),
+                        "final segment should flush before poll loop exits"
+                    );
+                });
+
+                // Switching to another meeting whose ASR model is not downloaded must clear prior task & meeting_id.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        let session = RecordingSession::new_for_test(meeting_id);
+                        root.recording_meeting_id = Some(meeting_id);
+                        root.recording_session = Some(session);
+                        root.start_recording_poll_loop(cx);
+                        root.active_meeting_id = Some(other_meeting_id);
+                        root.selected_asr = "nonexistent-test-asr-model".to_string();
+                        // Prevent triggering a real download in test by setting a dummy download handle
+                        root.model_download = Some(Arc::new(Mutex::new(DownloadProgress {
+                            model_id: "nonexistent-test-asr-model".to_string(),
+                            current_file: String::new(),
+                            bytes_downloaded: 0,
+                            total_bytes: 100,
+                            done: false,
+                            error: None,
+                        })));
+                        root.toggle_recording(cx);
+                        assert!(root.recording_session.is_none());
+                        assert!(root.recording_poll_task.is_none());
+                        assert!(root.recording_meeting_id.is_none());
+                    });
+                });
+
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn sample_poll_task_replaces_prior_loop_on_switch_and_cleans_up() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            // Simulate 5 consecutive speaker sample switches; each replaces sample_poll_task.
+            for i in 0..5 {
+                view.update(cx, |root, cx| {
+                    if let Some(prev) = root.sample_player.take() {
+                        prev.stop();
+                    }
+                    root.sample_poll_task = None;
+                    root.sample_player = Some(SamplePlayer::new_for_test(PathBuf::from(format!(
+                        "/tmp/nonexistent-sample-{i}.wav"
+                    ))));
+                    root.start_sample_poll_loop(cx);
+                    assert!(root.sample_poll_task.is_some());
+                });
+            }
+
+            let view_async = view.clone();
+            let notify_check = notify_count.clone();
+            cx.spawn(async move |cx| {
+                // Measure 330ms (~11 ticks for 1 loop at 30ms vs ~55 for 5 loops)
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(330))
+                    .await;
+                let ticks = notify_check.load(Ordering::SeqCst);
+                assert!(
+                    (6..=17).contains(&ticks),
+                    "expected single 30ms sample poll loop (6..=17 ticks in 330ms), got {ticks}"
+                );
+
+                // Finishing playback clears both sample_player and sample_poll_task.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, _| {
+                        root.sample_player
+                            .as_ref()
+                            .expect("sample player active")
+                            .mark_finished_for_test();
+                    });
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+
+                cx.update(|cx| {
+                    let root = view_async.read(cx);
+                    assert!(root.sample_player.is_none());
+                    assert!(root.sample_poll_task.is_none());
+                });
+
+                // Deleting the currently playing sample clears both sample_player and sample_poll_task.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        let path = PathBuf::from("/tmp/nonexistent-delete-sample.wav");
+                        root.sample_player = Some(SamplePlayer::new_for_test(path.clone()));
+                        root.start_sample_poll_loop(cx);
+                        assert!(root.sample_poll_task.is_some());
+                        root.delete_speaker_sample(path, cx);
+                        assert!(root.sample_player.is_none());
+                        assert!(root.sample_poll_task.is_none());
+                    });
+                });
+
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn idle_root_view_emits_zero_notify_wakeups() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            view.update(cx, |root, _| {
+                root.active_page = Some(TabTarget::Home);
+                assert!(root.blink_task.is_none());
+            });
+
+            let notify_check = notify_count.clone();
+            let view_async = view.clone();
+            cx.spawn(async move |cx| {
+                // Wait for the one-time startup model readiness probe to finish before measuring idle wakeups.
+                for _ in 0..100 {
+                    let loaded = cx.update(|cx| view_async.read(cx).model_readiness_loaded);
+                    if loaded {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+                assert!(
+                    cx.update(|cx| view_async.read(cx).model_readiness_loaded),
+                    "startup model readiness probe should complete"
+                );
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                assert_eq!(
+                    notify_check.load(Ordering::SeqCst),
+                    0,
+                    "idle RootView must emit zero cx.notify() wakeups"
+                );
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    #[ignore = "10-second measurement benchmark; run with --ignored --nocapture"]
+    fn measure_ten_second_notify_counts() {
+        // 1) Idle over 10 seconds
+        let idle_notifies = Arc::new(AtomicUsize::new(0));
+        let idle_out = idle_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = idle_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            view.update(cx, |root, _| {
+                root.active_page = Some(TabTarget::Home);
+            });
+            let reset_count = idle_out.clone();
+            let view_async = view.clone();
+            cx.spawn(async move |cx| {
+                for _ in 0..100 {
+                    let loaded = cx.update(|cx| view_async.read(cx).model_readiness_loaded);
+                    if loaded {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let idle_total = idle_notifies.load(Ordering::SeqCst);
+
+        // 2) After 5 consecutive recording switches over 10 seconds
+        let rec_notifies = Arc::new(AtomicUsize::new(0));
+        let rec_out = rec_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = rec_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            let mid = view.read(cx).meetings[0].id;
+            for _ in 0..5 {
+                view.update(cx, |root, cx| {
+                    let session = RecordingSession::new_for_test(mid);
+                    session.set_level_for_test(SpeakerChannel::Mic, 0.5);
+                    root.recording_meeting_id = Some(mid);
+                    root.recording_session = Some(session);
+                    root.start_recording_poll_loop(cx);
+                });
+            }
+            let reset_count = rec_out.clone();
+            let _keep_alive = view.clone();
+            cx.spawn(async move |cx| {
+                let _keep = _keep_alive;
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let rec_total = rec_notifies.load(Ordering::SeqCst);
+
+        // 3) After 5 consecutive speaker sample switches over 10 seconds
+        let sample_notifies = Arc::new(AtomicUsize::new(0));
+        let sample_out = sample_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = sample_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            for i in 0..5 {
+                view.update(cx, |root, cx| {
+                    if let Some(prev) = root.sample_player.take() {
+                        prev.stop();
+                    }
+                    root.sample_poll_task = None;
+                    root.sample_player = Some(SamplePlayer::new_for_test(PathBuf::from(format!(
+                        "/tmp/nonexistent-bench-sample-{i}.wav"
+                    ))));
+                    root.start_sample_poll_loop(cx);
+                });
+            }
+            let reset_count = sample_out.clone();
+            let _keep_alive = view.clone();
+            cx.spawn(async move |cx| {
+                let _keep = _keep_alive;
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let sample_total = sample_notifies.load(Ordering::SeqCst);
+
+        println!("10s idle cx.notify() count: {idle_total}");
+        println!(
+            "10s recording (after 5 switches) cx.notify() count: {rec_total} ({:.2} Hz)",
+            rec_total as f64 / 10.0
+        );
+        println!(
+            "10s sample playback (after 5 switches) cx.notify() count: {sample_total} ({:.2} Hz)",
+            sample_total as f64 / 10.0
+        );
+
+        assert_eq!(idle_total, 0);
+        assert!((120..=170).contains(&rec_total));
+        assert!((260..=360).contains(&sample_total));
     }
 }
 

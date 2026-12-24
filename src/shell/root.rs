@@ -904,7 +904,7 @@ impl RootView {
                 self.transcript_row_heights.borrow_mut().clear();
                 self.sticky_ts_last_idx.set(None);
                 self.sticky_ts_display_y.set(11.0);
-                self.smooth_scroll.cancel(SmoothScrollId::Meeting);
+                self.cancel_all_scroll_animations();
                 self.meeting_scroll.set_offset(point(px(0.), px(0.)));
                 self.fades.insert("vtab-exp-notes".to_string(), 1.0);
                 self.fades.insert("vtab-exp-enhanced".to_string(), 0.0);
@@ -924,6 +924,7 @@ impl RootView {
         } else {
             self.commit_placeholder_title_if_empty();
             self.flush_pending_saves();
+            self.cancel_all_scroll_animations();
             self.active_meeting_id = None;
             self.selected_segments.clear();
             self.clear_fades_with_prefix("tr-bub-");
@@ -2362,12 +2363,12 @@ impl RootView {
         let pad_rem = 60.0_f32;
         if top_rem < scroll_y_rem {
             let target_y = (top_rem - pad_rem).max(0.0);
-            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
+            self.cancel_scroll_animation(SmoothScrollId::Meeting);
             self.meeting_scroll
                 .set_offset(point(px(0.0), px(-target_y * scale)));
         } else if top_rem + h_rem > scroll_y_rem + vp_h_rem {
             let target_y = (top_rem + h_rem - vp_h_rem + pad_rem).max(0.0);
-            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
+            self.cancel_scroll_animation(SmoothScrollId::Meeting);
             self.meeting_scroll
                 .set_offset(point(px(0.0), px(-target_y * scale)));
         }
@@ -2537,6 +2538,7 @@ impl RootView {
     /// Sidebar navigation: Home / Models / Space / Folder render directly in the main
     /// canvas without adding tabs to the note tab bar. Only Meeting notes live in tabs.
     pub fn open_or_focus(&mut self, target: TabTarget, cx: &mut Context<Self>) {
+        self.cancel_all_scroll_animations();
         self.close_menu(cx);
         self.icon_picker_open = false;
         let prev_mid = if self.active_page.is_none() {
@@ -3645,7 +3647,7 @@ impl RootView {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let new_max = r.meeting_scroll.max_offset().y.as_f32().max(0.0);
-                r.smooth_scroll.cancel(SmoothScrollId::Meeting);
+                r.cancel_scroll_animation(SmoothScrollId::Meeting);
                 r.meeting_scroll.set_offset(point(px(0.0), px(-new_max)));
                 r.transcript_scroll_pending = false;
                 cx.notify();
@@ -3728,12 +3730,12 @@ impl RootView {
         self.transcript_ts_marks.borrow_mut().clear();
         self.sticky_ts_last_idx.set(None);
         self.sticky_ts_display_y.set(11.0);
+        self.cancel_scroll_animation(SmoothScrollId::Meeting);
         if mode == NoteViewMode::Transcript {
             self.transcript_scroll_pending = true;
             self.schedule_meeting_scroll_bottom(cx);
         } else {
             self.transcript_scroll_pending = false;
-            self.smooth_scroll.cancel(SmoothScrollId::Meeting);
             self.meeting_scroll.set_offset(point(px(0.), px(0.)));
         }
         if mode != NoteViewMode::Enhanced {
@@ -4182,7 +4184,7 @@ impl RootView {
                         return;
                     }
                     let new_max = r.transcript_scroll.max_offset().y.as_f32().max(0.0);
-                    r.smooth_scroll.cancel(SmoothScrollId::Transcript);
+                    r.cancel_scroll_animation(SmoothScrollId::Transcript);
                     r.transcript_scroll
                         .set_offset(point(px(0.0), px(-new_max)));
                     cx.notify();
@@ -4805,7 +4807,7 @@ impl RootView {
         max_y: f32,
         cx: &mut Context<Self>,
     ) {
-        self.smooth_scroll.cancel(SmoothScrollId::Transcript);
+        self.cancel_scroll_animation(SmoothScrollId::Transcript);
         let travel = (track_h - thumb_h).max(1.0);
         let cur_scroll_y = (-self.transcript_scroll.offset().y.as_f32()).clamp(0.0, max_y);
         let start_scroll_y = if on_thumb {
@@ -4827,7 +4829,7 @@ impl RootView {
         };
         let delta = mouse_y - origin_y;
         let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
-        self.smooth_scroll.cancel(SmoothScrollId::Transcript);
+        self.cancel_scroll_animation(SmoothScrollId::Transcript);
         self.transcript_scroll
             .set_offset(point(px(0.0), px(-next_y)));
         cx.notify();
@@ -4844,10 +4846,13 @@ impl RootView {
         max_y: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.speaker_merge_modal.is_none() {
+            return;
+        }
+        self.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
         let Some(modal) = self.speaker_merge_modal.as_ref() else {
             return;
         };
-        self.smooth_scroll.cancel(SmoothScrollId::SpeakerMergeList);
         let travel = (track_h - thumb_h).max(1.0);
         let cur_scroll_y = (-modal.list_scroll.offset().y.as_f32()).clamp(0.0, max_y);
         let start_scroll_y = if on_thumb {
@@ -4867,13 +4872,16 @@ impl RootView {
         else {
             return;
         };
-        let Some(modal) = self.speaker_merge_modal.as_ref() else {
+        if self.speaker_merge_modal.is_none() {
             self.speaker_merge_scrollbar_drag = None;
+            return;
+        }
+        self.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
+        let Some(modal) = self.speaker_merge_modal.as_ref() else {
             return;
         };
         let delta = mouse_y - origin_y;
         let next_y = (origin_scroll + (delta / travel) * max_y).clamp(0.0, max_y);
-        self.smooth_scroll.cancel(SmoothScrollId::SpeakerMergeList);
         modal.list_scroll.set_offset(point(px(0.0), px(-next_y)));
         cx.notify();
     }
@@ -6914,8 +6922,16 @@ impl RootView {
         });
     }
 
-    pub fn cancel_smooth_scroll(&mut self, id: SmoothScrollId) {
+    pub fn cancel_scroll_animation(&mut self, id: SmoothScrollId) {
         self.smooth_scroll.cancel(id);
+    }
+
+    pub fn cancel_all_scroll_animations(&mut self) {
+        self.smooth_scroll.cancel_all();
+    }
+
+    pub fn cancel_smooth_scroll(&mut self, id: SmoothScrollId) {
+        self.cancel_scroll_animation(id);
     }
 
     pub fn stop_autoscroll(&mut self, cx: &mut Context<Self>) {
@@ -6930,7 +6946,7 @@ impl RootView {
         origin: Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.smooth_scroll.cancel_all();
+        self.cancel_all_scroll_animations();
         if self.autoscroll.take().is_some() {
             cx.notify();
             return;
@@ -9962,37 +9978,11 @@ impl RootView {
                 let sticky_ts: Option<(usize, String, bool, f32)> =
                     if self.view_mode == NoteViewMode::Transcript && !self.transcript_scroll_pending
                     {
-                        let marks_guard = self.transcript_ts_marks.borrow();
-                        let mut ordered: Vec<(usize, f32, String, bool)> = marks_guard
-                            .iter()
-                            .map(|(&idx, (content_y, ts, mic))| {
-                                (
-                                    idx,
-                                    (*content_y - scroll_y) / scale + 11.0,
-                                    ts.clone(),
-                                    *mic,
-                                )
-                            })
-                            .collect();
-                        ordered.sort_by_key(|(idx, _, _, _)| *idx);
-                        let pin_rest_rem = 11.0_f32;
-                        let ts_push_dist = 30.0_f32;
-                        let mut active: Option<(usize, usize, String, bool)> = None;
-                        for (pos, (idx, ts_rel_y, ts, mic)) in ordered.iter().enumerate() {
-                            if *ts_rel_y <= pin_rest_rem {
-                                active = Some((pos, *idx, ts.clone(), *mic));
-                            } else {
-                                break;
-                            }
-                        }
-                        active.map(|(pos, idx, ts, mic)| {
-                            let pin_y = if let Some((_, next_ts_y, _, _)) = ordered.get(pos + 1) {
-                                (*next_ts_y - ts_push_dist).min(pin_rest_rem)
-                            } else {
-                                pin_rest_rem
-                            };
-                            (idx, ts, mic, pin_y)
-                        })
+                        compute_sticky_timestamp(
+                            &self.transcript_ts_marks.borrow(),
+                            scroll_y,
+                            scale,
+                        )
                     } else {
                         None
                     };
@@ -10274,7 +10264,7 @@ impl RootView {
     }
 
     pub fn jump_transcript_to_top(&mut self, cx: &mut Context<Self>) {
-        self.smooth_scroll.cancel(SmoothScrollId::Meeting);
+        self.cancel_scroll_animation(SmoothScrollId::Meeting);
         self.meeting_scroll.set_offset(point(px(0.), px(0.)));
         self.transcript_last_scroll_y = 0.0;
         self.transcript_jump_dir = None;
@@ -10284,7 +10274,7 @@ impl RootView {
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.smooth_scroll.cancel(SmoothScrollId::Meeting);
+        self.cancel_scroll_animation(SmoothScrollId::Meeting);
         let max_y = self.meeting_scroll.max_offset().y.as_f32().max(0.0);
         self.meeting_scroll.set_offset(point(px(0.), px(-max_y)));
         self.transcript_last_scroll_y = max_y;
@@ -12077,6 +12067,41 @@ fn apply_speaker_clips_snapshot(
         }
         Some(_) => false,
     }
+}
+
+/// Locates the active sticky transcript timestamp and its vertical pin offset in a single
+/// zero-allocation scan over `marks`, avoiding per-frame `Vec` allocation, cloning, and sorting.
+fn compute_sticky_timestamp(
+    marks: &HashMap<usize, (f32, String, bool)>,
+    scroll_y: f32,
+    scale: f32,
+) -> Option<(usize, String, bool, f32)> {
+    const PIN_REST_REM: f32 = 11.0;
+    const TS_PUSH_DIST: f32 = 30.0;
+
+    let mut active: Option<(usize, &str, bool)> = None;
+    let mut next_after: Option<(usize, f32)> = None;
+
+    for (&idx, (content_y, ts, mic)) in marks.iter() {
+        let ts_rel_y = (*content_y - scroll_y) / scale + PIN_REST_REM;
+        if ts_rel_y <= PIN_REST_REM {
+            if active.is_none_or(|(best_idx, _, _)| idx > best_idx) {
+                active = Some((idx, ts.as_str(), *mic));
+            }
+        } else if next_after.is_none_or(|(min_idx, _)| idx < min_idx) {
+            next_after = Some((idx, ts_rel_y));
+        }
+    }
+
+    active.map(|(idx, ts, mic)| {
+        let pin_y = match next_after {
+            Some((next_idx, next_ts_y)) if next_idx > idx => {
+                (next_ts_y - TS_PUSH_DIST).min(PIN_REST_REM)
+            }
+            _ => PIN_REST_REM,
+        };
+        (idx, ts.to_string(), mic, pin_y)
+    })
 }
 
 #[cfg(test)]
@@ -14146,6 +14171,178 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[test]
+    fn cancel_scroll_animation_hooks_and_tab_or_meeting_switches() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, _window, cx| {
+                // Safe no-op when no animation is active
+                root.cancel_scroll_animation(SmoothScrollId::Meeting);
+                root.cancel_all_scroll_animations();
+                assert!(!root.smooth_scroll.has_active_tracks());
+
+                // Targeted cancellation only clears the specified track
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -90.0);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 1500.0, -90.0);
+                root.cancel_scroll_animation(SmoothScrollId::Page);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Page));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+
+                // Switching pages via open_or_focus cancels all active animations (shared page_scroll)
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -120.0);
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Page));
+                root.open_or_focus(TabTarget::Models, cx);
+                assert!(!root.smooth_scroll.has_active_tracks());
+
+                // Switching between pages that share page_scroll (#models-page -> #speakers-page)
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -120.0);
+                root.open_or_focus(TabTarget::Speakers, cx);
+                assert!(!root.smooth_scroll.has_active_tracks());
+
+                // Switching back to a meeting tab cancels all active animations
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 1500.0, -120.0);
+                root.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+                assert!(!root.smooth_scroll.has_active_tracks());
+
+                // Switching view mode to Transcript and back to MyNotes cancels Meeting animation
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 2000.0, -100.0);
+                root.set_view_mode(NoteViewMode::Transcript, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 2000.0, -100.0);
+                root.set_view_mode(NoteViewMode::MyNotes, cx);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+
+                // Direct sync_active_meeting on meeting change cancels all animations
+                let second_meeting_id = root.store.create_meeting(
+                    space_id,
+                    Some(folder_id),
+                    "Second Meeting",
+                    0,
+                    "",
+                    0,
+                    "",
+                    "",
+                );
+                root.meetings = root.store.meetings();
+                root.tabs.push(NoteTab {
+                    meeting_id: second_meeting_id,
+                    title: "Second Meeting".into(),
+                    pinned: false,
+                });
+                root.active_tab = root.tabs.len() - 1;
+                root.active_page = None;
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 2000.0, -80.0);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Page, 2000.0, -80.0);
+                root.sync_active_meeting();
+                assert!(!root.smooth_scroll.has_active_tracks());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn compute_sticky_timestamp_matches_sorted_reference() {
+        fn sorted_reference(
+            marks: &HashMap<usize, (f32, String, bool)>,
+            scroll_y: f32,
+            scale: f32,
+        ) -> Option<(usize, String, bool, f32)> {
+            let mut ordered: Vec<(usize, f32, String, bool)> = marks
+                .iter()
+                .map(|(&idx, (content_y, ts, mic))| {
+                    (
+                        idx,
+                        (*content_y - scroll_y) / scale + 11.0,
+                        ts.clone(),
+                        *mic,
+                    )
+                })
+                .collect();
+            ordered.sort_by_key(|(idx, _, _, _)| *idx);
+            let pin_rest_rem = 11.0_f32;
+            let ts_push_dist = 30.0_f32;
+            let mut active: Option<(usize, usize, String, bool)> = None;
+            for (pos, (idx, ts_rel_y, ts, mic)) in ordered.iter().enumerate() {
+                if *ts_rel_y <= pin_rest_rem {
+                    active = Some((pos, *idx, ts.clone(), *mic));
+                } else {
+                    break;
+                }
+            }
+            active.map(|(pos, idx, ts, mic)| {
+                let pin_y = if let Some((_, next_ts_y, _, _)) = ordered.get(pos + 1) {
+                    (*next_ts_y - ts_push_dist).min(pin_rest_rem)
+                } else {
+                    pin_rest_rem
+                };
+                (idx, ts, mic, pin_y)
+            })
+        }
+
+        // 1) Empty map
+        let empty: HashMap<usize, (f32, String, bool)> = HashMap::new();
+        assert_eq!(compute_sticky_timestamp(&empty, 0.0, 1.0), None);
+        assert_eq!(
+            compute_sticky_timestamp(&empty, 0.0, 1.0),
+            sorted_reference(&empty, 0.0, 1.0)
+        );
+
+        // Unordered insertions representing monotonic transcript timestamps
+        let mut marks: HashMap<usize, (f32, String, bool)> = HashMap::new();
+        marks.insert(12, (360.0, "02:15".to_string(), false));
+        marks.insert(0, (40.0, "00:00".to_string(), true));
+        marks.insert(8, (220.0, "01:30".to_string(), true));
+        marks.insert(4, (120.0, "00:45".to_string(), false));
+
+        // 2) All marks below pin_rest_rem (scroll_y = 0 -> first mark at 51.0 > 11.0)
+        assert_eq!(compute_sticky_timestamp(&marks, 0.0, 1.0), None);
+        assert_eq!(
+            compute_sticky_timestamp(&marks, 0.0, 1.0),
+            sorted_reference(&marks, 0.0, 1.0)
+        );
+
+        // 3) Active mark with next mark far below (no push-out: pin_y == 11.0)
+        let res_rest = compute_sticky_timestamp(&marks, 140.0, 1.0);
+        assert_eq!(res_rest, Some((4, "00:45".to_string(), false, 11.0)));
+        assert_eq!(res_rest, sorted_reference(&marks, 140.0, 1.0));
+
+        // 4) Active mark being pushed upward by next mark (next_ts_y = (220 - 200)/1 + 11 = 31.0 -> pin_y = 1.0)
+        let res_push = compute_sticky_timestamp(&marks, 200.0, 1.0);
+        assert_eq!(res_push, Some((4, "00:45".to_string(), false, 1.0)));
+        assert_eq!(res_push, sorted_reference(&marks, 200.0, 1.0));
+
+        // 5) Active mark is the final mark (no next timestamp -> pin_y == 11.0)
+        let res_last = compute_sticky_timestamp(&marks, 500.0, 1.0);
+        assert_eq!(res_last, Some((12, "02:15".to_string(), false, 11.0)));
+        assert_eq!(res_last, sorted_reference(&marks, 500.0, 1.0));
+
+        // 6) Non-1.0 UI scale across a sweep of scroll offsets
+        for scale in [0.75_f32, 1.0, 1.25, 1.5] {
+            for scroll_y in [0.0_f32, 39.5, 40.0, 110.0, 195.0, 219.0, 220.0, 345.0, 400.0] {
+                assert_eq!(
+                    compute_sticky_timestamp(&marks, scroll_y, scale),
+                    sorted_reference(&marks, scroll_y, scale),
+                    "mismatch at scroll_y={scroll_y}, scale={scale}"
+                );
+            }
+        }
     }
 }
 

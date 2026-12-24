@@ -15,12 +15,12 @@ use gpui::{
 };
 
 use super::root::RootView;
-use crate::diarize::{SpeakerSampleFile, list_speaker_samples};
+use crate::diarize::SpeakerSampleFile;
 use crate::icons::{
     ICON_PLAY, ICON_PLUS, ICON_RECORD_DESKTOP, ICON_RECORD_MIC, ICON_RENAME, ICON_SPEAKERS,
     ICON_STOP, ICON_TRASH, ICON_VOICE_CLIPS, speaker_icon_by_name,
 };
-use crate::models::{DownloadProgress, WESPEAKER_RESNET34_ID, is_model_downloaded};
+use crate::models::{DownloadProgress, WESPEAKER_RESNET34_ID};
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI, Theme, lerp_rgb, rem, with_alpha};
 
@@ -46,10 +46,15 @@ pub fn render_speakers_page(
     enroll_ui: Option<&SpeakerEnrollUi>,
     enroll_status: Option<&str>,
     download: Option<&DownloadProgress>,
+    model_readiness: &HashMap<String, bool>,
+    speaker_clips: &HashMap<i64, Vec<SpeakerSampleFile>>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let t_copy = *t;
-    let model_ready = is_model_downloaded(WESPEAKER_RESNET34_ID);
+    let model_ready = model_readiness
+        .get(WESPEAKER_RESNET34_ID)
+        .copied()
+        .unwrap_or(false);
     let dl_state = download.filter(|d| d.model_id == WESPEAKER_RESNET34_ID);
     let is_downloading = dl_state.is_some_and(|d| !d.done);
     let dl_frac = dl_state.map(|d| d.fraction()).unwrap_or(0.0);
@@ -362,12 +367,17 @@ pub fn render_speakers_page(
                             .children(speakers.iter().map(|sp| {
                                 let show_pop = popover_speaker_id == Some(sp.id)
                                     && popover_progress > 0.005;
+                                let cached_clips = speaker_clips
+                                    .get(&sp.id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
                                 render_speaker_row(
                                     &t_copy,
                                     root.clone(),
                                     sp,
                                     show_pop,
                                     popover_progress,
+                                    cached_clips,
                                     playing_clip,
                                     enroll_ui,
                                     fades,
@@ -386,6 +396,7 @@ fn render_speaker_row(
     sp: &SpeakerProfileRecord,
     show_popover: bool,
     popover_progress: f32,
+    clips: &[SpeakerSampleFile],
     playing_clip: Option<(&Path, f32)>,
     enroll_ui: Option<&SpeakerEnrollUi>,
     fades: &HashMap<String, f32>,
@@ -570,6 +581,7 @@ fn render_speaker_row(
                                 root.clone(),
                                 sp,
                                 popover_progress,
+                                clips,
                                 playing_clip,
                                 enroll_ui,
                                 fades,
@@ -653,13 +665,13 @@ fn render_voice_clips_popover(
     root: WeakEntity<RootView>,
     sp: &SpeakerProfileRecord,
     popover_progress: f32,
+    clips: &[SpeakerSampleFile],
     playing_clip: Option<(&Path, f32)>,
     enroll_ui: Option<&SpeakerEnrollUi>,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
     let sp_id = sp.id;
     let acc = t.speaker_accent(sp.color_idx);
-    let clips = list_speaker_samples(sp_id);
     let active_enroll = enroll_ui.filter(|e| e.speaker_id == sp_id);
     let any_enrolling = enroll_ui.is_some();
 
@@ -1020,13 +1032,13 @@ fn render_voice_clips_popover(
                                 .child("No voice clips yet."),
                         )
                     })
-                    .children(clips.into_iter().enumerate().map(|(idx, clip)| {
+                    .children(clips.iter().enumerate().map(|(idx, clip)| {
                         render_voice_clip_row(
                             &t_copy,
                             root.clone(),
                             sp_id,
                             idx,
-                            &clip,
+                            clip,
                             playing_clip,
                             fades,
                         )

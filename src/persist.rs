@@ -1,7 +1,7 @@
 //! Local SQLite persistence for komma (`komma.db` under platform data dir).
 //! Owns spaces, folders, meetings, transcript segments, open tabs, and settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use chrono::{Duration, Local};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +164,33 @@ pub struct TabRecord {
     pub pinned: bool,
 }
 
+const STARTUP_VACUUM_PAGES: usize = 200;
+const SHUTDOWN_VACUUM_PAGES: usize = 200;
+
+/// Moves legacy `blurb.db` (plus any `-wal`/`-shm` sidecars) to `komma.db` when upgrading.
+fn migrate_legacy_db_files(dir: &Path) {
+    let db_path = dir.join("komma.db");
+    let old_db = dir.join("blurb.db");
+    if !db_path.exists() && old_db.exists() {
+        let _ = std::fs::rename(&old_db, &db_path);
+        for suffix in ["-wal", "-shm"] {
+            let old_sidecar = dir.join(format!("blurb.db{suffix}"));
+            let new_sidecar = dir.join(format!("komma.db{suffix}"));
+            if old_sidecar.exists() && !new_sidecar.exists() {
+                let _ = std::fs::rename(&old_sidecar, &new_sidecar);
+            }
+        }
+    }
+}
+
 pub struct Store {
     conn: rusqlite::Connection,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.reclaim_space_bounded(SHUTDOWN_VACUUM_PAGES);
+    }
 }
 
 impl Store {
@@ -181,24 +206,37 @@ impl Store {
             })
             .unwrap_or_else(|| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
+        migrate_legacy_db_files(&dir);
         let db_path = dir.join("komma.db");
-        let old_db = dir.join("blurb.db");
-        if !db_path.exists() && old_db.exists() {
-            let _ = std::fs::rename(&old_db, &db_path);
-        }
-        let conn = rusqlite::Connection::open(&db_path).expect("open komma db");
-        // Enable incremental auto-vacuum so deleted rows actually shrink `komma.db` on disk.
+        Self::open_at(&db_path)
+    }
+
+    pub(crate) fn open_at(db_path: impl AsRef<Path>) -> Self {
+        let conn = rusqlite::Connection::open(db_path.as_ref()).expect("open komma db");
+        Self::from_connection(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Self {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory komma db");
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: rusqlite::Connection) -> Self {
+        // Enable incremental auto-vacuum so deleted rows can shrink `komma.db` on disk.
         // For existing databases created with auto_vacuum = 0 (NONE), a one-time VACUUM is
-        // required by SQLite for the new auto_vacuum mode to take effect.
+        // required by SQLite BEFORE switching to WAL mode for auto_vacuum to take effect.
         let cur_av: i64 = conn
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .unwrap_or(0);
         if cur_av != 2 {
             let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
         }
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA incremental_vacuum;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA incremental_vacuum({STARTUP_VACUUM_PAGES});
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -271,8 +309,8 @@ impl Store {
                  term    TEXT NOT NULL,
                  hint    TEXT NOT NULL DEFAULT '',
                  aliases TEXT NOT NULL DEFAULT ''
-             );",
-        )
+             );"
+        ))
         .expect("init komma db");
 
         // Idempotent migrations for existing databases.
@@ -309,9 +347,52 @@ impl Store {
             [],
         );
 
+        // Idempotent secondary and partial indexes for hot read, sort, and FK cascade paths.
+        // Created after ALTER TABLE migrations so legacy databases have all referenced columns.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_transcript_segments_meeting_start_id
+                 ON transcript_segments(meeting_id, start_ms, id);
+             CREATE INDEX IF NOT EXISTS idx_transcript_segments_speaker_id
+                 ON transcript_segments(speaker_id, meeting_id, start_ms, id)
+                 WHERE speaker_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_transcript_segments_meeting_nonempty_id
+                 ON transcript_segments(meeting_id, id)
+                 WHERE TRIM(text) != '';
+             CREATE INDEX IF NOT EXISTS idx_meetings_created_at
+                 ON meetings(created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_meetings_space_id
+                 ON meetings(space_id);
+             CREATE INDEX IF NOT EXISTS idx_meetings_folder_id
+                 ON meetings(folder_id);
+             CREATE INDEX IF NOT EXISTS idx_folders_space_id
+                 ON folders(space_id);",
+        )
+        .expect("init komma db indexes");
+
         let store = Self { conn };
         store.seed_if_empty();
         store
+    }
+
+    fn with_transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Reclaims up to `pages` freed SQLite pages back to the OS.
+    /// Bounded and invoked only at startup / graceful shutdown, never on interactive UI deletes.
+    fn reclaim_space_bounded(&self, pages: usize) {
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA incremental_vacuum({pages});"));
     }
 
     fn seed_if_empty(&self) {
@@ -522,16 +603,10 @@ impl Store {
         );
     }
 
-    /// Reclaims freed SQLite pages back to the OS immediately after deletions.
-    fn reclaim_space(&self) {
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
-    }
-
     pub fn delete_space(&self, id: i64) {
         let _ = self
             .conn
             .execute("DELETE FROM spaces WHERE id = ?1", rusqlite::params![id]);
-        self.reclaim_space();
     }
 
     // ---------- Folders ----------
@@ -618,18 +693,17 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM folders WHERE id = ?1", rusqlite::params![id]);
-        self.reclaim_space();
     }
 
     pub fn delete_meeting(&self, id: i64) {
-        let _ = self.conn.execute(
-            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
-            rusqlite::params![id],
-        );
-        let _ = self
-            .conn
-            .execute("DELETE FROM meetings WHERE id = ?1", rusqlite::params![id]);
-        self.reclaim_space();
+        let _ = self.with_transaction(|tx| {
+            tx.execute(
+                "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+                rusqlite::params![id],
+            )?;
+            tx.execute("DELETE FROM meetings WHERE id = ?1", rusqlite::params![id])?;
+            Ok(())
+        });
     }
 
     // ---------- Meetings ----------
@@ -639,9 +713,9 @@ impl Store {
             std::collections::HashMap::new();
         if let Ok(mut sp_stmt) = self.conn.prepare(
             "SELECT ts.meeting_id, sp.name
-             FROM transcript_segments ts
-             JOIN speaker_profiles sp ON sp.id = ts.speaker_id
-             WHERE TRIM(sp.name) != ''
+             FROM speaker_profiles sp
+             CROSS JOIN transcript_segments ts ON ts.speaker_id = sp.id
+             WHERE TRIM(sp.name) != '' AND ts.speaker_id IS NOT NULL
              ORDER BY ts.meeting_id, ts.start_ms ASC, ts.id ASC",
         ) {
             if let Ok(rows) = sp_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
@@ -661,18 +735,22 @@ impl Store {
         let mut first_bubble_by_meeting: std::collections::HashMap<i64, String> =
             std::collections::HashMap::new();
         if let Ok(mut tb_stmt) = self.conn.prepare(
-            "SELECT ts.meeting_id, ts.text
-             FROM transcript_segments ts
-             JOIN (
-                 SELECT meeting_id, MIN(id) AS first_id
-                 FROM transcript_segments
-                 WHERE TRIM(text) != ''
-                 GROUP BY meeting_id
-             ) first_seg ON first_seg.first_id = ts.id",
+            "SELECT m.id, (
+                 SELECT ts.text
+                 FROM transcript_segments ts
+                 WHERE ts.meeting_id = m.id AND TRIM(ts.text) != ''
+                 ORDER BY ts.id ASC
+                 LIMIT 1
+             ) AS first_text
+             FROM meetings m",
         ) {
-            if let Ok(rows) = tb_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            if let Ok(rows) =
+                tb_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))
+            {
                 for (mid, text) in rows.flatten() {
-                    first_bubble_by_meeting.insert(mid, text);
+                    if let Some(text) = text {
+                        first_bubble_by_meeting.insert(mid, text);
+                    }
                 }
             }
         }
@@ -855,14 +933,17 @@ impl Store {
     }
 
     pub fn update_speaker_profile(&self, id: i64, name: &str, icon: &str, color_idx: u32) {
-        let _ = self.conn.execute(
-            "UPDATE speaker_profiles SET name = ?1, icon = ?2, color_idx = ?3 WHERE id = ?4",
-            rusqlite::params![name, icon, color_idx as i64, id],
-        );
-        let _ = self.conn.execute(
-            "UPDATE transcript_segments SET speaker_label = ?1, speaker_color = ?2 WHERE speaker_id = ?3",
-            rusqlite::params![name, color_idx as i64, id],
-        );
+        let _ = self.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE speaker_profiles SET name = ?1, icon = ?2, color_idx = ?3 WHERE id = ?4",
+                rusqlite::params![name, icon, color_idx as i64, id],
+            )?;
+            tx.execute(
+                "UPDATE transcript_segments SET speaker_label = ?1, speaker_color = ?2 WHERE speaker_id = ?3",
+                rusqlite::params![name, color_idx as i64, id],
+            )?;
+            Ok(())
+        });
     }
 
     pub fn update_speaker_embeddings(&self, id: i64, embeddings: &[Vec<f32>], sample_count: i64) {
@@ -874,17 +955,19 @@ impl Store {
     }
 
     pub fn delete_speaker(&self, id: i64) {
-        let _ = self.conn.execute(
-            "UPDATE transcript_segments
-             SET speaker_id = NULL, speaker_label = 'Unknown speaker', speaker_color = NULL
-             WHERE speaker_id = ?1",
-            rusqlite::params![id],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM speaker_profiles WHERE id = ?1",
-            rusqlite::params![id],
-        );
-        self.reclaim_space();
+        let _ = self.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE transcript_segments
+                 SET speaker_id = NULL, speaker_label = 'Unknown speaker', speaker_color = NULL
+                 WHERE speaker_id = ?1",
+                rusqlite::params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM speaker_profiles WHERE id = ?1",
+                rusqlite::params![id],
+            )?;
+            Ok(())
+        });
     }
 
     // ---------- Transcript Segments ----------
@@ -989,13 +1072,16 @@ impl Store {
     }
 
     pub fn delete_segments(&self, ids: &[i64]) {
-        for &id in ids {
-            let _ = self.conn.execute(
-                "DELETE FROM transcript_segments WHERE id = ?1",
-                rusqlite::params![id],
-            );
+        if ids.is_empty() {
+            return;
         }
-        self.reclaim_space();
+        let _ = self.with_transaction(|tx| {
+            let mut stmt = tx.prepare("DELETE FROM transcript_segments WHERE id = ?1")?;
+            for &id in ids {
+                stmt.execute(rusqlite::params![id])?;
+            }
+            Ok(())
+        });
     }
 
     pub fn reassign_segments_by_ids(
@@ -1005,15 +1091,21 @@ impl Store {
         speaker_label: &str,
         speaker_color: Option<u32>,
     ) {
+        if ids.is_empty() {
+            return;
+        }
         let color_i64 = speaker_color.map(|c| c as i64);
-        for &id in ids {
-            let _ = self.conn.execute(
+        let _ = self.with_transaction(|tx| {
+            let mut stmt = tx.prepare(
                 "UPDATE transcript_segments
                  SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3
                  WHERE id = ?4 AND channel = 'desktop'",
-                rusqlite::params![speaker_id, speaker_label, color_i64, id],
-            );
-        }
+            )?;
+            for &id in ids {
+                stmt.execute(rusqlite::params![speaker_id, speaker_label, color_i64, id])?;
+            }
+            Ok(())
+        });
     }
 
     pub fn reassign_speaker_in_meeting(
@@ -1092,22 +1184,22 @@ impl Store {
     }
 
     pub fn set_tabs(&self, tabs: &[TabRecord]) {
-        let _ = self.conn.execute("DELETE FROM tabs", []);
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("INSERT INTO tabs (position, kind, ref_id, pinned) VALUES (?1, ?2, ?3, ?4)")
-        else {
-            return;
-        };
-        for (pos, tab) in tabs.iter().enumerate() {
-            let (kind, ref_id) = tab.target.encode();
-            let _ = stmt.execute(rusqlite::params![
-                pos as i64,
-                kind,
-                ref_id,
-                if tab.pinned { 1i64 } else { 0i64 },
-            ]);
-        }
+        let _ = self.with_transaction(|tx| {
+            tx.execute("DELETE FROM tabs", [])?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO tabs (position, kind, ref_id, pinned) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (pos, tab) in tabs.iter().enumerate() {
+                let (kind, ref_id) = tab.target.encode();
+                stmt.execute(rusqlite::params![
+                    pos as i64,
+                    kind,
+                    ref_id,
+                    if tab.pinned { 1i64 } else { 0i64 },
+                ])?;
+            }
+            Ok(())
+        });
     }
 
     pub fn list_standalone_events(&self) -> Vec<StandaloneEventRecord> {
@@ -1181,7 +1273,6 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM standalone_events WHERE id = ?1", [id]);
-        self.reclaim_space();
     }
 
     // ---------- Personal Dictionary ----------
@@ -1219,7 +1310,6 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM dictionary_entries WHERE id = ?1", [id]);
-        self.reclaim_space();
     }
 }
 
@@ -1270,4 +1360,575 @@ fn decode_embeddings_blob(blob: &[u8]) -> Vec<Vec<f32>> {
         res.push(v);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "komma_persist_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            let path = dir.join("komma.db");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn explain_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EXPLAIN QUERY PLAN");
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN")
+            .map(|r| r.expect("read plan detail"))
+            .collect()
+    }
+
+    #[test]
+    fn wal_mode_pragmas_and_indexes_initialized() {
+        let tmp = TempDb::new("wal_init");
+        {
+            let store = Store::open_at(&tmp.path);
+
+            let journal_mode: String = store
+                .conn
+                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                .expect("read journal_mode");
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+
+            let synchronous: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                .expect("read synchronous");
+            assert_eq!(synchronous, 1, "expected synchronous = NORMAL (1)");
+
+            let foreign_keys: i64 = store
+                .conn
+                .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                .expect("read foreign_keys");
+            assert_eq!(foreign_keys, 1, "expected foreign_keys = ON (1)");
+
+            let auto_vacuum: i64 = store
+                .conn
+                .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+                .expect("read auto_vacuum");
+            assert_eq!(auto_vacuum, 2, "expected auto_vacuum = INCREMENTAL (2)");
+
+            let expected_indexes = [
+                "idx_transcript_segments_meeting_start_id",
+                "idx_transcript_segments_speaker_id",
+                "idx_transcript_segments_meeting_nonempty_id",
+                "idx_meetings_created_at",
+                "idx_meetings_space_id",
+                "idx_meetings_folder_id",
+                "idx_folders_space_id",
+            ];
+            let mut stmt = store
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .expect("query sqlite_master");
+            let existing: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .expect("map indexes")
+                .map(|r| r.expect("index name"))
+                .collect();
+
+            for idx in expected_indexes {
+                assert!(
+                    existing.iter().any(|name| name == idx),
+                    "missing expected index {idx}; found: {existing:?}"
+                );
+            }
+        }
+
+        // Re-opening an existing DB must be idempotent and preserve data.
+        let store = Store::open_at(&tmp.path);
+        assert!(!store.spaces().is_empty());
+        assert!(!store.meetings().is_empty());
+    }
+
+    #[test]
+    fn legacy_database_upgrades_in_place_without_data_loss() {
+        let tmp = TempDb::new("legacy_upgrade");
+        {
+            let conn = rusqlite::Connection::open(&tmp.path).expect("create legacy db");
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = DELETE;
+                 CREATE TABLE spaces (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     icon TEXT NOT NULL DEFAULT 'lock',
+                     color INTEGER NOT NULL DEFAULT 0,
+                     description TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE folders (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     space_id INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     icon TEXT NOT NULL DEFAULT 'folder',
+                     color INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE meetings (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     space_id INTEGER NOT NULL,
+                     folder_id INTEGER,
+                     title TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     participants TEXT NOT NULL DEFAULT 'Me',
+                     participant_count INTEGER NOT NULL DEFAULT 1,
+                     raw_notes TEXT NOT NULL DEFAULT '',
+                     enhanced_notes TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE speaker_profiles (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     color_idx INTEGER NOT NULL DEFAULT 0,
+                     embeddings BLOB NOT NULL DEFAULT X'',
+                     sample_count INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE transcript_segments (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     meeting_id INTEGER NOT NULL,
+                     channel TEXT NOT NULL,
+                     speaker_label TEXT NOT NULL DEFAULT '',
+                     start_ms INTEGER NOT NULL DEFAULT 0,
+                     text TEXT NOT NULL
+                 );
+                 INSERT INTO spaces (id, name) VALUES (1, 'Legacy Space');
+                 INSERT INTO folders (id, space_id, name) VALUES (1, 1, 'Legacy Folder');
+                 INSERT INTO meetings (id, space_id, folder_id, title, created_at)
+                     VALUES (1, 1, 1, 'Legacy Meeting', 1700000000);
+                 INSERT INTO transcript_segments (id, meeting_id, channel, speaker_label, start_ms, text)
+                     VALUES (1, 1, 'desktop', 'Sam', 1000, 'Legacy transcript line');",
+            )
+            .expect("seed legacy db");
+        }
+
+        let store = Store::open_at(&tmp.path);
+        let auto_vacuum: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap();
+        let journal_mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let spaces = store.spaces();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].name, "Legacy Space");
+
+        let meetings = store.meetings();
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].title, "Legacy Meeting");
+        assert_eq!(meetings[0].first_transcript_text, "Legacy transcript line");
+
+        let segs = store.segments_for_meeting(1);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "Legacy transcript line");
+    }
+
+    #[test]
+    fn legacy_blurb_db_migration_moves_sidecars() {
+        let tmp = TempDb::new("blurb_migrate");
+        std::fs::write(tmp.dir.join("blurb.db"), b"db").unwrap();
+        std::fs::write(tmp.dir.join("blurb.db-wal"), b"wal").unwrap();
+        std::fs::write(tmp.dir.join("blurb.db-shm"), b"shm").unwrap();
+
+        migrate_legacy_db_files(&tmp.dir);
+
+        assert!(tmp.dir.join("komma.db").exists());
+        assert!(tmp.dir.join("komma.db-wal").exists());
+        assert!(tmp.dir.join("komma.db-shm").exists());
+        assert!(!tmp.dir.join("blurb.db").exists());
+        assert!(!tmp.dir.join("blurb.db-wal").exists());
+        assert!(!tmp.dir.join("blurb.db-shm").exists());
+    }
+
+    #[test]
+    fn explain_query_plan_uses_indexes_for_hot_queries() {
+        let tmp = TempDb::new("eqp");
+        let store = Store::open_at(&tmp.path);
+
+        let space_id = store.spaces()[0].id;
+        let sp_alice = store.create_speaker("Alice", 1, &[], 1);
+        let sp_bob = store.create_speaker("Bob", 2, &[], 1);
+
+        // Seed enough meetings and segments so SQLite's planner reflects realistic table sizes.
+        let mut target_meeting_id = 0;
+        store
+            .with_transaction(|tx| {
+                let mut m_stmt = tx.prepare(
+                    "INSERT INTO meetings (space_id, title, created_at) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut s_stmt = tx.prepare(
+                    "INSERT INTO transcript_segments (meeting_id, channel, speaker_id, speaker_label, start_ms, text)
+                     VALUES (?1, 'desktop', ?2, ?3, ?4, ?5)",
+                )?;
+                for m in 0..25i64 {
+                    m_stmt.execute(rusqlite::params![space_id, format!("Meeting {m}"), 1700000000 + m])?;
+                    let mid = tx.last_insert_rowid();
+                    target_meeting_id = mid;
+                    for s in 0..100i64 {
+                        let (sid, label) = if s % 20 == 0 {
+                            (Some(sp_alice), "Alice")
+                        } else if s % 20 == 1 {
+                            (Some(sp_bob), "Bob")
+                        } else {
+                            (None, "Unknown speaker")
+                        };
+                        s_stmt.execute(rusqlite::params![mid, sid, label, s * 1000, format!("seg {s}")])?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("seed eqp data");
+
+        // 1. Store::segments_for_meeting
+        let seg_plan = explain_plan(
+            &store.conn,
+            &format!(
+                "SELECT id, meeting_id, channel, speaker_id, speaker_label, speaker_color, start_ms, text
+                 FROM transcript_segments WHERE meeting_id = {target_meeting_id} ORDER BY start_ms ASC, id ASC"
+            ),
+        );
+        let seg_plan_str = seg_plan.join("\n");
+        assert!(
+            seg_plan_str.contains("idx_transcript_segments_meeting_start_id"),
+            "segments_for_meeting must use idx_transcript_segments_meeting_start_id; got:\n{seg_plan_str}"
+        );
+        assert!(
+            !seg_plan_str.contains("SCAN transcript_segments"),
+            "segments_for_meeting must not full-scan transcript_segments; got:\n{seg_plan_str}"
+        );
+        assert!(
+            !seg_plan_str.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "segments_for_meeting must not use a temp B-tree for ORDER BY; got:\n{seg_plan_str}"
+        );
+
+        // 2. Store::meetings speaker lookup
+        let speaker_plan = explain_plan(
+            &store.conn,
+            "SELECT ts.meeting_id, sp.name
+             FROM speaker_profiles sp
+             CROSS JOIN transcript_segments ts ON ts.speaker_id = sp.id
+             WHERE TRIM(sp.name) != '' AND ts.speaker_id IS NOT NULL
+             ORDER BY ts.meeting_id, ts.start_ms ASC, ts.id ASC",
+        );
+        let speaker_plan_str = speaker_plan.join("\n");
+        assert!(
+            speaker_plan_str.contains("SEARCH ts USING COVERING INDEX idx_transcript_segments_speaker_id"),
+            "meetings speaker lookup must use covering index idx_transcript_segments_speaker_id; got:\n{speaker_plan_str}"
+        );
+        assert!(
+            !speaker_plan_str.contains("SCAN ts"),
+            "meetings speaker lookup must not scan transcript_segments; got:\n{speaker_plan_str}"
+        );
+
+        // 3. Store::meetings first non-empty transcript bubble lookup
+        let first_seg_plan = explain_plan(
+            &store.conn,
+            "SELECT m.id, (
+                 SELECT ts.text
+                 FROM transcript_segments ts
+                 WHERE ts.meeting_id = m.id AND TRIM(ts.text) != ''
+                 ORDER BY ts.id ASC
+                 LIMIT 1
+             ) AS first_text
+             FROM meetings m",
+        );
+        let first_seg_plan_str = first_seg_plan.join("\n");
+        assert!(
+            first_seg_plan_str.contains("SEARCH ts USING INDEX idx_transcript_segments_meeting_nonempty_id"),
+            "meetings first-segment lookup must search idx_transcript_segments_meeting_nonempty_id; got:\n{first_seg_plan_str}"
+        );
+        assert!(
+            !first_seg_plan_str.contains("SCAN ts") && !first_seg_plan_str.contains("SCAN transcript_segments"),
+            "meetings first-segment lookup must not scan transcript_segments; got:\n{first_seg_plan_str}"
+        );
+
+        // 4. Store::meetings main listing ordered by created_at DESC
+        let meetings_plan = explain_plan(
+            &store.conn,
+            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers
+             FROM meetings ORDER BY created_at DESC",
+        );
+        let meetings_plan_str = meetings_plan.join("\n");
+        assert!(
+            meetings_plan_str.contains("idx_meetings_created_at"),
+            "meetings listing must use idx_meetings_created_at; got:\n{meetings_plan_str}"
+        );
+        assert!(
+            !meetings_plan_str.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "meetings listing must not use a temp B-tree for ORDER BY; got:\n{meetings_plan_str}"
+        );
+    }
+
+    #[test]
+    fn transactional_atomicity_rolls_back_on_failure() {
+        let tmp = TempDb::new("tx_atomicity");
+        let store = Store::open_at(&tmp.path);
+        let space_id = store.spaces()[0].id;
+        let meeting_id = store.create_meeting(space_id, None, "Tx Test", 1700000100, "Me", 1, "", "");
+        let sp_id = store.create_speaker_with_icon("Alice", "mic", 3, &[], 1);
+        let seg1 = store.add_segment_with_speaker(
+            meeting_id,
+            SpeakerChannel::Desktop,
+            Some(sp_id),
+            "Alice",
+            Some(3),
+            1000,
+            "First",
+        );
+        let seg2 = store.add_segment_with_speaker(
+            meeting_id,
+            SpeakerChannel::Desktop,
+            Some(sp_id),
+            "Alice",
+            Some(3),
+            2000,
+            "Second",
+        );
+
+        // 1. set_tabs: abort on second inserted tab -> prior tabs must remain intact.
+        store.set_tabs(&[
+            TabRecord {
+                target: TabTarget::Home,
+                pinned: true,
+            },
+            TabRecord {
+                target: TabTarget::Meeting(meeting_id),
+                pinned: false,
+            },
+        ]);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_tabs_insert BEFORE INSERT ON tabs
+                 WHEN NEW.position = 1
+                 BEGIN SELECT RAISE(ABORT, 'simulated tab insert failure'); END;",
+            )
+            .unwrap();
+        store.set_tabs(&[
+            TabRecord {
+                target: TabTarget::Speakers,
+                pinned: false,
+            },
+            TabRecord {
+                target: TabTarget::Models,
+                pinned: false,
+            },
+        ]);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_tabs_insert;")
+            .unwrap();
+        let tabs = store.tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].target, TabTarget::Home);
+        assert!(tabs[0].pinned);
+        assert_eq!(tabs[1].target, TabTarget::Meeting(meeting_id));
+
+        // 2. delete_segments: abort on seg2 -> seg1 must NOT be deleted.
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_seg_delete BEFORE DELETE ON transcript_segments
+                 WHEN OLD.id = {seg2}
+                 BEGIN SELECT RAISE(ABORT, 'simulated segment delete failure'); END;"
+            ))
+            .unwrap();
+        store.delete_segments(&[seg1, seg2]);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_seg_delete;")
+            .unwrap();
+        assert_eq!(store.segments_for_meeting(meeting_id).len(), 2);
+
+        // 3. reassign_segments_by_ids: abort on seg2 -> seg1 must keep original label.
+        store
+            .conn
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_seg_reassign BEFORE UPDATE ON transcript_segments
+                 WHEN OLD.id = {seg2}
+                 BEGIN SELECT RAISE(ABORT, 'simulated reassign failure'); END;"
+            ))
+            .unwrap();
+        store.reassign_segments_by_ids(&[seg1, seg2], None, "Bob", Some(5));
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_seg_reassign;")
+            .unwrap();
+        let segs = store.segments_for_meeting(meeting_id);
+        assert_eq!(segs[0].speaker_label, "Alice");
+        assert_eq!(segs[0].speaker_id, Some(sp_id));
+
+        // 4. update_speaker_profile: abort on segment update -> speaker_profiles must roll back.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_sp_seg_update BEFORE UPDATE ON transcript_segments
+                 BEGIN SELECT RAISE(ABORT, 'simulated speaker segment update failure'); END;",
+            )
+            .unwrap();
+        store.update_speaker_profile(sp_id, "Alice Renamed", "star", 7);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_sp_seg_update;")
+            .unwrap();
+        let sp = store
+            .speakers()
+            .into_iter()
+            .find(|s| s.id == sp_id)
+            .expect("speaker exists");
+        assert_eq!(sp.name, "Alice");
+        assert_eq!(sp.icon, "mic");
+        assert_eq!(sp.color_idx, 3);
+
+        // 5. delete_speaker: abort on speaker_profiles delete -> segments must keep speaker_id.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_sp_delete BEFORE DELETE ON speaker_profiles
+                 BEGIN SELECT RAISE(ABORT, 'simulated speaker delete failure'); END;",
+            )
+            .unwrap();
+        store.delete_speaker(sp_id);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_sp_delete;")
+            .unwrap();
+        assert!(store.speakers().iter().any(|s| s.id == sp_id));
+        let segs = store.segments_for_meeting(meeting_id);
+        assert_eq!(segs[0].speaker_id, Some(sp_id));
+        assert_eq!(segs[0].speaker_label, "Alice");
+
+        // 6. delete_meeting: abort on meetings delete -> transcript_segments must roll back.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_meeting_delete BEFORE DELETE ON meetings
+                 BEGIN SELECT RAISE(ABORT, 'simulated meeting delete failure'); END;",
+            )
+            .unwrap();
+        store.delete_meeting(meeting_id);
+        store
+            .conn
+            .execute_batch("DROP TRIGGER temp.fail_meeting_delete;")
+            .unwrap();
+        assert_eq!(store.segments_for_meeting(meeting_id).len(), 2);
+        assert!(store.meetings().iter().any(|m| m.id == meeting_id));
+    }
+
+    #[test]
+    fn store_crud_and_ordering_behavior() {
+        let tmp = TempDb::new("crud_order");
+        let store = Store::open_at(&tmp.path);
+        let space_id = store.spaces()[0].id;
+
+        let sp_a = store.create_speaker("Charlie", 1, &[], 1);
+        let sp_b = store.create_speaker("Dana", 2, &[], 1);
+
+        let m_old = store.create_meeting(space_id, None, "Older", 1_000, "Me", 1, "", "");
+        let m_new = store.create_meeting(space_id, None, "Newer", 2_000_000_000, "Me", 1, "", "");
+
+        // Blank segment first, then real segments out of start_ms order.
+        let _blank = store.add_segment(m_new, SpeakerChannel::Desktop, "", 100, "   ");
+        let s_late = store.add_segment_with_speaker(
+            m_new,
+            SpeakerChannel::Desktop,
+            Some(sp_b),
+            "Dana",
+            Some(2),
+            5000,
+            "Later segment",
+        );
+        let s_early = store.add_segment_with_speaker(
+            m_new,
+            SpeakerChannel::Desktop,
+            Some(sp_a),
+            "Charlie",
+            Some(1),
+            1000,
+            "Earlier segment",
+        );
+        let s_dup = store.add_segment_with_speaker(
+            m_new,
+            SpeakerChannel::Desktop,
+            Some(sp_a),
+            "Charlie",
+            Some(1),
+            6000,
+            "Duplicate speaker",
+        );
+
+        let segs = store.segments_for_meeting(m_new);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0].start_ms, 100);
+        assert_eq!(segs[1].id, s_early);
+        assert_eq!(segs[2].id, s_late);
+        assert_eq!(segs[3].id, s_dup);
+
+        let meetings = store.meetings();
+        // Ordered by created_at DESC -> m_new must be first.
+        assert_eq!(meetings[0].id, m_new);
+        // Speaker names deduplicated in order of appearance by (start_ms, id).
+        assert_eq!(meetings[0].speaker_names, vec!["Charlie", "Dana"]);
+        // First non-empty transcript bubble by MIN(id).
+        assert_eq!(meetings[0].first_transcript_text, "Later segment");
+
+        // Update speaker profile propagates to segments.
+        store.update_speaker_profile(sp_a, "Charles", "user", 9);
+        let segs = store.segments_for_meeting(m_new);
+        assert_eq!(segs[1].speaker_label, "Charles");
+        assert_eq!(segs[1].speaker_color, Some(9));
+
+        // Reassign segments by ids.
+        store.reassign_segments_by_ids(&[s_late], Some(sp_a), "Charles", Some(9));
+        let segs = store.segments_for_meeting(m_new);
+        assert_eq!(segs[2].speaker_id, Some(sp_a));
+        assert_eq!(segs[2].speaker_label, "Charles");
+
+        // Delete speaker resets segments to Unknown speaker.
+        store.delete_speaker(sp_a);
+        let segs = store.segments_for_meeting(m_new);
+        assert_eq!(segs[1].speaker_id, None);
+        assert_eq!(segs[1].speaker_label, "Unknown speaker");
+
+        // Delete segments removes specified ids.
+        store.delete_segments(&[s_early, s_dup]);
+        assert_eq!(store.segments_for_meeting(m_new).len(), 2);
+
+        // Delete meeting removes meeting and its segments.
+        store.delete_meeting(m_new);
+        assert!(store.segments_for_meeting(m_new).is_empty());
+        assert!(!store.meetings().iter().any(|m| m.id == m_new));
+        assert!(store.meetings().iter().any(|m| m.id == m_old));
+    }
 }

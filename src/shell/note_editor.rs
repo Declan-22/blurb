@@ -3351,12 +3351,15 @@ mod tests {
     #[test]
     fn user_notes_index_respects_65_percent_overlap_boundary() {
         // 20 distinct words in user note: 13/20 = 65% (match), 12/20 = 60% (no match)
-        let user_note = "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20";
+        let user_note =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20";
         let doc = doc_from_lines(&[user_note]);
         let idx = UserNotesIndex::new(&doc);
 
-        let exact_65 = "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 x14 x15 x16 x17 x18 x19 x20";
-        let below_65 = "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 x13 x14 x15 x16 x17 x18 x19 x20";
+        let exact_65 =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 x14 x15 x16 x17 x18 x19 x20";
+        let below_65 =
+            "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 x13 x14 x15 x16 x17 x18 x19 x20";
 
         assert!(idx.matches(exact_65));
         assert!(is_from_user_notes(exact_65, &doc));

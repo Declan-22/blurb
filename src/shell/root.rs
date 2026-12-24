@@ -4,7 +4,7 @@
 //! and floating collapsible transcript card.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,13 +49,14 @@ use super::transcript_card::{
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
-    DiarizerSync, EnrollEvent, SamplePlayer, VoiceEnrollSession, delete_all_speaker_samples,
-    delete_speaker_sample_wav, merge_speaker_embedding, move_speaker_samples,
-    save_speaker_sample_wav,
+    DiarizerSync, EnrollEvent, SamplePlayer, SpeakerSampleFile, VoiceEnrollSession,
+    delete_all_speaker_samples, delete_speaker_sample_wav, list_speaker_samples,
+    merge_speaker_embedding, move_speaker_samples, save_speaker_sample_wav,
 };
 use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
-    EventSchedule, EventSource, HomeEventItem, collect_home_items, update_note_markdown_block,
+    EventSchedule, EventSource, HomeEventItem, collect_scheduled_home_items,
+    update_note_markdown_block,
 };
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
@@ -75,6 +76,150 @@ use crate::theme::{
 use crate::transcribe::{RecordingSession, TranscriptEvent};
 
 pub const TAB_FALLBACK_WIDTH: f32 = 128.0;
+const MAX_UNDO_HISTORY: usize = 200;
+const SAVE_DEBOUNCE_MS: u64 = 400;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSaveState {
+    notes_meeting_id: Option<i64>,
+    title_meeting_id: Option<i64>,
+    generation: u64,
+}
+
+impl PendingSaveState {
+    fn mark_notes_dirty(&mut self, mid: i64) -> u64 {
+        self.notes_meeting_id = Some(mid);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn mark_title_dirty(&mut self, mid: i64) -> u64 {
+        self.title_meeting_id = Some(mid);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn has_pending_for(&self, mid: i64) -> bool {
+        self.notes_meeting_id == Some(mid) || self.title_meeting_id == Some(mid)
+    }
+
+    fn clear_for(&mut self, mid: i64) {
+        let mut cleared = false;
+        if self.notes_meeting_id == Some(mid) {
+            self.notes_meeting_id = None;
+            cleared = true;
+        }
+        if self.title_meeting_id == Some(mid) {
+            self.title_meeting_id = None;
+            cleared = true;
+        }
+        if cleared {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn clear_title_for(&mut self, mid: i64) {
+        if self.title_meeting_id == Some(mid) {
+            self.title_meeting_id = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn take_if_epoch(&mut self, epoch: u64) -> Option<(Option<i64>, Option<i64>)> {
+        if self.generation != epoch {
+            return None;
+        }
+        Some(self.take_all())
+    }
+
+    fn take_all(&mut self) -> (Option<i64>, Option<i64>) {
+        let notes_mid = self.notes_meeting_id.take();
+        let title_mid = self.title_meeting_id.take();
+        if notes_mid.is_some() || title_mid.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        (notes_mid, title_mid)
+    }
+}
+
+fn push_undo_capped(stack: &mut VecDeque<String>, snapshot: String, max_len: usize) {
+    if max_len == 0 {
+        stack.clear();
+        return;
+    }
+    while stack.len() >= max_len {
+        stack.pop_front();
+    }
+    stack.push_back(snapshot);
+}
+
+/// Dispatch a keydown event against `note_doc`, invoking `snapshot_before_edit`
+/// only for mutating keys (`tab`, `enter`, `backspace`, `space`, printable chars)
+/// and never for cursor movement keys (`left`, `right`, `up`, `down`, `home`, `end`).
+/// Returns `(pre_edit_snapshot, changed, clear_slash_menu)`.
+fn apply_note_key(
+    note_doc: &mut NoteDoc,
+    key: &str,
+    key_char: Option<&str>,
+    shift: bool,
+    mut snapshot_before_edit: impl FnMut(&NoteDoc) -> String,
+) -> (Option<String>, bool, bool) {
+    match key {
+        "left" => {
+            note_doc.move_left(shift);
+            (None, false, false)
+        }
+        "right" => {
+            note_doc.move_right(shift);
+            (None, false, false)
+        }
+        "up" => {
+            note_doc.move_up(shift);
+            (None, false, false)
+        }
+        "down" => {
+            note_doc.move_down(shift);
+            (None, false, false)
+        }
+        "home" => {
+            note_doc.move_home(shift);
+            (None, false, false)
+        }
+        "end" => {
+            note_doc.move_end(shift);
+            (None, false, false)
+        }
+        "tab" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.indent_current(shift);
+            (Some(prev), changed, false)
+        }
+        "enter" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.enter();
+            (Some(prev), changed, false)
+        }
+        "backspace" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.backspace();
+            (Some(prev), changed, false)
+        }
+        "space" => {
+            let prev = snapshot_before_edit(note_doc);
+            let changed = note_doc.insert_str(" ");
+            (Some(prev), changed, true)
+        }
+        _ => {
+            if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
+                let prev = snapshot_before_edit(note_doc);
+                let changed = note_doc.insert_str(ch);
+                (Some(prev), changed, false)
+            } else {
+                (None, false, false)
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct NoteTab {
@@ -204,8 +349,9 @@ pub struct RootView {
     title_anchor: Option<usize>,
     title_selecting: bool,
     title_origin_x: Rc<Cell<f32>>,
-    undo_stack: Vec<String>,
+    undo_stack: VecDeque<String>,
     redo_stack: Vec<String>,
+    pending_saves: PendingSaveState,
     view_mode: NoteViewMode,
     view_mode_progress: f32,
     view_mode_target: f32,
@@ -214,7 +360,7 @@ pub struct RootView {
     // Peeklet-identical 530ms blinking cursor state
     caret_blink_epoch: Instant,
     last_caret_visible: bool,
-    blink_started: bool,
+    blink_task: Option<gpui::Task<()>>,
     segments: Vec<TranscriptSegment>,
     selected_segments: HashSet<i64>,
     transcript_expanded: bool,
@@ -228,6 +374,7 @@ pub struct RootView {
     recording_meeting_id: Option<i64>,
     sticky_pill_meeting_id: Option<i64>,
     recording_session: Option<RecordingSession>,
+    recording_poll_task: Option<gpui::Task<()>>,
     recording_status: Option<String>,
     recording_active_channel: Option<SpeakerChannel>,
     recording_partial: Option<(SpeakerChannel, String)>,
@@ -273,9 +420,15 @@ pub struct RootView {
     selected_llm: String,
     model_download: Option<Arc<Mutex<DownloadProgress>>>,
     model_download_snapshot: Option<DownloadProgress>,
+    model_readiness: HashMap<String, bool>,
+    model_readiness_loaded: bool,
+    model_readiness_gen: u64,
 
     // Speaker diarization & voiceprint profile state
     speakers: Vec<SpeakerProfileRecord>,
+    speaker_clips_cache: HashMap<i64, Vec<SpeakerSampleFile>>,
+    speaker_clips_gen: HashMap<i64, u64>,
+    speaker_clips_popover_gen: u64,
 
     // Offline Events & Home Calendar state
     standalone_events: Vec<StandaloneEventRecord>,
@@ -309,6 +462,7 @@ pub struct RootView {
     open_speaker_clips_id: Option<i64>,
     last_speaker_clips_id: Option<i64>,
     sample_player: Option<SamplePlayer>,
+    sample_poll_task: Option<gpui::Task<()>>,
     editing_speaker_id: Option<i64>,
     editing_speaker_name: String,
     enroll_session: Option<VoiceEnrollSession>,
@@ -495,8 +649,9 @@ impl RootView {
             title_anchor: None,
             title_selecting: false,
             title_origin_x: Rc::new(Cell::new(0.0)),
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            pending_saves: PendingSaveState::default(),
             view_mode: NoteViewMode::MyNotes,
             view_mode_progress: 0.0,
             view_mode_target: 0.0,
@@ -504,7 +659,7 @@ impl RootView {
             focus_target: FocusTarget::Notes,
             caret_blink_epoch: Instant::now(),
             last_caret_visible: true,
-            blink_started: false,
+            blink_task: None,
             segments: Vec::new(),
             selected_segments: HashSet::new(),
             transcript_expanded: false,
@@ -517,6 +672,7 @@ impl RootView {
             recording_meeting_id: None,
             sticky_pill_meeting_id: None,
             recording_session: None,
+            recording_poll_task: None,
             recording_status: None,
             recording_active_channel: None,
             recording_partial: None,
@@ -558,11 +714,18 @@ impl RootView {
             selected_llm,
             model_download: None,
             model_download_snapshot: None,
+            model_readiness: HashMap::new(),
+            model_readiness_loaded: false,
+            model_readiness_gen: 0,
             speakers,
+            speaker_clips_cache: HashMap::new(),
+            speaker_clips_gen: HashMap::new(),
+            speaker_clips_popover_gen: 0,
             diarize_enabled,
             open_speaker_clips_id: None,
             last_speaker_clips_id: None,
             sample_player: None,
+            sample_poll_task: None,
             editing_speaker_id: None,
             editing_speaker_name: String::new(),
             enroll_session: None,
@@ -585,6 +748,7 @@ impl RootView {
             if diarize_enabled { 1.0 } else { 0.0 },
         );
         view.sync_active_meeting();
+        view.refresh_model_readiness(cx);
         // Background tray command poller + live recording badge sync (20ms for instant popup spawn)
         cx.spawn(async move |this, cx| {
             loop {
@@ -624,6 +788,18 @@ impl RootView {
             .or_else(|| self.tabs.get(self.active_tab).map(|t| TabTarget::Meeting(t.meeting_id)))
     }
 
+    /// Mark the cached Home scheduled events list dirty so the next Home render
+    /// recomputes it from `meetings`, `standalone_events`, `spaces`, and `folders`.
+    fn mark_home_events_dirty(&mut self) {
+        self.home_events_dirty = true;
+    }
+
+    /// Decide whether a render frame should refresh `home_scheduled_cache`.
+    /// Only Home frames consume `home_scheduled_cache`; `render_event_popover` does not.
+    pub(crate) fn should_refresh_home_events(on_home: bool, home_events_dirty: bool) -> bool {
+        on_home && home_events_dirty
+    }
+
     fn commit_placeholder_title_if_empty(&mut self) {
         let Some(mid) = self.active_meeting_id else {
             return;
@@ -637,7 +813,9 @@ impl RootView {
             if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
                 m.title = "Untitled meeting".into();
             }
+            self.mark_home_events_dirty();
             self.store.update_meeting_title(mid, "Untitled meeting");
+            self.pending_saves.clear_title_for(mid);
             self.sync_tab_title_for(mid, "Untitled meeting");
             self.title_cursor = "Untitled meeting".len();
             self.title_anchor = None;
@@ -649,6 +827,7 @@ impl RootView {
         if let Some(TabTarget::Meeting(mid)) = target {
             if self.active_meeting_id != Some(mid) {
                 self.commit_placeholder_title_if_empty();
+                self.flush_pending_saves();
                 self.active_meeting_id = Some(mid);
                 self.block_text_bounds.borrow_mut().clear();
                 self.enhanced_text_bounds.borrow_mut().clear();
@@ -697,6 +876,7 @@ impl RootView {
             }
         } else {
             self.commit_placeholder_title_if_empty();
+            self.flush_pending_saves();
             self.active_meeting_id = None;
             self.selected_segments.clear();
             self.clear_fades_with_prefix("tr-bub-");
@@ -1104,6 +1284,9 @@ impl RootView {
         if self.recording_meeting_id == Some(leaving_mid) {
             return false;
         }
+        if self.pending_saves.has_pending_for(leaving_mid) {
+            self.flush_pending_saves();
+        }
         let is_empty = self
             .meetings
             .iter()
@@ -1117,8 +1300,10 @@ impl RootView {
         if !is_empty {
             return false;
         }
+        self.pending_saves.clear_for(leaving_mid);
         self.store.delete_meeting(leaving_mid);
         self.meetings.retain(|m| m.id != leaving_mid);
+        self.mark_home_events_dirty();
         if let Some(pos) = self.tabs.iter().position(|t| t.meeting_id == leaving_mid) {
             self.tabs.remove(pos);
             if self.tabs.is_empty() {
@@ -1307,9 +1492,14 @@ impl RootView {
             cx.notify();
             return;
         }
+        if self.active_meeting_id == Some(tab_id) {
+            self.flush_pending_saves();
+        }
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == tab_id && m.title.trim().is_empty()) {
             m.title = "Untitled meeting".into();
             self.store.update_meeting_title(tab_id, "Untitled meeting");
+            self.pending_saves.clear_title_for(tab_id);
+            self.mark_home_events_dirty();
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.meeting_id == tab_id) {
             self.tabs.remove(idx);
@@ -1907,6 +2097,7 @@ impl RootView {
                 cx.notify();
             }
             TrayCommand::Quit => {
+                self.flush_pending_saves();
                 if self.recording_session.is_some() {
                     self.stop_active_recording(cx);
                 }
@@ -1933,19 +2124,19 @@ impl RootView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(prev) = self.undo_stack.pop_back() {
             self.redo_stack.push(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&prev);
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.note_doc.to_markdown());
+            self.push_undo(self.note_doc.to_markdown());
             self.note_doc = NoteDoc::from_markdown(&next);
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
@@ -1970,6 +2161,7 @@ impl RootView {
             self.store.update_folder_icon(id, icon, color);
             self.folders = self.store.folders();
         }
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -2018,6 +2210,9 @@ impl RootView {
             }
             page => {
                 self.active_page = Some(page);
+                if page == TabTarget::Models {
+                    self.refresh_model_readiness(cx);
+                }
             }
         }
         self.sync_active_meeting();
@@ -2055,6 +2250,7 @@ impl RootView {
             "",
         );
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         self.open_or_focus(TabTarget::Meeting(mid), cx);
         self.untouched_new_meeting_id = Some(mid);
         self.focus_target = FocusTarget::Title;
@@ -2237,6 +2433,7 @@ impl RootView {
         self.spaces = self.store.spaces();
         self.folders = self.store.folders();
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         // Prune open tabs whose meeting was cascaded away
         let valid_ids: std::collections::HashSet<i64> =
             self.meetings.iter().map(|m| m.id).collect();
@@ -2264,6 +2461,7 @@ impl RootView {
         self.store.delete_folder(folder_id);
         self.folders = self.store.folders();
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         if matches!(self.active_page, Some(TabTarget::Folder(fid)) if fid == folder_id) {
             self.active_page = Some(TabTarget::Home);
         }
@@ -2485,17 +2683,20 @@ impl RootView {
                 self.store
                     .update_space(sid, name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
+                self.mark_home_events_dirty();
             }
             (Some(fid), CreateModalKind::Folder { space_id }) => {
                 self.store
                     .update_folder(fid, space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
+                self.mark_home_events_dirty();
             }
             (None, CreateModalKind::Space) => {
                 let sid = self
                     .store
                     .create_space(name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
+                self.mark_home_events_dirty();
                 self.open_or_focus(TabTarget::Space(sid), cx);
             }
             (None, CreateModalKind::Folder { space_id }) => {
@@ -2503,6 +2704,7 @@ impl RootView {
                     .store
                     .create_folder(space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
+                self.mark_home_events_dirty();
                 self.open_or_focus(TabTarget::Folder(fid), cx);
             }
             (Some(sp_id), CreateModalKind::Speaker) => {
@@ -2530,8 +2732,10 @@ impl RootView {
                 self.speakers = self.store.speakers();
                 self.open_speaker_clips_id = Some(sp_id);
                 self.last_speaker_clips_id = Some(sp_id);
+                self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
                 self.animate_fade("sp-clips-pop", 1.0, cx);
                 self.enroll_status = None;
+                self.refresh_speaker_clips(sp_id, true, cx);
             }
         }
         self.close_create_modal(cx);
@@ -2555,8 +2759,81 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn is_model_ready(&self, model_id: &str) -> bool {
+        self.model_readiness.get(model_id).copied().unwrap_or(false)
+    }
+
+    pub fn refresh_model_readiness(&mut self, cx: &mut Context<Self>) {
+        self.model_readiness_gen = self.model_readiness_gen.wrapping_add(1);
+        let task_gen = self.model_readiness_gen;
+        cx.spawn(async move |this, cx| {
+            let refreshed = cx
+                .background_executor()
+                .spawn(async move { models::probe_all_models_readiness() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if apply_model_readiness_snapshot(
+                    &mut root.model_readiness,
+                    &mut root.model_readiness_loaded,
+                    root.model_readiness_gen,
+                    task_gen,
+                    refreshed,
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_models_folder(&mut self, cx: &mut Context<Self>) {
+        models::open_models_folder();
+        self.refresh_model_readiness(cx);
+    }
+
+    pub fn refresh_speaker_clips(
+        &mut self,
+        speaker_id: i64,
+        require_open_popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next_gen = self
+            .speaker_clips_gen
+            .get(&speaker_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.speaker_clips_gen.insert(speaker_id, next_gen);
+        let popover_gen = self.speaker_clips_popover_gen;
+        cx.spawn(async move |this, cx| {
+            let refreshed = cx
+                .background_executor()
+                .spawn(async move { list_speaker_samples(speaker_id) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let speaker_exists = root.speakers.iter().any(|s| s.id == speaker_id);
+                if apply_speaker_clips_snapshot(
+                    &mut root.speaker_clips_cache,
+                    &root.speaker_clips_gen,
+                    root.open_speaker_clips_id,
+                    root.speaker_clips_popover_gen,
+                    speaker_id,
+                    next_gen,
+                    require_open_popover,
+                    popover_gen,
+                    speaker_exists,
+                    refreshed,
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn uninstall_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
         models::delete_model_files(model_id);
+        self.model_readiness.insert(model_id.to_string(), false);
         if self
             .model_download_snapshot
             .as_ref()
@@ -2565,6 +2842,7 @@ impl RootView {
             self.model_download_snapshot = None;
         }
         cx.notify();
+        self.refresh_model_readiness(cx);
     }
 
     // ---------- Meeting Editor & Transcript Controls ----------
@@ -2585,14 +2863,14 @@ impl RootView {
                         if self.note_doc.cursor_col > 0 {
                             self.note_doc.cursor_col -= 1;
                         }
-                        self.undo_stack.push(prev);
+                        self.push_undo(prev);
                         self.redo_stack.clear();
-                        self.save_active_notes();
+                        self.save_active_notes(cx);
                     }
                 } else {
-                    self.undo_stack.push(prev);
+                    self.push_undo(prev);
                     self.redo_stack.clear();
-                    self.save_active_notes();
+                    self.save_active_notes(cx);
                 }
             }
             self.reset_caret_blink();
@@ -2612,9 +2890,9 @@ impl RootView {
             self.note_doc.anchor = None;
         }
         self.note_doc.insert_str(&format!("@speaker[{name}] "));
-        self.undo_stack.push(prev);
+        self.push_undo(prev);
         self.redo_stack.clear();
-        self.save_active_notes();
+        self.save_active_notes(cx);
         self.focus_target = FocusTarget::Notes;
         self.reset_caret_blink();
         cx.notify();
@@ -2630,8 +2908,10 @@ impl RootView {
         if let Some(sp_id) = matched_id {
             self.open_speaker_clips_id = Some(sp_id);
             self.last_speaker_clips_id = Some(sp_id);
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.fades.insert("sp-clips-pop".to_string(), 0.0);
             self.animate_fade("sp-clips-pop", 1.0, cx);
+            self.refresh_speaker_clips(sp_id, true, cx);
             cx.notify();
         }
     }
@@ -2785,31 +3065,84 @@ impl RootView {
         self.last_caret_visible = true;
     }
 
-    fn ensure_blink_loop(&mut self, cx: &mut Context<Self>) {
-        if self.blink_started {
+    fn next_caret_blink_delay(&self) -> Duration {
+        const PERIOD_MS: u128 = 530;
+        let elapsed_ms = self.caret_blink_epoch.elapsed().as_millis();
+        let rem_ms = PERIOD_MS - (elapsed_ms % PERIOD_MS);
+        Duration::from_millis(rem_ms.max(1) as u64)
+    }
+
+    fn has_active_caret(&self, window: &Window) -> bool {
+        self.has_active_caret_for_focus(window.is_window_active(), self.focus.is_focused(window))
+    }
+
+    fn has_active_caret_for_focus(&self, window_active: bool, root_focused: bool) -> bool {
+        if !window_active || !root_focused {
+            return false;
+        }
+        if let Some(modal) = self.create_modal.as_ref() {
+            return !modal.closing
+                && (modal.focused_field == CreateModalField::Name
+                    || (modal.focused_field == CreateModalField::Description
+                        && modal.kind != CreateModalKind::Speaker));
+        }
+        if let Some(modal) = self.speaker_merge_modal.as_ref() {
+            return !modal.closing && matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
+        }
+        if self.settings_modal_open {
+            return self.settings_tab == SettingsTab::Dictionary;
+        }
+        if self.delete_modal.is_some() || self.event_modal.is_some() {
+            return false;
+        }
+        if !matches!(self.current_target(), Some(TabTarget::Meeting(_)))
+            || self.active_meeting_id.is_none()
+        {
+            return false;
+        }
+        match self.focus_target {
+            FocusTarget::Title => self.title_selection_range().is_none(),
+            FocusTarget::Notes => self.view_mode == NoteViewMode::MyNotes,
+            FocusTarget::TranscriptSearch => self.transcript_search_open,
+            FocusTarget::SpeakerName => false,
+        }
+    }
+
+    fn sync_blink_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.has_active_caret(window) {
+            self.blink_task = None;
             return;
         }
-        self.blink_started = true;
-        cx.spawn(async move |this, cx| {
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.last_caret_visible = self.caret_visible();
+        let initial_delay = self.next_caret_blink_delay();
+        self.blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut delay = initial_delay;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let alive = this
-                    .update(cx, |root, cx| {
+                cx.background_executor().timer(delay).await;
+                let next_delay = this
+                    .update_in(cx, |root, window, cx| {
+                        if !root.has_active_caret(window) {
+                            root.blink_task = None;
+                            return None;
+                        }
                         let vis = root.caret_visible();
                         if vis != root.last_caret_visible {
                             root.last_caret_visible = vis;
                             cx.notify();
                         }
+                        Some(root.next_caret_blink_delay())
                     })
-                    .is_ok();
-                if !alive {
+                    .ok()
+                    .flatten();
+                let Some(next) = next_delay else {
                     break;
-                }
+                };
+                delay = next;
             }
-        })
-        .detach();
+        }));
     }
 
     fn sync_view_tab_expands(&mut self, cx: &mut Context<Self>) {
@@ -3007,9 +3340,9 @@ impl RootView {
                 .entry(val_key.clone())
                 .or_insert(if now_checked { 0.0 } else { 1.0 });
             self.animate_fade(&val_key, if now_checked { 1.0 } else { 0.0 }, cx);
-            self.undo_stack.push(prev);
+            self.push_undo(prev);
             self.redo_stack.clear();
-            self.save_active_notes();
+            self.save_active_notes(cx);
             cx.notify();
         }
     }
@@ -3039,6 +3372,7 @@ impl RootView {
         );
         m.enhanced_notes = updated.clone();
         self.store.update_meeting_enhanced_notes(mid, &updated);
+        self.mark_home_events_dirty();
         self.enhanced_doc = NoteDoc::from_enhanced_markdown(&updated);
         cx.notify();
     }
@@ -3208,6 +3542,9 @@ impl RootView {
                 } else {
                     None
                 };
+                if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
+                    self.flush_pending_saves();
+                }
                 if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                     if is_enhanced {
                         let updated = update_note_markdown_block(
@@ -3250,7 +3587,7 @@ impl RootView {
                 }
             }
         }
-        self.home_events_dirty = true;
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3261,7 +3598,7 @@ impl RootView {
                 self.standalone_events = self.store.list_standalone_events();
             }
         }
-        self.home_events_dirty = true;
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3293,6 +3630,9 @@ impl RootView {
                 is_enhanced,
                 block_idx,
             } => {
+                if !is_enhanced && self.active_meeting_id == Some(meeting_id) {
+                    self.flush_pending_saves();
+                }
                 if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
                     let src = if is_enhanced {
                         &m.enhanced_notes
@@ -3333,6 +3673,7 @@ impl RootView {
                 }
             }
         }
+        self.mark_home_events_dirty();
         cx.notify();
     }
 
@@ -3493,6 +3834,7 @@ impl RootView {
                         root.model_download_snapshot = snap;
                         if done {
                             root.model_download = None;
+                            root.refresh_model_readiness(cx);
                             cx.notify();
                             return false;
                         }
@@ -3748,10 +4090,20 @@ impl RootView {
                             }
                             if self.open_speaker_clips_id == Some(fid) {
                                 self.open_speaker_clips_id = None;
+                                self.speaker_clips_popover_gen =
+                                    self.speaker_clips_popover_gen.wrapping_add(1);
                             }
                             if self.last_speaker_clips_id == Some(fid) {
                                 self.last_speaker_clips_id = None;
                             }
+                            self.speaker_clips_cache.remove(&fid);
+                            let next_gen = self
+                                .speaker_clips_gen
+                                .get(&fid)
+                                .copied()
+                                .unwrap_or(0)
+                                .wrapping_add(1);
+                            self.speaker_clips_gen.insert(fid, next_gen);
                             self.store.reassign_speaker_everywhere(
                                 fid,
                                 Some(to_id),
@@ -3765,6 +4117,9 @@ impl RootView {
                             &merged_embs,
                             total_samples,
                         );
+                        if !from_ids.is_empty() {
+                            self.refresh_speaker_clips(to_id, false, cx);
+                        }
                     }
                 }
                 // Also reassign any non-saved (transcript-only or Unknown) groups in this note
@@ -3826,6 +4181,7 @@ impl RootView {
             if let Some(session) = self.recording_session.take() {
                 session.stop();
             }
+            self.recording_poll_task = None;
             self.recording_meeting_id = None;
             self.recording_active_channel = None;
             self.recording_partial = None;
@@ -3845,8 +4201,10 @@ impl RootView {
             }
             self.persist_tabs();
         }
+        self.pending_saves.clear_for(meeting_id);
         self.store.delete_meeting(meeting_id);
         self.meetings = self.store.meetings();
+        self.mark_home_events_dirty();
         self.fades.remove(&format!("row-hov-{meeting_id}"));
         self.fade_targets.remove(&format!("row-hov-{meeting_id}"));
         self.fades.remove(&format!("row-del-{meeting_id}"));
@@ -3865,6 +4223,7 @@ impl RootView {
             let (ins, outs) = crate::audio::list_audio_devices();
             self.audio_inputs = ins;
             self.audio_outputs = outs;
+            self.refresh_model_readiness(cx);
             self.start_transcript_popover_fade(cx);
         }
         cx.notify();
@@ -3874,6 +4233,7 @@ impl RootView {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.audio_settings_open = false;
+            self.refresh_model_readiness(cx);
             self.start_transcript_popover_fade(cx);
         }
         cx.notify();
@@ -4118,6 +4478,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.restricted_speaker_ids.clear();
         }
+        self.mark_home_events_dirty();
         if self.recording_meeting_id == Some(mid) {
             if let Some(session) = self.recording_session.as_ref() {
                 session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
@@ -4149,6 +4510,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.restricted_speaker_ids = next_ids.clone();
         }
+        self.mark_home_events_dirty();
         if self.recording_meeting_id == Some(mid) {
             if let Some(session) = self.recording_session.as_ref() {
                 session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
@@ -4569,6 +4931,7 @@ impl RootView {
                     if let Some(m_mut) = self.meetings.iter_mut().find(|x| x.id == target_mid) {
                         m_mut.enhanced_notes = partial.clone();
                     }
+                    self.mark_home_events_dirty();
                     if self.active_meeting_id == Some(target_mid) {
                         self.enhanced_doc = NoteDoc::from_enhanced_markdown(&partial);
                         self.refresh_enhanced_caches();
@@ -4612,6 +4975,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
             m.template_id = template_id.to_string();
         }
+        self.mark_home_events_dirty();
         self.clear_fades_with_prefix("enh-menu-regen");
         // Keep the template menu open so the user can click Regenerate when ready.
         cx.notify();
@@ -4628,6 +4992,7 @@ impl RootView {
         // Sequential memory lifecycle: stop & unload Parakeet before loading Qwen3
         if let Some(rec) = self.recording_session.take() {
             rec.stop();
+            self.recording_poll_task = None;
             self.recording_meeting_id = None;
             self.audio_level = 0.0;
         }
@@ -4649,6 +5014,7 @@ impl RootView {
             return;
         };
 
+        self.flush_pending_saves();
         let Some(meeting) = self.meetings.iter().find(|m| m.id == mid).cloned() else {
             return;
         };
@@ -4660,6 +5026,7 @@ impl RootView {
         if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
             m.enhanced_notes.clear();
         }
+        self.mark_home_events_dirty();
         self.enhanced_doc = NoteDoc::from_markdown("");
         self.enhanced_from_user.clear();
         self.enhanced_grounded.clear();
@@ -4684,6 +5051,10 @@ impl RootView {
 
         // Poll streamed tokens, live stage logs & shimmer animation frames without blocking GPUI
         cx.spawn(async move |this, cx| {
+            const PREVIEW_THROTTLE: Duration = Duration::from_millis(120);
+            let mut preview_dirty = false;
+            let mut last_preview_at: Option<Instant> = None;
+            let mut was_active_meeting = true;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(32))
@@ -4694,15 +5065,9 @@ impl RootView {
                             return false;
                         };
                         let target_mid = session.meeting_id;
+                        let is_active = root.active_meeting_id == Some(target_mid);
                         let events = session.drain_events();
-                        if events.is_empty() {
-                            if root.active_meeting_id == Some(target_mid)
-                                && root.view_mode == NoteViewMode::Enhanced
-                            {
-                                cx.notify();
-                            }
-                            return true;
-                        }
+                        let had_events = !events.is_empty();
                         let mut finished = false;
                         for ev in events {
                             match ev {
@@ -4715,15 +5080,8 @@ impl RootView {
                                         root.meetings.iter_mut().find(|m| m.id == target_mid)
                                     {
                                         m.enhanced_notes.push_str(&tok);
-                                        if root.active_meeting_id == Some(target_mid) {
-                                            let preview =
-                                                crate::enhance::normalize_enhanced_markdown(
-                                                    &m.enhanced_notes,
-                                                    &m.title,
-                                                );
-                                            root.enhanced_doc =
-                                                NoteDoc::from_enhanced_markdown(&preview);
-                                        }
+                                        preview_dirty = true;
+                                        root.mark_home_events_dirty();
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
@@ -4741,7 +5099,8 @@ impl RootView {
                                         {
                                             m.enhanced_notes = final_md.clone();
                                         }
-                                        if root.active_meeting_id == Some(target_mid) {
+                                        root.mark_home_events_dirty();
+                                        if is_active {
                                             root.enhanced_doc =
                                                 NoteDoc::from_enhanced_markdown(&final_md);
                                             root.refresh_enhanced_caches();
@@ -4755,6 +5114,7 @@ impl RootView {
                                         frozen_secs,
                                         cx,
                                     );
+                                    preview_dirty = false;
                                     finished = true;
                                 }
                                 EnhanceEvent::Error(err) => {
@@ -4763,10 +5123,48 @@ impl RootView {
                                 }
                             }
                         }
+
+                        // If the user switched back to the enhancing meeting, ensure we flush
+                        // the normalized preview on the next eligible tick.
+                        if !finished && is_active && !was_active_meeting {
+                            if root
+                                .meetings
+                                .iter()
+                                .find(|m| m.id == target_mid)
+                                .is_some_and(|m| !m.enhanced_notes.is_empty())
+                            {
+                                preview_dirty = true;
+                            }
+                        }
+                        was_active_meeting = is_active;
+
+                        let mut rebuilt_preview = false;
+                        if !finished
+                            && preview_dirty
+                            && is_active
+                            && last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_THROTTLE)
+                        {
+                            if let Some(m) = root.meetings.iter().find(|m| m.id == target_mid) {
+                                let preview = crate::enhance::normalize_enhanced_markdown(
+                                    &m.enhanced_notes,
+                                    &m.title,
+                                );
+                                root.enhanced_doc = NoteDoc::from_enhanced_markdown(&preview);
+                                preview_dirty = false;
+                                last_preview_at = Some(Instant::now());
+                                rebuilt_preview = true;
+                            }
+                        }
+
                         if finished {
                             root.enhance_session = None;
                         }
-                        cx.notify();
+                        if had_events
+                            || rebuilt_preview
+                            || (is_active && root.view_mode == NoteViewMode::Enhanced)
+                        {
+                            cx.notify();
+                        }
                         !finished
                     })
                     .unwrap_or(false);
@@ -4805,6 +5203,11 @@ impl RootView {
         if let Some(session) = self.recording_session.take() {
             session.stop();
         }
+        self.recording_poll_task = None;
+        self.recording_meeting_id = None;
+        self.recording_active_channel = None;
+        self.recording_partial = None;
+        self.audio_level = 0.0;
 
         // Resolve active ASR model (fall back to Parakeet v3 if an unimplemented placeholder is selected)
         let active_asr_id = if models::is_asr_model_id(&self.selected_asr) {
@@ -4878,8 +5281,12 @@ impl RootView {
         self.animate_fade("rec-pill-exp", 1.0, cx);
         cx.notify();
 
+        self.start_recording_poll_loop(cx);
+    }
+
+    fn start_recording_poll_loop(&mut self, cx: &mut Context<Self>) {
         // Poll live audio levels & transcription events at ~15 FPS (low CPU, smooth animations)
-        cx.spawn(async move |this, cx| {
+        self.recording_poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(65))
@@ -4887,6 +5294,7 @@ impl RootView {
                 let keep_going = this
                     .update(cx, |root, cx| {
                         let Some(session) = root.recording_session.as_ref() else {
+                            root.recording_poll_task = None;
                             root.recording_meeting_id = None;
                             root.recording_active_channel = None;
                             root.recording_partial = None;
@@ -4966,6 +5374,9 @@ impl RootView {
                                         rec_mid, &name, new_id, color_idx,
                                     );
                                     root.speakers = root.store.speakers();
+                                    if !clips.is_empty() {
+                                        root.refresh_speaker_clips(new_id, false, cx);
+                                    }
                                     if let Some(session) = root.recording_session.as_ref() {
                                         let live_name = root
                                             .speakers
@@ -5088,6 +5499,7 @@ impl RootView {
 
                         if stopped {
                             root.recording_session = None;
+                            root.recording_poll_task = None;
                             root.recording_meeting_id = None;
                             root.recording_active_channel = None;
                             root.recording_partial = None;
@@ -5120,8 +5532,7 @@ impl RootView {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub fn toggle_diarization_enabled(&mut self, cx: &mut Context<Self>) {
@@ -5238,14 +5649,17 @@ impl RootView {
         }
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         }
         if self.last_speaker_clips_id == Some(speaker_id) {
             self.last_speaker_clips_id = None;
         }
+        self.speaker_clips_cache.remove(&speaker_id);
         delete_all_speaker_samples(speaker_id);
         self.store.delete_speaker(speaker_id);
         self.speakers = self.store.speakers();
+        self.refresh_speaker_clips(speaker_id, false, cx);
         if let Some(session) = self.recording_session.as_ref() {
             session.push_diarizer_sync(DiarizerSync::DeleteProfile {
                 speaker_id,
@@ -5262,12 +5676,15 @@ impl RootView {
     pub fn toggle_speaker_clips_popover(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id == Some(speaker_id) {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
         } else {
             self.open_speaker_clips_id = Some(speaker_id);
             self.last_speaker_clips_id = Some(speaker_id);
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.fades.insert("sp-clips-pop".to_string(), 0.0);
             self.animate_fade("sp-clips-pop", 1.0, cx);
+            self.refresh_speaker_clips(speaker_id, true, cx);
         }
         cx.notify();
     }
@@ -5275,6 +5692,7 @@ impl RootView {
     pub fn close_speaker_clips_popover(&mut self, cx: &mut Context<Self>) {
         if self.open_speaker_clips_id.is_some() {
             self.open_speaker_clips_id = None;
+            self.speaker_clips_popover_gen = self.speaker_clips_popover_gen.wrapping_add(1);
             self.animate_fade("sp-clips-pop", 0.0, cx);
             cx.notify();
         }
@@ -5292,6 +5710,7 @@ impl RootView {
         if let Some(prev) = self.sample_player.take() {
             prev.stop();
         }
+        self.sample_poll_task = None;
         if same {
             cx.notify();
             return;
@@ -5299,34 +5718,38 @@ impl RootView {
         if let Some(player) = SamplePlayer::play(path) {
             self.sample_player = Some(player);
             cx.notify();
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(30))
-                        .await;
-                    let keep = this
-                        .update(cx, |root, cx| {
-                            if root
-                                .sample_player
-                                .as_ref()
-                                .is_none_or(|p| p.is_finished())
-                            {
-                                root.sample_player = None;
-                                cx.notify();
-                                false
-                            } else {
-                                cx.notify();
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            self.start_sample_poll_loop(cx);
         }
+    }
+
+    fn start_sample_poll_loop(&mut self, cx: &mut Context<Self>) {
+        self.sample_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let keep = this
+                    .update(cx, |root, cx| {
+                        if root
+                            .sample_player
+                            .as_ref()
+                            .is_none_or(|p| p.is_finished())
+                        {
+                            root.sample_player = None;
+                            root.sample_poll_task = None;
+                            cx.notify();
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn delete_speaker_sample(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -5338,8 +5761,19 @@ impl RootView {
             if let Some(prev) = self.sample_player.take() {
                 prev.stop();
             }
+            self.sample_poll_task = None;
         }
+        let speaker_id = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .or(self.open_speaker_clips_id)
+            .or(self.last_speaker_clips_id);
         delete_speaker_sample_wav(&path);
+        if let Some(sp_id) = speaker_id {
+            self.refresh_speaker_clips(sp_id, false, cx);
+        }
         cx.notify();
     }
 
@@ -5435,6 +5869,7 @@ impl RootView {
                                     root.store.update_speaker_embeddings(sp_id, &embs, new_count);
                                     let _ = save_speaker_sample_wav(sp_id, &audio_clip);
                                     root.speakers = root.store.speakers();
+                                    root.refresh_speaker_clips(sp_id, false, cx);
                                     root.enroll_status =
                                         Some(format!("Voice clip saved for {name}."));
                                 }
@@ -5536,12 +5971,61 @@ impl RootView {
         .detach();
     }
 
-    fn save_active_notes(&mut self) {
+    fn push_undo(&mut self, snapshot: String) {
+        push_undo_capped(&mut self.undo_stack, snapshot, MAX_UNDO_HISTORY);
+    }
+
+    fn save_active_notes(&mut self, cx: &mut Context<Self>) {
         if let Some(mid) = self.active_meeting_id {
-            let md = self.note_doc.to_markdown();
-            self.store.update_meeting_raw_notes(mid, &md);
-            if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
-                m.raw_notes = md;
+            let epoch = self.pending_saves.mark_notes_dirty(mid);
+            self.schedule_debounced_save(epoch, cx);
+        }
+    }
+
+    fn schedule_title_save(&mut self, mid: i64, cx: &mut Context<Self>) {
+        let epoch = self.pending_saves.mark_title_dirty(mid);
+        self.schedule_debounced_save(epoch, cx);
+    }
+
+    fn schedule_debounced_save(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |root, _| {
+                if let Some((notes_mid, title_mid)) = root.pending_saves.take_if_epoch(epoch) {
+                    root.commit_pending_saves(notes_mid, title_mid);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn flush_pending_saves(&mut self) {
+        let (notes_mid, title_mid) = self.pending_saves.take_all();
+        self.commit_pending_saves(notes_mid, title_mid);
+    }
+
+    fn commit_pending_saves(&mut self, notes_mid: Option<i64>, title_mid: Option<i64>) {
+        if let Some(mid) = notes_mid {
+            if self.active_meeting_id == Some(mid) && self.meetings.iter().any(|m| m.id == mid) {
+                let md = self.note_doc.to_markdown();
+                self.store.update_meeting_raw_notes(mid, &md);
+                if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+                    m.raw_notes = md;
+                }
+                self.mark_home_events_dirty();
+            }
+        }
+        if let Some(mid) = title_mid {
+            if let Some(title) = self
+                .meetings
+                .iter()
+                .find(|m| m.id == mid)
+                .map(|m| m.title.clone())
+            {
+                self.store.update_meeting_title(mid, &title);
+                self.mark_home_events_dirty();
             }
         }
     }
@@ -5939,8 +6423,9 @@ impl RootView {
                                 updated = Some(m.title.clone());
                             }
                             if let Some(t) = updated {
-                                self.store.update_meeting_title(mid, &t);
+                                self.schedule_title_save(mid, cx);
                                 self.sync_tab_title_for(mid, &t);
+                                self.mark_home_events_dirty();
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -5969,8 +6454,9 @@ impl RootView {
                                 updated = Some(m.title.clone());
                             }
                             if let Some(t) = updated {
-                                self.store.update_meeting_title(mid, &t);
+                                self.schedule_title_save(mid, cx);
                                 self.sync_tab_title_for(mid, &t);
+                                self.mark_home_events_dirty();
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6014,9 +6500,9 @@ impl RootView {
                             cx.write_to_clipboard(ClipboardItem::new_string(sel));
                             let prev = self.note_doc.to_markdown();
                             if self.note_doc.delete_selection() {
-                                self.undo_stack.push(prev);
+                                self.push_undo(prev);
                                 self.redo_stack.clear();
-                                self.save_active_notes();
+                                self.save_active_notes(cx);
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6030,9 +6516,9 @@ impl RootView {
                         {
                             let prev = self.note_doc.to_markdown();
                             if self.note_doc.insert_str(&text) {
-                                self.undo_stack.push(prev);
+                                self.push_undo(prev);
                                 self.redo_stack.clear();
-                                self.save_active_notes();
+                                self.save_active_notes(cx);
                                 self.reset_caret_blink();
                                 cx.notify();
                             }
@@ -6178,8 +6664,9 @@ impl RootView {
                     }
                 }
                 if let Some(t) = updated_title {
-                    self.store.update_meeting_title(mid, &t);
+                    self.schedule_title_save(mid, cx);
                     self.sync_tab_title_for(mid, &t);
+                    self.mark_home_events_dirty();
                     cx.notify();
                 }
             }
@@ -6339,7 +6826,6 @@ impl RootView {
                     }
                 }
 
-                let prev = self.note_doc.to_markdown();
                 let extend = mods.shift;
                 let typed_slash = key_char == Some("/");
                 let col_before = self.note_doc.cursor_col;
@@ -6373,14 +6859,23 @@ impl RootView {
                         } else if key == "tab" {
                             return;
                         } else if key == "backspace" {
-                            if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
-                                if b.trailing_text.pop().is_some() {
-                                    self.save_active_notes();
-                                } else {
-                                    // Empty trailing text -> step back before `@date`
-                                    self.event_edit_stage = 0;
-                                    self.event_edit_block = None;
+                            let has_trailing = self
+                                .note_doc
+                                .blocks
+                                .get(block_before)
+                                .is_some_and(|b| !b.trailing_text.is_empty());
+                            if has_trailing {
+                                let prev = self.note_doc.to_markdown();
+                                if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
+                                    b.trailing_text.pop();
                                 }
+                                self.push_undo(prev);
+                                self.redo_stack.clear();
+                                self.save_active_notes(cx);
+                            } else {
+                                // Empty trailing text -> step back before `@date`
+                                self.event_edit_stage = 0;
+                                self.event_edit_block = None;
                             }
                             self.reset_caret_blink();
                             cx.notify();
@@ -6394,10 +6889,13 @@ impl RootView {
                         } else if !mods.control && !mods.platform && !mods.alt {
                             if let Some(ch) = key_char {
                                 if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                    let prev = self.note_doc.to_markdown();
                                     if let Some(b) = self.note_doc.blocks.get_mut(block_before) {
                                         b.trailing_text.push_str(ch);
                                     }
-                                    self.save_active_notes();
+                                    self.push_undo(prev);
+                                    self.redo_stack.clear();
+                                    self.save_active_notes(cx);
                                     self.reset_caret_blink();
                                     cx.notify();
                                     return;
@@ -6410,46 +6908,16 @@ impl RootView {
                     self.event_edit_block = None;
                 }
 
-                let changed = match key {
-                    "tab" => self.note_doc.indent_current(mods.shift),
-                    "enter" => self.note_doc.enter(),
-                    "backspace" => self.note_doc.backspace(),
-                    "left" => {
-                        self.note_doc.move_left(extend);
-                        false
-                    }
-                    "right" => {
-                        self.note_doc.move_right(extend);
-                        false
-                    }
-                    "up" => {
-                        self.note_doc.move_up(extend);
-                        false
-                    }
-                    "down" => {
-                        self.note_doc.move_down(extend);
-                        false
-                    }
-                    "home" => {
-                        self.note_doc.move_home(extend);
-                        false
-                    }
-                    "end" => {
-                        self.note_doc.move_end(extend);
-                        false
-                    }
-                    "space" => {
-                        self.slash_menu = None;
-                        self.note_doc.insert_str(" ")
-                    }
-                    _ => {
-                        if let Some(ch) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
-                            self.note_doc.insert_str(ch)
-                        } else {
-                            false
-                        }
-                    }
-                };
+                let (prev, changed, clear_slash_menu) = apply_note_key(
+                    &mut self.note_doc,
+                    key,
+                    key_char,
+                    extend,
+                    |doc| doc.to_markdown(),
+                );
+                if clear_slash_menu {
+                    self.slash_menu = None;
+                }
 
                 if typed_slash && changed {
                     self.slash_menu = Some(SlashMenuState {
@@ -6472,9 +6940,11 @@ impl RootView {
                 }
 
                 if changed {
-                    self.undo_stack.push(prev);
-                    self.redo_stack.clear();
-                    self.save_active_notes();
+                    if let Some(prev) = prev {
+                        self.push_undo(prev);
+                        self.redo_stack.clear();
+                    }
+                    self.save_active_notes(cx);
                 }
                 cx.notify();
             }
@@ -7198,7 +7668,7 @@ impl RootView {
                             self.fade("tr-diarize-vis"),
                             self.diarize_enabled,
                             self.fade("tr-diarize-act"),
-                            models::is_model_downloaded(WESPEAKER_RESNET34_ID),
+                            self.is_model_ready(WESPEAKER_RESNET34_ID),
                             self.fade("tr-diarize-hov"),
                             self.diarize_menu_open,
                             &meeting.restricted_speaker_ids,
@@ -7394,6 +7864,7 @@ impl RootView {
                                         self.selected_input_device.as_deref(),
                                         self.selected_output_device.as_deref(),
                                         &self.selected_asr,
+                                        &self.model_readiness,
                                         self.fade("rec-modal-fade"),
                                     ))
                                 },
@@ -8245,6 +8716,7 @@ impl RootView {
                         cx.listener(move |this, _, _, cx| {
                             this.store.update_meeting_folder(meeting_id, sid, None);
                             this.meetings = this.store.meetings();
+                            this.mark_home_events_dirty();
                             this.folder_picker_open = false;
                             cx.notify();
                             cx.stop_propagation();
@@ -8293,6 +8765,7 @@ impl RootView {
                             cx.listener(move |this, _, _, cx| {
                                 this.store.update_meeting_folder(meeting_id, sid, Some(fid));
                                 this.meetings = this.store.meetings();
+                                this.mark_home_events_dirty();
                                 this.folder_picker_open = false;
                                 cx.notify();
                                 cx.stop_propagation();
@@ -8348,7 +8821,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_blink_loop(cx);
+        self.sync_blink_loop(window, cx);
         let t = *theme::active(cx);
         let root = cx.entity().downgrade();
         let active_target = self.current_target();
@@ -8553,9 +9026,7 @@ impl Render for RootView {
 
         let on_home = matches!(active_target, Some(TabTarget::Home) | None);
         if !on_home {
-            // Mark events cache dirty so returning to Home picks up any edits made in notes/folders/spaces,
-            // and reset all Home hover fades so nothing stays stuck hovered on return.
-            self.home_events_dirty = true;
+            // Reset all Home hover fades so nothing stays stuck hovered on return.
             let is_home_hover = |k: &String| {
                 k.starts_with("home-evt-row-")
                     || k.starts_with("home-wk-day-")
@@ -8569,14 +9040,13 @@ impl Render for RootView {
             self.fade_targets.retain(|k, _| !is_home_hover(k));
         }
 
-        if (on_home || self.event_modal.is_some()) && self.home_events_dirty {
-            let (scheduled, _todos) = collect_home_items(
+        if Self::should_refresh_home_events(on_home, self.home_events_dirty) {
+            self.home_scheduled_cache = collect_scheduled_home_items(
                 &self.meetings,
                 &self.standalone_events,
                 &self.spaces,
                 &self.folders,
             );
-            self.home_scheduled_cache = scheduled;
             self.home_events_dirty = false;
         }
 
@@ -8627,6 +9097,7 @@ impl Render for RootView {
                     &self.home_scheduled_cache,
                     &self.fades,
                 );
+                let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                 render_collection_page(
                     &t,
                     root.clone(),
@@ -8635,7 +9106,7 @@ impl Render for RootView {
                         spaces: &self.spaces,
                         folders: &self.folders,
                     },
-                    &self.meetings,
+                    &items,
                     &self.page_scroll,
                     0.0,
                     &self.fades,
@@ -8648,6 +9119,7 @@ impl Render for RootView {
                 &self.selected_asr,
                 &self.selected_llm,
                 self.model_download_snapshot.as_ref(),
+                &self.model_readiness,
                 &self.fades,
                 self.toolbar_tooltip_display.as_deref(),
                 self.toolbar_tooltip_progress,
@@ -8666,16 +9138,17 @@ impl Render for RootView {
                 self.enroll_ui.as_ref(),
                 self.enroll_status.as_deref(),
                 self.model_download_snapshot.as_ref(),
+                &self.model_readiness,
+                &self.speaker_clips_cache,
                 &self.fades,
             ),
             Some(TabTarget::Space(sid)) => {
                 if let Some(sp) = self.spaces.iter().find(|s| s.id == sid) {
                     let folder_count = self.folders.iter().filter(|f| f.space_id == sid).count();
-                    let items: Vec<MeetingRecord> = self
+                    let items: Vec<&MeetingRecord> = self
                         .meetings
                         .iter()
                         .filter(|m| m.space_id == sid)
-                        .cloned()
                         .collect();
                     render_collection_page(
                         &t,
@@ -8687,6 +9160,7 @@ impl Render for RootView {
                         &self.fades,
                     )
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8695,7 +9169,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -8710,11 +9184,10 @@ impl Render for RootView {
                         .find(|s| s.id == fl.space_id)
                         .map(|s| s.name.as_str())
                         .unwrap_or("Space");
-                    let items: Vec<MeetingRecord> = self
+                    let items: Vec<&MeetingRecord> = self
                         .meetings
                         .iter()
                         .filter(|m| m.folder_id == Some(fid))
-                        .cloned()
                         .collect();
                     render_collection_page(
                         &t,
@@ -8726,6 +9199,7 @@ impl Render for RootView {
                         &self.fades,
                     )
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8734,7 +9208,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -8742,9 +9216,10 @@ impl Render for RootView {
                 }
             }
             Some(TabTarget::Meeting(mid)) => {
-                if let Some(m) = self.meetings.iter().find(|m| m.id == mid).cloned() {
-                    self.render_meeting_view(&t, &m, window, cx)
+                if let Some(m) = self.meetings.iter().find(|m| m.id == mid) {
+                    self.render_meeting_view(&t, m, window, cx)
                 } else {
+                    let items: Vec<&MeetingRecord> = self.meetings.iter().collect();
                     render_collection_page(
                         &t,
                         root.clone(),
@@ -8753,7 +9228,7 @@ impl Render for RootView {
                             spaces: &self.spaces,
                             folders: &self.folders,
                         },
-                        &self.meetings,
+                        &items,
                         &self.page_scroll,
                         0.0,
                         &self.fades,
@@ -9522,3 +9997,1461 @@ fn markdown_to_raw_text(md: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+impl Drop for RootView {
+    fn drop(&mut self) {
+        self.flush_pending_saves();
+    }
+}
+
+/// Apply an asynchronously probed model readiness snapshot into the cache.
+/// Returns `true` iff `cx.notify()` should be called (initial load completed or snapshot changed).
+fn apply_model_readiness_snapshot(
+    cache: &mut HashMap<String, bool>,
+    loaded: &mut bool,
+    current_gen: u64,
+    task_gen: u64,
+    refreshed: HashMap<String, bool>,
+) -> bool {
+    if current_gen != task_gen {
+        return false;
+    }
+    let initial_load = !*loaded;
+    let changed = *cache != refreshed;
+    *loaded = true;
+    if changed {
+        *cache = refreshed;
+    }
+    initial_load || changed
+}
+
+/// Apply an asynchronously loaded speaker clips snapshot into the cache.
+/// Discards stale results if a popover-triggered load was superseded or the user closed/switched
+/// the popover before completion. Returns `true` iff `cx.notify()` should be called.
+#[allow(clippy::too_many_arguments)]
+fn apply_speaker_clips_snapshot(
+    cache: &mut HashMap<i64, Vec<SpeakerSampleFile>>,
+    speaker_gens: &HashMap<i64, u64>,
+    open_popover_id: Option<i64>,
+    current_popover_gen: u64,
+    speaker_id: i64,
+    task_speaker_gen: u64,
+    require_open_popover: bool,
+    task_popover_gen: u64,
+    speaker_exists: bool,
+    refreshed: Vec<SpeakerSampleFile>,
+) -> bool {
+    if require_open_popover
+        && (open_popover_id != Some(speaker_id) || current_popover_gen != task_popover_gen)
+    {
+        return false;
+    }
+    if speaker_gens.get(&speaker_id).copied() != Some(task_speaker_gen) {
+        return false;
+    }
+    if !speaker_exists {
+        return cache.remove(&speaker_id).is_some();
+    }
+    match cache.get(&speaker_id) {
+        None => {
+            cache.insert(speaker_id, refreshed);
+            true
+        }
+        Some(existing) if existing != &refreshed => {
+            cache.insert(speaker_id, refreshed);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sample_clip(name: &str, duration_secs: f32) -> SpeakerSampleFile {
+        SpeakerSampleFile {
+            path: PathBuf::from(format!("/tmp/speakers/1/{name}")),
+            filename: name.to_string(),
+            duration_secs,
+            peaks: vec![0.25; 34],
+        }
+    }
+
+    #[test]
+    fn model_readiness_notify_dedup_and_stale_discard() {
+        let mut cache = HashMap::new();
+        let mut loaded = false;
+
+        // Initial load notifies even when all values are false.
+        let mut snap1 = HashMap::new();
+        snap1.insert(PARAKEET_V3_ID.to_string(), false);
+        assert!(apply_model_readiness_snapshot(
+            &mut cache,
+            &mut loaded,
+            1,
+            1,
+            snap1.clone()
+        ));
+        assert!(loaded);
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&false));
+
+        // Identical subsequent refresh skips notification.
+        assert!(!apply_model_readiness_snapshot(
+            &mut cache,
+            &mut loaded,
+            2,
+            2,
+            snap1.clone()
+        ));
+
+        // Stale generation is discarded without mutating cache or notifying.
+        let mut stale = HashMap::new();
+        stale.insert(PARAKEET_V3_ID.to_string(), true);
+        assert!(!apply_model_readiness_snapshot(
+            &mut cache, &mut loaded, 3, 2, stale
+        ));
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&false));
+
+        // Fresh generation with changed readiness updates cache and notifies.
+        let mut snap2 = HashMap::new();
+        snap2.insert(PARAKEET_V3_ID.to_string(), true);
+        assert!(apply_model_readiness_snapshot(
+            &mut cache, &mut loaded, 3, 3, snap2
+        ));
+        assert_eq!(cache.get(PARAKEET_V3_ID), Some(&true));
+    }
+
+    #[test]
+    fn speaker_clips_stale_popover_and_notify_dedup() {
+        let mut cache = HashMap::new();
+        let mut gens = HashMap::new();
+        gens.insert(10, 1);
+
+        let clip_a = vec![sample_clip("sample_1.wav", 2.0)];
+
+        // Popover closed before async load finished -> discarded.
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            2,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert!(cache.is_empty());
+
+        // User switched to another speaker before async load finished -> discarded.
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(20),
+            2,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert!(cache.is_empty());
+
+        // Matching open popover + generation -> initial load inserts and notifies.
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(10),
+            1,
+            10,
+            1,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+        assert_eq!(cache.get(&10), Some(&clip_a));
+
+        // Identical refresh skips notify.
+        gens.insert(10, 2);
+        assert!(!apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            Some(10),
+            1,
+            10,
+            2,
+            true,
+            1,
+            true,
+            clip_a.clone(),
+        ));
+
+        // Changed clip list updates cache and notifies (even when popover is closed for mutation refresh).
+        let clip_b = vec![
+            sample_clip("sample_1.wav", 2.0),
+            sample_clip("sample_2.wav", 3.5),
+        ];
+        gens.insert(10, 3);
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            5,
+            10,
+            3,
+            false,
+            5,
+            true,
+            clip_b.clone(),
+        ));
+        assert_eq!(cache.get(&10), Some(&clip_b));
+
+        // Deleted speaker cleans up cache entry and notifies.
+        gens.insert(10, 4);
+        assert!(apply_speaker_clips_snapshot(
+            &mut cache,
+            &gens,
+            None,
+            5,
+            10,
+            4,
+            false,
+            5,
+            false,
+            Vec::new(),
+        ));
+        assert!(!cache.contains_key(&10));
+    }
+
+    #[test]
+    fn cached_reads_match_fs_and_perform_zero_probes_on_repeat() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let tmp_root = std::env::temp_dir().join(format!(
+            "komma_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        // SAFETY: serialized by ENV_LOCK across tests in this module.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &tmp_root);
+        }
+
+        // 1. Model readiness parity (including user-dropped .gguf for KOMMA_BRIEF_1_7B_ID).
+        let parakeet_dir = models::model_dir(PARAKEET_V3_ID);
+        std::fs::create_dir_all(&parakeet_dir).unwrap();
+        let parakeet_file = parakeet_dir.join(models::files_for_model(PARAKEET_V3_ID)[0].filename);
+        std::fs::write(&parakeet_file, b"gguf-bytes").unwrap();
+
+        let brief_dir = models::model_dir(KOMMA_BRIEF_1_7B_ID);
+        std::fs::create_dir_all(&brief_dir).unwrap();
+        let custom_gguf = brief_dir.join("my-custom-finetune.gguf");
+        std::fs::write(&custom_gguf, b"custom-gguf").unwrap();
+
+        let probed = models::probe_all_models_readiness();
+        for &id in models::ALL_MODEL_IDS {
+            assert_eq!(
+                probed.get(id).copied().unwrap_or(false),
+                models::is_model_downloaded(id),
+                "readiness mismatch for {id}"
+            );
+        }
+        assert_eq!(probed.get(PARAKEET_V3_ID), Some(&true));
+        assert_eq!(probed.get(KOMMA_BRIEF_1_7B_ID), Some(&true));
+        assert_eq!(probed.get(WESPEAKER_RESNET34_ID), Some(&false));
+
+        let mut readiness_cache = HashMap::new();
+        let mut readiness_loaded = false;
+        assert!(apply_model_readiness_snapshot(
+            &mut readiness_cache,
+            &mut readiness_loaded,
+            1,
+            1,
+            probed
+        ));
+
+        // 2. Speaker clips parity (exact WAV duration and 34-bar RMS peaks).
+        let speaker_id = 42;
+        let samples: Vec<f32> = (0..16_000)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let saved_wav = save_speaker_sample_wav(speaker_id, &samples).expect("save wav");
+        let direct_clips = list_speaker_samples(speaker_id);
+        assert_eq!(direct_clips.len(), 1);
+        assert_eq!(direct_clips[0].peaks.len(), 34);
+        assert!((direct_clips[0].duration_secs - 1.0).abs() < 0.01);
+
+        let mut clips_cache = HashMap::new();
+        let mut clips_gens = HashMap::new();
+        clips_gens.insert(speaker_id, 1);
+        assert!(apply_speaker_clips_snapshot(
+            &mut clips_cache,
+            &clips_gens,
+            Some(speaker_id),
+            1,
+            speaker_id,
+            1,
+            true,
+            1,
+            true,
+            direct_clips.clone(),
+        ));
+
+        // Remove underlying files on disk to prove repeated render-path cache reads perform zero
+        // filesystem probes and return the exact cached values until an explicit refresh runs.
+        let _ = std::fs::remove_file(&parakeet_file);
+        let _ = std::fs::remove_file(&custom_gguf);
+        let _ = std::fs::remove_file(&saved_wav);
+        assert!(!models::is_model_downloaded(PARAKEET_V3_ID));
+        assert!(list_speaker_samples(speaker_id).is_empty());
+
+        for _ in 0..100 {
+            assert!(readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
+            assert!(readiness_cache.get(KOMMA_BRIEF_1_7B_ID).copied().unwrap_or(false));
+            assert_eq!(clips_cache.get(&speaker_id), Some(&direct_clips));
+        }
+
+        // After explicit background refresh, caches reflect the updated disk state.
+        let refreshed_readiness = models::probe_all_models_readiness();
+        assert!(apply_model_readiness_snapshot(
+            &mut readiness_cache,
+            &mut readiness_loaded,
+            2,
+            2,
+            refreshed_readiness
+        ));
+        assert!(!readiness_cache.get(PARAKEET_V3_ID).copied().unwrap_or(false));
+        assert!(!readiness_cache.get(KOMMA_BRIEF_1_7B_ID).copied().unwrap_or(false));
+
+        clips_gens.insert(speaker_id, 2);
+        let refreshed_clips = list_speaker_samples(speaker_id);
+        assert!(apply_speaker_clips_snapshot(
+            &mut clips_cache,
+            &clips_gens,
+            Some(speaker_id),
+            1,
+            speaker_id,
+            2,
+            false,
+            1,
+            true,
+            refreshed_clips,
+        ));
+        assert!(clips_cache.get(&speaker_id).unwrap().is_empty());
+
+        // Cleanup env and temp dir.
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use chrono::NaiveDate;
+
+    use super::*;
+    use crate::events::collect_home_items;
+    use crate::shell::calendar_ui::{compute_day_events_height, compute_week_event_presence};
+    use crate::shell::pages::{build_home_badge_maps, resolve_home_note_badge};
+
+    fn open_temp_sqlite() -> (rusqlite::Connection, std::path::PathBuf) {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "komma_root_test_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).expect("open temp sqlite db");
+        conn.execute_batch(
+            "CREATE TABLE meetings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                raw_notes TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO meetings (id, title, raw_notes) VALUES (1, 'Initial', '');",
+        )
+        .expect("init test schema");
+        (conn, path)
+    }
+
+    #[test]
+    fn cursor_movement_skips_to_markdown_while_mutating_keys_snapshot() {
+        let mut doc = NoteDoc::from_markdown("First line of notes\nSecond line of notes");
+        let mut serialize_calls = 0usize;
+
+        for key in ["left", "right", "up", "down", "home", "end"] {
+            let (prev, changed, clear_slash) =
+                apply_note_key(&mut doc, key, None, false, |d| {
+                    serialize_calls += 1;
+                    d.to_markdown()
+                });
+            assert!(prev.is_none(), "cursor key `{key}` should not snapshot");
+            assert!(!changed, "cursor key `{key}` should not report changed");
+            assert!(!clear_slash);
+        }
+        assert_eq!(
+            serialize_calls, 0,
+            "cursor movement keys must not invoke to_markdown()"
+        );
+
+        // Non-printable control key also skips serialization
+        let (prev, changed, _) = apply_note_key(&mut doc, "escape", Some("\u{1b}"), false, |d| {
+            serialize_calls += 1;
+            d.to_markdown()
+        });
+        assert!(prev.is_none());
+        assert!(!changed);
+        assert_eq!(serialize_calls, 0);
+
+        // Mutating keys invoke to_markdown() once before editing
+        let (prev, changed, _) = apply_note_key(&mut doc, "a", Some("a"), false, |d| {
+            serialize_calls += 1;
+            d.to_markdown()
+        });
+        assert!(prev.is_some());
+        assert!(changed);
+        assert_eq!(serialize_calls, 1);
+
+        let (prev, changed, clear_slash) =
+            apply_note_key(&mut doc, "space", Some(" "), false, |d| {
+                serialize_calls += 1;
+                d.to_markdown()
+            });
+        assert!(prev.is_some());
+        assert!(changed);
+        assert!(clear_slash);
+        assert_eq!(serialize_calls, 2);
+    }
+
+    #[test]
+    fn push_undo_evicts_oldest_entries_past_cap() {
+        let mut stack = VecDeque::new();
+        for i in 0..(MAX_UNDO_HISTORY + 25) {
+            push_undo_capped(&mut stack, format!("snap-{i}"), MAX_UNDO_HISTORY);
+        }
+
+        assert_eq!(stack.len(), MAX_UNDO_HISTORY);
+        assert_eq!(stack.front().map(String::as_str), Some("snap-25"));
+        assert_eq!(
+            stack.back().map(String::as_str),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 24).as_str())
+        );
+
+        // LIFO undo order is preserved
+        assert_eq!(
+            stack.pop_back().as_deref(),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 24).as_str())
+        );
+        assert_eq!(
+            stack.pop_back().as_deref(),
+            Some(format!("snap-{}", MAX_UNDO_HISTORY + 23).as_str())
+        );
+    }
+
+    #[test]
+    fn rapid_note_and_title_edits_coalesce_into_single_sqlite_write() {
+        let (conn, path) = open_temp_sqlite();
+        let mut pending = PendingSaveState::default();
+        let mut doc = NoteDoc::from_markdown("");
+        let mut title = String::new();
+        let mut note_updates = 0usize;
+        let mut title_updates = 0usize;
+
+        let mut epochs = Vec::new();
+        for ch in "Meeting notes body".chars() {
+            let s = ch.to_string();
+            let (_, changed, _) = apply_note_key(&mut doc, &s, Some(&s), false, |d| d.to_markdown());
+            assert!(changed);
+            epochs.push(pending.mark_notes_dirty(1));
+        }
+        for ch in "Quarterly Sync".chars() {
+            title.push(ch);
+            epochs.push(pending.mark_title_dirty(1));
+        }
+
+        // All earlier debounce timer epochs are ignored
+        let last_epoch = *epochs.last().unwrap();
+        for &ep in &epochs[..epochs.len() - 1] {
+            assert!(
+                pending.take_if_epoch(ep).is_none(),
+                "stale epoch {ep} must not flush"
+            );
+        }
+        assert_eq!(note_updates, 0);
+        assert_eq!(title_updates, 0);
+
+        // Only the latest epoch flushes both dirty notes and dirty title once
+        let (notes_mid, title_mid) = pending
+            .take_if_epoch(last_epoch)
+            .expect("latest epoch should flush");
+        if let Some(mid) = notes_mid {
+            let md = doc.to_markdown();
+            conn.execute(
+                "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                rusqlite::params![md, mid],
+            )
+            .unwrap();
+            note_updates += 1;
+        }
+        if let Some(mid) = title_mid {
+            conn.execute(
+                "UPDATE meetings SET title = ?1 WHERE id = ?2",
+                rusqlite::params![title, mid],
+            )
+            .unwrap();
+            title_updates += 1;
+        }
+
+        assert_eq!(note_updates, 1);
+        assert_eq!(title_updates, 1);
+
+        let (db_title, db_notes): (String, String) = conn
+            .query_row(
+                "SELECT title, raw_notes FROM meetings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(db_title, "Quarterly Sync");
+        assert_eq!(db_notes, "Meeting notes body");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn meeting_switch_flushes_immediately_and_delete_clears_pending() {
+        let (conn, path) = open_temp_sqlite();
+        let mut pending = PendingSaveState::default();
+        let mut doc = NoteDoc::from_markdown("Draft");
+        let epoch = pending.mark_notes_dirty(1);
+        let _ = pending.mark_title_dirty(1);
+        doc.insert_str(" updated");
+
+        // Immediate lifecycle flush (e.g. meeting switch / tab close / quit)
+        let (notes_mid, title_mid) = pending.take_all();
+        assert_eq!(notes_mid, Some(1));
+        assert_eq!(title_mid, Some(1));
+        conn.execute(
+            "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+            rusqlite::params![doc.to_markdown(), 1],
+        )
+        .unwrap();
+
+        // Any previously scheduled timer epoch is now invalidated
+        assert!(pending.take_if_epoch(epoch).is_none());
+
+        // Deleting a meeting clears pending dirty flags so a stale timer cannot write
+        let delete_epoch = pending.mark_notes_dirty(1);
+        let _ = pending.mark_title_dirty(1);
+        assert!(pending.has_pending_for(1));
+        pending.clear_for(1);
+        assert!(!pending.has_pending_for(1));
+        assert!(pending.take_if_epoch(delete_epoch).is_none());
+        assert_eq!(pending.take_all(), (None, None));
+
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bench_100_keystroke_burst_before_and_after() {
+        // Build a realistic multi-kilobyte (~12 KB) meeting note
+        let mut seed = String::new();
+        for i in 0..120 {
+            seed.push_str(&format!(
+                "- Discussion item {i}: reviewed architecture, milestones, and follow-up action items for Q4 rollout.\n"
+            ));
+        }
+        assert!(seed.len() > 10_000, "seed note should be multi-kilobyte");
+
+        // BEFORE: 2x to_markdown() + synchronous SQLite UPDATE per keystroke + unbounded Vec
+        let (conn_before, path_before) = open_temp_sqlite();
+        let mut doc_before = NoteDoc::from_markdown(&seed);
+        let mut undo_before: Vec<String> = Vec::new();
+        let mut updates_before = 0usize;
+        let t0 = Instant::now();
+        for i in 0..100 {
+            let prev = doc_before.to_markdown();
+            let ch = if i % 10 == 0 { " " } else { "x" };
+            let changed = doc_before.insert_str(ch);
+            if changed {
+                undo_before.push(prev);
+                let md = doc_before.to_markdown();
+                conn_before
+                    .execute(
+                        "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                        rusqlite::params![md, 1],
+                    )
+                    .unwrap();
+                updates_before += 1;
+            }
+        }
+        let before_elapsed = t0.elapsed();
+
+        // AFTER: 1x to_markdown() on mutating key + bounded VecDeque + debounced single flush
+        let (conn_after, path_after) = open_temp_sqlite();
+        let mut doc_after = NoteDoc::from_markdown(&seed);
+        let mut undo_after: VecDeque<String> = VecDeque::new();
+        let mut pending = PendingSaveState::default();
+        let mut updates_after = 0usize;
+        let mut last_epoch = 0u64;
+        let t1 = Instant::now();
+        for i in 0..100 {
+            let key = if i % 10 == 0 { "space" } else { "x" };
+            let key_char = if i % 10 == 0 { Some(" ") } else { Some("x") };
+            let (prev, changed, _) =
+                apply_note_key(&mut doc_after, key, key_char, false, |d| d.to_markdown());
+            if changed {
+                if let Some(prev) = prev {
+                    push_undo_capped(&mut undo_after, prev, MAX_UNDO_HISTORY);
+                }
+                last_epoch = pending.mark_notes_dirty(1);
+            }
+        }
+        let after_keydown_elapsed = t1.elapsed();
+        if let Some((Some(mid), _)) = pending.take_if_epoch(last_epoch) {
+            let md = doc_after.to_markdown();
+            conn_after
+                .execute(
+                    "UPDATE meetings SET raw_notes = ?1 WHERE id = ?2",
+                    rusqlite::params![md, mid],
+                )
+                .unwrap();
+            updates_after += 1;
+        }
+        let after_total_elapsed = t1.elapsed();
+
+        eprintln!(
+            "[bench_100_keystroke_burst] note_bytes={} | BEFORE: {:?} ({} SQLite UPDATEs) | AFTER keydown-only: {:?}, with debounced flush: {:?} ({} SQLite UPDATE)",
+            seed.len(),
+            before_elapsed,
+            updates_before,
+            after_keydown_elapsed,
+            after_total_elapsed,
+            updates_after
+        );
+
+        assert_eq!(updates_before, 100);
+        assert_eq!(updates_after, 1);
+        assert_eq!(doc_before.to_markdown(), doc_after.to_markdown());
+        assert!(
+            after_total_elapsed < before_elapsed,
+            "debounced path ({after_total_elapsed:?}) should be faster than synchronous per-keystroke SQLite writes ({before_elapsed:?})"
+        );
+
+        drop(conn_before);
+        drop(conn_after);
+        let _ = std::fs::remove_file(&path_before);
+        let _ = std::fs::remove_file(&path_after);
+    }
+
+    #[test]
+    fn non_home_frames_and_event_modal_do_not_trigger_home_event_refresh() {
+        // Non-Home frames never refresh home_scheduled_cache, even if dirty.
+        assert!(!RootView::should_refresh_home_events(false, false));
+        assert!(!RootView::should_refresh_home_events(false, true));
+        // Clean Home frames do not refresh.
+        assert!(!RootView::should_refresh_home_events(true, false));
+        // Dirty Home frames refresh once.
+        assert!(RootView::should_refresh_home_events(true, true));
+    }
+
+    #[test]
+    fn regression_render_does_not_dirty_on_non_home_or_collect_undated_todos() {
+        let src = include_str!("root.rs");
+        let render_start = src
+            .find("impl Render for RootView")
+            .expect("impl Render for RootView must exist");
+        let tests_start = src[render_start..]
+            .find("#[cfg(test)]")
+            .map(|offset| render_start + offset)
+            .unwrap_or(src.len());
+        let render_body = &src[render_start..tests_start];
+        let on_home_block_start = render_body
+            .find("if !on_home {")
+            .expect("if !on_home block must exist in RootView::render");
+        let on_home_block_end = render_body[on_home_block_start..]
+            .find("if Self::should_refresh_home_events")
+            .expect("should_refresh_home_events check must exist in RootView::render");
+        let non_home_block =
+            &render_body[on_home_block_start..on_home_block_start + on_home_block_end];
+
+        assert!(
+            !non_home_block.contains("home_events_dirty = true")
+                && !non_home_block.contains("mark_home_events_dirty"),
+            "Regression: !on_home must not unconditionally dirty home_events_dirty"
+        );
+        assert!(
+            !render_body.contains("on_home || self.event_modal.is_some()"),
+            "Regression: event_modal.is_some() must not trigger Home event collection on non-Home tabs"
+        );
+        assert!(
+            !render_body.contains("collect_home_items("),
+            "Regression: RootView::render must use collect_scheduled_home_items instead of collect_home_items"
+        );
+        assert!(
+            !render_body.contains("let items: Vec<MeetingRecord>"),
+            "Regression: Space and Folder views must borrow Vec<&MeetingRecord> without cloning"
+        );
+    }
+
+    #[test]
+    fn benchmark_500_note_render_prep() {
+        let spaces: Vec<SpaceRecord> = (1..=10)
+            .map(|i| SpaceRecord {
+                id: i,
+                name: format!("Space {i}"),
+                icon: "briefcase".to_string(),
+                color: (i % 6) as u32,
+                description: String::new(),
+                default_template: String::new(),
+            })
+            .collect();
+        let folders: Vec<FolderRecord> = (1..=40)
+            .map(|i| FolderRecord {
+                id: i,
+                space_id: ((i - 1) % 10) + 1,
+                name: format!("Folder {i}"),
+                icon: "folder".to_string(),
+                color: (i % 6) as u32,
+                description: String::new(),
+                default_template: String::new(),
+            })
+            .collect();
+        let long_body = "Discussion notes about roadmap milestones, customer interviews, and architecture trade-offs. ".repeat(24);
+        let meetings: Vec<MeetingRecord> = (1..=500)
+            .map(|i| {
+                let day = 1 + (i % 28);
+                let raw = format!(
+                    "{long_body}\n@event [2026-12-{day:02} 10:00-11:00] Sync {i}\n- [ ] Action item A for {i}\n- [ ] Action item B for {i} @{{2026-12-{day:02}}}\n"
+                );
+                let enh = format!(
+                    "## Summary\n{long_body}\n- @event [2026-12-{day:02} 10:00-11:00] Sync {i}\n- [ ] Follow-up {i}\n"
+                );
+                MeetingRecord {
+                    id: i,
+                    space_id: ((i - 1) % 10) + 1,
+                    folder_id: if i % 4 == 0 {
+                        None
+                    } else {
+                        Some(((i - 1) % 40) + 1)
+                    },
+                    title: format!("Meeting Note {i}"),
+                    created_at: 1_766_500_000 - i * 3600,
+                    participants: "Alice, Bob".to_string(),
+                    participant_count: 2,
+                    raw_notes: raw,
+                    enhanced_notes: enh,
+                    template_id: String::new(),
+                    restricted_speaker_ids: Vec::new(),
+                    speaker_names: vec!["Alice".to_string(), "Bob".to_string()],
+                    first_transcript_text: "Opening remarks from the team.".to_string(),
+                }
+            })
+            .collect();
+        let standalone: Vec<StandaloneEventRecord> = (1..=50)
+            .map(|i| StandaloneEventRecord {
+                id: i,
+                title: format!("Standalone {i}"),
+                schedule_tag: format!("2026-12-{:02} 09:00", 1 + (i % 28)),
+                checkable: i % 3 == 0,
+                checked: false,
+                created_at: 1_766_500_000,
+            })
+            .collect();
+
+        let selected_date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let week_start = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let t = Theme::light();
+        let iters: usize = if cfg!(debug_assertions) { 5 } else { 50 };
+
+        // 1. Event collection: old collect_home_items vs new collect_scheduled_home_items
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (sched, _todos) = collect_home_items(&meetings, &standalone, &spaces, &folders);
+            black_box(sched.len());
+        }
+        let old_collect = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        let mut cached_scheduled = Vec::new();
+        for _ in 0..iters {
+            cached_scheduled =
+                collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+            black_box(cached_scheduled.len());
+        }
+        let new_collect = t0.elapsed() / iters as u32;
+
+        // 2. Home frame render-prep (badges + day_events + height + week strip)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut badges = 0usize;
+            for m in &meetings {
+                let b = if let Some(fl) = m
+                    .folder_id
+                    .and_then(|fid| folders.iter().find(|f| f.id == fid))
+                {
+                    Some((icon_by_name(&fl.icon), t.tag_color(fl.color).fg))
+                } else if let Some(sp) = spaces.iter().find(|s| s.id == m.space_id) {
+                    Some((icon_by_name(&sp.icon), t.tag_color(sp.color).fg))
+                } else {
+                    None
+                };
+                if b.is_some() {
+                    badges += 1;
+                }
+            }
+            let day_events: Vec<&HomeEventItem> = cached_scheduled
+                .iter()
+                .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
+                .collect();
+            let h = compute_home_events_height(selected_date, &cached_scheduled);
+            let mut week_hits = 0usize;
+            for offset in 0..7 {
+                let d = week_start + chrono::Duration::days(offset);
+                if cached_scheduled
+                    .iter()
+                    .any(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(d)))
+                {
+                    week_hits += 1;
+                }
+            }
+            black_box((badges, day_events.len(), h, week_hits));
+        }
+        let old_home_prep = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (folder_badges, space_badges) = build_home_badge_maps(&t, &folders, &spaces);
+            let mut badges = 0usize;
+            for m in &meetings {
+                if resolve_home_note_badge(m, &folder_badges, &space_badges).is_some() {
+                    badges += 1;
+                }
+            }
+            let day_events: Vec<&HomeEventItem> = cached_scheduled
+                .iter()
+                .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
+                .collect();
+            let h = compute_day_events_height(&day_events);
+            let presence = compute_week_event_presence(week_start, &cached_scheduled);
+            let week_hits = presence.into_iter().filter(|&b| b).count();
+            black_box((badges, day_events.len(), h, week_hits));
+        }
+        let new_home_prep = t0.elapsed() / iters as u32;
+
+        // 3. Space / Folder / Meeting view prep: owned clone vs borrowed references
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let sp_items: Vec<MeetingRecord> = meetings
+                .iter()
+                .filter(|m| m.space_id == 1)
+                .cloned()
+                .collect();
+            let fl_items: Vec<MeetingRecord> = meetings
+                .iter()
+                .filter(|m| m.folder_id == Some(1))
+                .cloned()
+                .collect();
+            let active = meetings.iter().find(|m| m.id == 250).cloned();
+            black_box((sp_items.len(), fl_items.len(), active.is_some()));
+        }
+        let old_views_prep = t0.elapsed() / iters as u32;
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let sp_items: Vec<&MeetingRecord> =
+                meetings.iter().filter(|m| m.space_id == 1).collect();
+            let fl_items: Vec<&MeetingRecord> =
+                meetings.iter().filter(|m| m.folder_id == Some(1)).collect();
+            let active = meetings.iter().find(|m| m.id == 250);
+            black_box((sp_items.len(), fl_items.len(), active.is_some()));
+        }
+        let new_views_prep = t0.elapsed() / iters as u32;
+
+        eprintln!(
+            "[500-note benchmark ({iters} iters)]\n  collect_events:  before={old_collect:?} -> after={new_collect:?}\n  home_frame_prep: before={old_home_prep:?} -> after={new_home_prep:?}\n  views_prep:      before={old_views_prep:?} -> after={new_views_prep:?}"
+        );
+        assert!(!cached_scheduled.is_empty());
+    }
+
+    fn test_speaker_merge_modal(target: SpeakerMergeTarget) -> SpeakerMergeModalState {
+        SpeakerMergeModalState {
+            selected_desktop_ids: vec![1],
+            skipped_mic_count: 0,
+            groups: Vec::new(),
+            target,
+            scope: SpeakerMergeScope::SelectedOnly,
+            new_speaker_name: TextFieldState::default(),
+            new_speaker_color_idx: 0,
+            list_scroll: ScrollHandle::new(),
+            progress: 1.0,
+            closing: false,
+        }
+    }
+
+    #[test]
+    fn has_active_caret_gates_sidebar_modals_and_focus_targets() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, _cx| {
+                let mid = root.meetings[0].id;
+                root.tabs = vec![NoteTab {
+                    meeting_id: mid,
+                    title: "Test meeting".into(),
+                    pinned: false,
+                }];
+                root.active_tab = 0;
+                root.active_page = None;
+                root.active_meeting_id = Some(mid);
+                root.view_mode = NoteViewMode::MyNotes;
+                root.focus_target = FocusTarget::Notes;
+
+                // Window inactive or root unfocused -> never active
+                assert!(!root.has_active_caret_for_focus(false, true));
+                assert!(!root.has_active_caret_for_focus(true, false));
+                assert!(!root.has_active_caret_for_focus(false, false));
+
+                // Meeting tab + FocusTarget states
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                root.view_mode = NoteViewMode::Enhanced;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.view_mode = NoteViewMode::Transcript;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.view_mode = NoteViewMode::MyNotes;
+
+                root.focus_target = FocusTarget::Title;
+                root.title_anchor = None;
+                root.title_cursor = 0;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.title_anchor = Some(0);
+                root.title_cursor = 4;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.title_anchor = None;
+
+                root.focus_target = FocusTarget::TranscriptSearch;
+                root.transcript_search_open = false;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.transcript_search_open = true;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.transcript_search_open = false;
+
+                root.focus_target = FocusTarget::SpeakerName;
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                // Sidebar pages disable caret even if focus_target is Notes
+                root.focus_target = FocusTarget::Notes;
+                for page in [
+                    TabTarget::Home,
+                    TabTarget::Models,
+                    TabTarget::Speakers,
+                    TabTarget::Space(1),
+                    TabTarget::Folder(1),
+                ] {
+                    root.active_page = Some(page);
+                    assert!(
+                        !root.has_active_caret_for_focus(true, true),
+                        "expected no caret on sidebar page {page:?}"
+                    );
+                }
+
+                // Back to meeting tab for modal precedence checks
+                root.active_page = None;
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                // create_modal
+                let mut space_modal = CreateModalState::new_space();
+                space_modal.focused_field = CreateModalField::Name;
+                root.create_modal = Some(space_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                space_modal.focused_field = CreateModalField::Description;
+                root.create_modal = Some(space_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                space_modal.closing = true;
+                root.create_modal = Some(space_modal);
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                let mut speaker_modal = CreateModalState::new_speaker(0);
+                speaker_modal.focused_field = CreateModalField::Name;
+                root.create_modal = Some(speaker_modal.clone());
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                speaker_modal.focused_field = CreateModalField::Description;
+                root.create_modal = Some(speaker_modal);
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.create_modal = None;
+
+                // speaker_merge_modal
+                root.speaker_merge_modal =
+                    Some(test_speaker_merge_modal(SpeakerMergeTarget::NewSpeaker));
+                assert!(root.has_active_caret_for_focus(true, true));
+
+                root.speaker_merge_modal =
+                    Some(test_speaker_merge_modal(SpeakerMergeTarget::Unknown));
+                assert!(!root.has_active_caret_for_focus(true, true));
+
+                let mut closing_merge = test_speaker_merge_modal(SpeakerMergeTarget::NewSpeaker);
+                closing_merge.closing = true;
+                root.speaker_merge_modal = Some(closing_merge);
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.speaker_merge_modal = None;
+
+                // settings_modal_open
+                root.settings_modal_open = true;
+                root.settings_tab = SettingsTab::Appearance;
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.settings_tab = SettingsTab::Dictionary;
+                assert!(root.has_active_caret_for_focus(true, true));
+                root.settings_modal_open = false;
+
+                // delete_modal occludes background editor
+                root.delete_modal = Some(DeleteConfirmModalState::new(mid, "Test".into()));
+                assert!(!root.has_active_caret_for_focus(true, true));
+                root.delete_modal = None;
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn next_caret_blink_delay_respects_reset_caret_blink() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+
+            view.update(cx, |root, _cx| {
+                root.caret_blink_epoch = Instant::now() - Duration::from_millis(400);
+                let delay = root.next_caret_blink_delay();
+                assert!(
+                    delay <= Duration::from_millis(140) && delay >= Duration::from_millis(1),
+                    "expected remaining delay near 130ms, got {delay:?}"
+                );
+
+                // Rapid typing resets the epoch so the caret stays visible and does not toggle early.
+                root.reset_caret_blink();
+                assert!(root.caret_visible());
+                assert!(root.last_caret_visible);
+                let after_reset = root.next_caret_blink_delay();
+                assert!(
+                    after_reset >= Duration::from_millis(500)
+                        && after_reset <= Duration::from_millis(530),
+                    "expected delay reset near 530ms, got {after_reset:?}"
+                );
+            });
+
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn recording_poll_task_replaces_prior_loop_on_switch_and_cleans_up_on_stop() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            let meeting_id = view.read(cx).meetings[0].id;
+            let other_meeting_id = view.update(cx, |root, _| {
+                let sid = root.spaces[0].id;
+                let id2 = root
+                    .store
+                    .create_meeting(sid, None, "Second meeting", 0, "Me", 1, "", "");
+                root.meetings = root.store.meetings();
+                root.active_meeting_id = Some(meeting_id);
+                id2
+            });
+
+            // Simulate 5 consecutive recording switches; each replaces recording_poll_task.
+            for _ in 0..5 {
+                view.update(cx, |root, cx| {
+                    let session = RecordingSession::new_for_test(meeting_id);
+                    session.set_level_for_test(SpeakerChannel::Mic, 0.5);
+                    root.recording_meeting_id = Some(meeting_id);
+                    root.recording_session = Some(session);
+                    root.start_recording_poll_loop(cx);
+                    assert!(root.recording_poll_task.is_some());
+                });
+            }
+
+            let view_async = view.clone();
+            let notify_check = notify_count.clone();
+            cx.spawn(async move |cx| {
+                // Reset count after setup and measure 450ms (~6-7 ticks for 1 loop vs ~34 for 5 loops)
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let ticks = notify_check.load(Ordering::SeqCst);
+                assert!(
+                    (3..=11).contains(&ticks),
+                    "expected single 65ms recording poll loop (3..=11 ticks in 450ms), got {ticks}"
+                );
+
+                // Stopping the active meeting keeps recording_poll_task alive until TranscriptEvent::Stopped.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        root.toggle_recording(cx);
+                        assert!(
+                            root.recording_poll_task.is_some(),
+                            "stopping active recording must keep poll task alive to flush final segments"
+                        );
+                        let session = root.recording_session.as_ref().expect("session still present");
+                        assert!(session.is_stopped_for_test());
+                        session.push_event_for_test(TranscriptEvent::Segment {
+                            channel: SpeakerChannel::Mic,
+                            speaker_id: None,
+                            speaker_label: Some("Me".into()),
+                            speaker_color: None,
+                            start_ms: 1000,
+                            text: "Final flushed segment".into(),
+                        });
+                        session.push_event_for_test(TranscriptEvent::Stopped);
+                    });
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+
+                cx.update(|cx| {
+                    let root = view_async.read(cx);
+                    assert!(root.recording_session.is_none());
+                    assert!(root.recording_poll_task.is_none());
+                    assert!(root.recording_meeting_id.is_none());
+                    assert!(
+                        root.segments
+                            .iter()
+                            .any(|s| s.text == "Final flushed segment"),
+                        "final segment should flush before poll loop exits"
+                    );
+                });
+
+                // Switching to another meeting whose ASR model is not downloaded must clear prior task & meeting_id.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        let session = RecordingSession::new_for_test(meeting_id);
+                        root.recording_meeting_id = Some(meeting_id);
+                        root.recording_session = Some(session);
+                        root.start_recording_poll_loop(cx);
+                        root.active_meeting_id = Some(other_meeting_id);
+                        root.selected_asr = "nonexistent-test-asr-model".to_string();
+                        // Prevent triggering a real download in test by setting a dummy download handle
+                        root.model_download = Some(Arc::new(Mutex::new(DownloadProgress {
+                            model_id: "nonexistent-test-asr-model".to_string(),
+                            current_file: String::new(),
+                            bytes_downloaded: 0,
+                            total_bytes: 100,
+                            done: false,
+                            error: None,
+                        })));
+                        root.toggle_recording(cx);
+                        assert!(root.recording_session.is_none());
+                        assert!(root.recording_poll_task.is_none());
+                        assert!(root.recording_meeting_id.is_none());
+                    });
+                });
+
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn sample_poll_task_replaces_prior_loop_on_switch_and_cleans_up() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            // Simulate 5 consecutive speaker sample switches; each replaces sample_poll_task.
+            for i in 0..5 {
+                view.update(cx, |root, cx| {
+                    if let Some(prev) = root.sample_player.take() {
+                        prev.stop();
+                    }
+                    root.sample_poll_task = None;
+                    root.sample_player = Some(SamplePlayer::new_for_test(PathBuf::from(format!(
+                        "/tmp/nonexistent-sample-{i}.wav"
+                    ))));
+                    root.start_sample_poll_loop(cx);
+                    assert!(root.sample_poll_task.is_some());
+                });
+            }
+
+            let view_async = view.clone();
+            let notify_check = notify_count.clone();
+            cx.spawn(async move |cx| {
+                // Measure 330ms (~11 ticks for 1 loop at 30ms vs ~55 for 5 loops)
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(330))
+                    .await;
+                let ticks = notify_check.load(Ordering::SeqCst);
+                assert!(
+                    (6..=17).contains(&ticks),
+                    "expected single 30ms sample poll loop (6..=17 ticks in 330ms), got {ticks}"
+                );
+
+                // Finishing playback clears both sample_player and sample_poll_task.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, _| {
+                        root.sample_player
+                            .as_ref()
+                            .expect("sample player active")
+                            .mark_finished_for_test();
+                    });
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+
+                cx.update(|cx| {
+                    let root = view_async.read(cx);
+                    assert!(root.sample_player.is_none());
+                    assert!(root.sample_poll_task.is_none());
+                });
+
+                // Deleting the currently playing sample clears both sample_player and sample_poll_task.
+                cx.update(|cx| {
+                    view_async.update(cx, |root, cx| {
+                        let path = PathBuf::from("/tmp/nonexistent-delete-sample.wav");
+                        root.sample_player = Some(SamplePlayer::new_for_test(path.clone()));
+                        root.start_sample_poll_loop(cx);
+                        assert!(root.sample_poll_task.is_some());
+                        root.delete_speaker_sample(path, cx);
+                        assert!(root.sample_player.is_none());
+                        assert!(root.sample_poll_task.is_none());
+                    });
+                });
+
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn idle_root_view_emits_zero_notify_wakeups() {
+        gpui_platform::headless().run(|cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let notify_count = Arc::new(AtomicUsize::new(0));
+            let notify_obs = notify_count.clone();
+            cx.observe(&view, move |_, _| {
+                notify_obs.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+
+            view.update(cx, |root, _| {
+                root.active_page = Some(TabTarget::Home);
+                assert!(root.blink_task.is_none());
+            });
+
+            let notify_check = notify_count.clone();
+            let view_async = view.clone();
+            cx.spawn(async move |cx| {
+                // Wait for the one-time startup model readiness probe to finish before measuring idle wakeups.
+                for _ in 0..100 {
+                    let loaded = cx.update(|cx| view_async.read(cx).model_readiness_loaded);
+                    if loaded {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+                assert!(
+                    cx.update(|cx| view_async.read(cx).model_readiness_loaded),
+                    "startup model readiness probe should complete"
+                );
+                notify_check.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                assert_eq!(
+                    notify_check.load(Ordering::SeqCst),
+                    0,
+                    "idle RootView must emit zero cx.notify() wakeups"
+                );
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    #[ignore = "10-second measurement benchmark; run with --ignored --nocapture"]
+    fn measure_ten_second_notify_counts() {
+        // 1) Idle over 10 seconds
+        let idle_notifies = Arc::new(AtomicUsize::new(0));
+        let idle_out = idle_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = idle_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            view.update(cx, |root, _| {
+                root.active_page = Some(TabTarget::Home);
+            });
+            let reset_count = idle_out.clone();
+            let view_async = view.clone();
+            cx.spawn(async move |cx| {
+                for _ in 0..100 {
+                    let loaded = cx.update(|cx| view_async.read(cx).model_readiness_loaded);
+                    if loaded {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let idle_total = idle_notifies.load(Ordering::SeqCst);
+
+        // 2) After 5 consecutive recording switches over 10 seconds
+        let rec_notifies = Arc::new(AtomicUsize::new(0));
+        let rec_out = rec_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = rec_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            let mid = view.read(cx).meetings[0].id;
+            for _ in 0..5 {
+                view.update(cx, |root, cx| {
+                    let session = RecordingSession::new_for_test(mid);
+                    session.set_level_for_test(SpeakerChannel::Mic, 0.5);
+                    root.recording_meeting_id = Some(mid);
+                    root.recording_session = Some(session);
+                    root.start_recording_poll_loop(cx);
+                });
+            }
+            let reset_count = rec_out.clone();
+            let _keep_alive = view.clone();
+            cx.spawn(async move |cx| {
+                let _keep = _keep_alive;
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let rec_total = rec_notifies.load(Ordering::SeqCst);
+
+        // 3) After 5 consecutive speaker sample switches over 10 seconds
+        let sample_notifies = Arc::new(AtomicUsize::new(0));
+        let sample_out = sample_notifies.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = Store::open_in_memory();
+            let view = cx.new(|cx| RootView::new(cx, store));
+            let obs_count = sample_out.clone();
+            cx.observe(&view, move |_, _| {
+                obs_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+            for i in 0..5 {
+                view.update(cx, |root, cx| {
+                    if let Some(prev) = root.sample_player.take() {
+                        prev.stop();
+                    }
+                    root.sample_poll_task = None;
+                    root.sample_player = Some(SamplePlayer::new_for_test(PathBuf::from(format!(
+                        "/tmp/nonexistent-bench-sample-{i}.wav"
+                    ))));
+                    root.start_sample_poll_loop(cx);
+                });
+            }
+            let reset_count = sample_out.clone();
+            let _keep_alive = view.clone();
+            cx.spawn(async move |cx| {
+                let _keep = _keep_alive;
+                reset_count.store(0, Ordering::SeqCst);
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let sample_total = sample_notifies.load(Ordering::SeqCst);
+
+        println!("10s idle cx.notify() count: {idle_total}");
+        println!(
+            "10s recording (after 5 switches) cx.notify() count: {rec_total} ({:.2} Hz)",
+            rec_total as f64 / 10.0
+        );
+        println!(
+            "10s sample playback (after 5 switches) cx.notify() count: {sample_total} ({:.2} Hz)",
+            sample_total as f64 / 10.0
+        );
+
+        assert_eq!(idle_total, 0);
+        assert!((120..=170).contains(&rec_total));
+        assert!((260..=360).contains(&sample_total));
+    }
+}
+

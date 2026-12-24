@@ -8,6 +8,7 @@
 //! - The instant generation finishes or is cancelled, `komma-llm` exits so the OS reclaims
 //!   100% of GPU VRAM and CPU RAM immediately, with zero `ggml` symbol conflict with `transcribe-cpp`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -128,6 +129,22 @@ pub enum EnhanceEvent {
     Error(String),
 }
 
+fn push_enhance_event(queue: &mut VecDeque<EnhanceEvent>, ev: EnhanceEvent) {
+    match ev {
+        EnhanceEvent::Token(tok) => {
+            if tok.is_empty() {
+                return;
+            }
+            if let Some(EnhanceEvent::Token(prev)) = queue.back_mut() {
+                prev.push_str(&tok);
+            } else {
+                queue.push_back(EnhanceEvent::Token(tok));
+            }
+        }
+        other => queue.push_back(other),
+    }
+}
+
 pub struct EnhanceSession {
     pub meeting_id: i64,
     stop_flag: Arc<AtomicBool>,
@@ -157,7 +174,7 @@ impl EnhanceSession {
         std::thread::spawn(move || {
             let push = |ev: EnhanceEvent| {
                 if let Ok(mut q) = events_bg.lock() {
-                    q.push_back(ev);
+                    push_enhance_event(&mut q, ev);
                 }
             };
 
@@ -234,7 +251,7 @@ impl EnhanceSession {
                     for line in reader.lines().map_while(Result::ok) {
                         if let Some(st) = line.strip_prefix("@@STATUS:") {
                             if let Ok(mut q) = err_events.lock() {
-                                q.push_back(EnhanceEvent::Status(st.to_string()));
+                                push_enhance_event(&mut q, EnhanceEvent::Status(st.to_string()));
                             }
                         } else if let Some(er) = line.strip_prefix("@@ERROR:") {
                             if let Ok(mut slot) = last_err_bg.lock() {
@@ -510,9 +527,15 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
 
         // Preserve nested indentation for bullets/checklists (2 spaces per level, max 1 nested level)
         let indent_levels = (leading_spaces / 2).min(1);
-        let indent_prefix = "  ".repeat(indent_levels);
         let sanitized = sanitize_v3_punctuation_and_bold(trimmed);
-        normalized.push(format!("{indent_prefix}{sanitized}"));
+        if indent_levels == 0 {
+            normalized.push(sanitized.into_owned());
+        } else {
+            let mut indented = String::with_capacity(2 + sanitized.len());
+            indented.push_str("  ");
+            indented.push_str(&sanitized);
+            normalized.push(indented);
+        }
     }
     // Drop any trailing empty heading(s) at the very end of the document
     while normalized
@@ -564,7 +587,7 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
                 continue;
             }
         }
-        cleaned.push(normalized[i].clone());
+        cleaned.push(std::mem::take(&mut normalized[i]));
         i += 1;
     }
 
@@ -734,10 +757,25 @@ pub fn format_timestamp_ms(ms: i64) -> String {
 
 /// Replace stray em dashes / en dashes and accidental single-asterisk emphasis
 /// (`*word*` -> `**word**`) as a deterministic safety net for small local models.
-fn sanitize_v3_punctuation_and_bold(line: &str) -> String {
-    let mut s = line.replace(" \u{2014} ", ", ").replace('\u{2014}', ", ");
-    // En dash between digits/words -> ASCII hyphen, otherwise comma
-    s = s.replace(" \u{2013} ", ", ").replace('\u{2013}', "-");
+fn sanitize_v3_punctuation_and_bold(line: &str) -> Cow<'_, str> {
+    let has_em = line.contains('\u{2014}');
+    let has_en = line.contains('\u{2013}');
+    let has_star = line.as_bytes().contains(&b'*');
+    if !has_em && !has_en && !has_star {
+        return Cow::Borrowed(line);
+    }
+
+    let mut s: Cow<'_, str> = Cow::Borrowed(line);
+    if has_em {
+        s = Cow::Owned(s.replace(" \u{2014} ", ", ").replace('\u{2014}', ", "));
+    }
+    if has_en {
+        // En dash between digits/words -> ASCII hyphen, otherwise comma
+        s = Cow::Owned(s.replace(" \u{2013} ", ", ").replace('\u{2013}', "-"));
+    }
+    if !has_star {
+        return s;
+    }
     // Fix single-asterisk emphasis `*phrase*` (not `**bold**` and not leading `* `) -> `**phrase**`
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 8);
@@ -773,7 +811,7 @@ fn sanitize_v3_punctuation_and_bold(line: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Canonical komma v3 system prompt — kept 1:1 identical with the v3 training dataset
@@ -1114,6 +1152,7 @@ fn content_tokens(text: &str) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn make_segment(
         id: i64,
@@ -1159,7 +1198,7 @@ mod tests {
             "   ",
             "the and for with from",
             "a to in of",
-            "roadmap", // only 1 content token
+            "roadmap",              // only 1 content token
             "the roadmap is going", // only 1 content token after stop-word filtering
         ] {
             assert_eq!(idx.ground_bullet(bullet), None, "bullet: {bullet:?}");
@@ -1236,9 +1275,9 @@ mod tests {
 
         let bullets = [
             "Telemetry dashboards reveal latency spikes on cache refresh",
-            "Finance budget", // 2 tokens, 1 shared -> coverage 0.5 >= 0.45
+            "Finance budget",     // 2 tokens, 1 shared -> coverage 0.5 >= 0.45
             "Finance alpha beta", // 3 tokens, 1 shared -> coverage 0.333 < 0.45 -> None
-            "Deploying regions", // 2 shared tokens with seg 0 -> Desktop "Others" -> "Unknown speaker"
+            "Deploying regions",  // 2 shared tokens with seg 0 -> Desktop "Others" -> "Unknown speaker"
             "Unrelated topic completely absent",
         ];
 
@@ -1304,5 +1343,181 @@ mod tests {
                 "mismatch on bullet {b}"
             );
         }
+    }
+
+    #[test]
+    fn coalesces_adjacent_tokens_and_preserves_control_event_order() {
+        let mut queue = VecDeque::new();
+        push_enhance_event(&mut queue, EnhanceEvent::Status("Loading…".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("Hello".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token(" ".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("world".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token(String::new()));
+        push_enhance_event(&mut queue, EnhanceEvent::Status("Writing…".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("!".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("?".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Finished("done".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Error("err".into()));
+
+        let events: Vec<_> = queue.into_iter().collect();
+        assert_eq!(events.len(), 6);
+        assert!(matches!(&events[0], EnhanceEvent::Status(s) if s == "Loading…"));
+        assert!(matches!(&events[1], EnhanceEvent::Token(t) if t == "Hello world"));
+        assert!(matches!(&events[2], EnhanceEvent::Status(s) if s == "Writing…"));
+        assert!(matches!(&events[3], EnhanceEvent::Token(t) if t == "!?"));
+        assert!(matches!(&events[4], EnhanceEvent::Finished(f) if f == "done"));
+        assert!(matches!(&events[5], EnhanceEvent::Error(e) if e == "err"));
+    }
+
+    #[test]
+    fn sanitize_and_normalize_preserve_dashes_bold_and_subheading_collapse() {
+        let plain = "- Plain bullet without dashes or stars.";
+        assert!(matches!(
+            sanitize_v3_punctuation_and_bold(plain),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(sanitize_v3_punctuation_and_bold(plain), plain);
+
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("Alpha \u{2014} beta\u{2014}gamma"),
+            "Alpha, beta, gamma"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("2025\u{2013}2026 \u{2013} Q1"),
+            "2025-2026, Q1"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("- *Lead in:* keep **existing** and *single*"),
+            "- **Lead in:** keep **existing** and **single**"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("* Leading bullet stays intact"),
+            "* Leading bullet stays intact"
+        );
+
+        let raw = "\
+## Meeting Title
+## Wrapper Section
+### Only Subheading
+- First bullet \u{2014} with *emphasis* and 10\u{2013}20 range.
+  - Nested detail without special punctuation.
+
+## Second Section
+### Sub A
+- Detail A.
+### Sub B
+- Detail B.
+";
+        let normalized = normalize_enhanced_markdown(raw, "Meeting Title");
+        let expected = "\
+## Only Subheading
+- First bullet, with **emphasis** and 10-20 range.
+  - Nested detail without special punctuation.
+
+## Second Section
+### Sub A
+- Detail A.
+
+### Sub B
+- Detail B.";
+        assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn benchmark_streamed_note_coalescing_and_throttling() {
+        // Build a ~8 KB realistic multi-section enhanced note.
+        let mut full_raw = String::new();
+        for sec in 1..=12 {
+            full_raw.push_str(&format!("## Section {sec}: Project Review\n"));
+            for b in 1..=10 {
+                if b % 4 == 0 {
+                    full_raw.push_str(&format!(
+                        "- *Milestone {sec}.{b}:* Reviewed architecture \u{2014} latency target 10\u{2013}20 ms with owner sign-off.\n"
+                    ));
+                } else {
+                    full_raw.push_str(&format!(
+                        "- Captured concrete decision {sec}.{b} covering rollout milestones, metrics, and follow-up actions.\n"
+                    ));
+                }
+            }
+            full_raw.push('\n');
+        }
+        assert!(full_raw.len() > 6_000);
+
+        // Split into ~24-byte UTF-8 chunks to simulate per-token stdout streaming.
+        let mut chunks: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in full_raw.char_indices() {
+            let end = idx + ch.len_utf8();
+            if end - start >= 24 {
+                chunks.push(&full_raw[start..end]);
+                start = end;
+            }
+        }
+        if start < full_raw.len() {
+            chunks.push(&full_raw[start..]);
+        }
+        assert!(chunks.len() > 250);
+
+        // Baseline: uncoalesced, unthrottled (re-normalize on every single chunk).
+        let t0 = Instant::now();
+        let mut baseline_acc = String::new();
+        let mut baseline_parses = 0usize;
+        let mut baseline_last = String::new();
+        for chunk in &chunks {
+            baseline_acc.push_str(chunk);
+            baseline_last = normalize_enhanced_markdown(&baseline_acc, "Project Review");
+            baseline_parses += 1;
+        }
+        let baseline_elapsed = t0.elapsed();
+
+        // Optimized: coalesce 4 chunks per 32 ms UI poll tick and throttle preview reparses to 120 ms.
+        let t1 = Instant::now();
+        let mut opt_acc = String::new();
+        let mut opt_parses = 0usize;
+        let mut opt_last = String::new();
+        let mut sim_time_ms: u64 = 0;
+        let mut last_preview_ms: Option<u64> = None;
+        let mut dirty = false;
+        for batch in chunks.chunks(4) {
+            let mut queue = VecDeque::new();
+            for chunk in batch {
+                push_enhance_event(&mut queue, EnhanceEvent::Token((*chunk).to_string()));
+            }
+            assert_eq!(queue.len(), 1);
+            for ev in queue.drain(..) {
+                if let EnhanceEvent::Token(tok) = ev {
+                    opt_acc.push_str(&tok);
+                    dirty = true;
+                }
+            }
+            sim_time_ms += 32;
+            let due = last_preview_ms.is_none_or(|prev| sim_time_ms - prev >= 120);
+            if dirty && due {
+                opt_last = normalize_enhanced_markdown(&opt_acc, "Project Review");
+                opt_parses += 1;
+                dirty = false;
+                last_preview_ms = Some(sim_time_ms);
+            }
+        }
+        // Finalize (equivalent to EnhanceEvent::Finished).
+        let opt_final = normalize_enhanced_markdown(&opt_acc, "Project Review");
+        let opt_elapsed = t1.elapsed();
+
+        assert_eq!(opt_final, baseline_last);
+        assert!(!opt_last.is_empty());
+        assert!(
+            opt_parses * 10 < baseline_parses,
+            "expected >10x fewer preview parses (baseline={baseline_parses}, opt={opt_parses})"
+        );
+        eprintln!(
+            "streamed_note_benchmark: len={}B chunks={} | baseline: {} parses in {:?} | optimized: {} parses in {:?}",
+            full_raw.len(),
+            chunks.len(),
+            baseline_parses,
+            baseline_elapsed,
+            opt_parses,
+            opt_elapsed
+        );
     }
 }

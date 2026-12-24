@@ -25,7 +25,7 @@ use crate::icons::{
     ICON_TRASH, speaker_icon_by_name,
 };
 use crate::models::{
-    COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, PARAKEET_V3_ID, asr_short_name, is_model_downloaded,
+    COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, PARAKEET_V3_ID, asr_short_name,
 };
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord, TranscriptSegment};
 use crate::theme::{FONT_MONO, FONT_UI, Theme, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
@@ -82,6 +82,7 @@ pub fn render_transcript_rail(
     model_picker_open: bool,
     popover_progress: f32,
     selected_asr: &str,
+    model_readiness: &HashMap<String, bool>,
     audio_inputs: &[String],
     audio_outputs: &[String],
     selected_input: Option<&str>,
@@ -1051,6 +1052,7 @@ pub fn render_transcript_rail(
                                                             root.clone(),
                                                             popover_progress,
                                                             selected_asr,
+                                                            model_readiness,
                                                         ))
                                                     }),
                                             )
@@ -1287,12 +1289,19 @@ fn render_model_picker_popover(
     root: WeakEntity<RootView>,
     progress: f32,
     selected_asr: &str,
+    model_readiness: &HashMap<String, bool>,
 ) -> AnyElement {
     let t_copy = *t;
     let opacity = progress.clamp(0.0, 1.0);
-    let parakeet_ready = is_model_downloaded(PARAKEET_V3_ID);
-    let cohere_q8_ready = is_model_downloaded(COHERE_NANO_Q8_ID);
-    let cohere_q4_ready = is_model_downloaded(COHERE_NANO_Q4_ID);
+    let parakeet_ready = model_readiness.get(PARAKEET_V3_ID).copied().unwrap_or(false);
+    let cohere_q8_ready = model_readiness
+        .get(COHERE_NANO_Q8_ID)
+        .copied()
+        .unwrap_or(false);
+    let cohere_q4_ready = model_readiness
+        .get(COHERE_NANO_Q4_ID)
+        .copied()
+        .unwrap_or(false);
     let options: &[(&str, &str, Option<&str>)] = &[
         (
             PARAKEET_V3_ID,
@@ -1516,13 +1525,20 @@ pub fn render_recording_settings_modal(
     selected_input: Option<&str>,
     selected_output: Option<&str>,
     selected_asr: &str,
+    model_readiness: &HashMap<String, bool>,
     progress: f32,
 ) -> AnyElement {
     let t_copy = *t;
     let p = progress.clamp(0.0, 1.0);
-    let parakeet_ready = is_model_downloaded(PARAKEET_V3_ID);
-    let cohere_q8_ready = is_model_downloaded(COHERE_NANO_Q8_ID);
-    let cohere_q4_ready = is_model_downloaded(COHERE_NANO_Q4_ID);
+    let parakeet_ready = model_readiness.get(PARAKEET_V3_ID).copied().unwrap_or(false);
+    let cohere_q8_ready = model_readiness
+        .get(COHERE_NANO_Q8_ID)
+        .copied()
+        .unwrap_or(false);
+    let cohere_q4_ready = model_readiness
+        .get(COHERE_NANO_Q4_ID)
+        .copied()
+        .unwrap_or(false);
     let models = [
         (
             PARAKEET_V3_ID,

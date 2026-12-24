@@ -20,8 +20,9 @@ use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::tooltip::{render_anchored_tooltip, render_anchored_tooltip_with_badge};
 use crate::icons::{
-    ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_DIARIZE, ICON_MIC, ICON_MINIMIZE, ICON_SEARCH,
-    ICON_SLIDERS, ICON_SPEAKERS, ICON_TRASH, speaker_icon_by_name,
+    ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_COPY_CHEVRON, ICON_DIARIZE, ICON_MIC,
+    ICON_MINIMIZE, ICON_SEARCH, ICON_SLIDERS, ICON_SPEAKERS, ICON_STAR_FILLED, ICON_STAR_OUTLINE,
+    ICON_TRASH, speaker_icon_by_name,
 };
 use crate::models::{
     COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, PARAKEET_V3_ID, asr_short_name, is_model_downloaded,
@@ -1364,7 +1365,10 @@ fn render_model_picker_popover(
                 .px(rem(6.))
                 .rounded(rem(8.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                .when(is_sel, |el| el.bg(rgba(t_copy.popup_item_active())))
+                .when(!is_sel, |el| {
+                    el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1462,7 +1466,10 @@ fn render_device_row(
         .px(rem(6.))
         .rounded(rem(8.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+        .when(selected, |el| el.bg(rgba(t_copy.popup_item_active())))
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -1650,7 +1657,10 @@ pub fn render_recording_settings_modal(
                 .px(rem(6.))
                 .rounded(rem(8.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                .when(is_sel, |el| el.bg(rgba(t_copy.popup_item_active())))
+                .when(!is_sel, |el| {
+                    el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1719,6 +1729,10 @@ pub fn render_transcript_header_actions(
     search_progress: f32,
     search_caret_visible: bool,
     copy_done_fade: f32,
+    is_transcript_view: bool,
+    copy_raw_is_default: bool,
+    copy_menu_open: bool,
+    fades: &HashMap<String, f32>,
     find_tooltip: &'static str,
     copy_tooltip: &'static str,
     diarize_vis_fade: f32,
@@ -1726,6 +1740,9 @@ pub fn render_transcript_header_actions(
     diarize_active_fade: f32,
     diarize_model_ready: bool,
     diarize_hover_fade: f32,
+    diarize_menu_open: bool,
+    restricted_speaker_ids: &[i64],
+    speakers: &[SpeakerProfileRecord],
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
 ) -> AnyElement {
@@ -1748,8 +1765,10 @@ pub fn render_transcript_header_actions(
         .flex()
         .flex_row()
         .items_center()
-        // Speaker Diarization toggle button (smoothly slides & fades in/out on Transcript tab)
+        // Speaker Diarization toggle capsule (smoothly slides & fades in/out on Transcript tab;
+        // hovering slides a compact chevron-down sub-button out to the left to restrict speakers).
         .when(dv_eased > 0.005, |el| {
+            let t_copy = *t;
             let root_h = root.clone();
             let root_c = root.clone();
             let active = diarize_enabled;
@@ -1758,29 +1777,63 @@ pub fn render_transcript_header_actions(
             let outer_bg = lerp_rgb(t.bg_canvas, t.bg_elevated, da);
             let border_c = lerp_rgb(t.border_subtle, t.border_color, dh * da);
             let icon_c = lerp_rgb(t.text_muted, t.accent, da);
-            let tt_label = if active {
-                if diarize_model_ready {
-                    "Speaker Diarization: On"
-                } else {
-                    "Speaker Diarization: On (Model Missing)"
-                }
-            } else {
-                "Enable Speaker Diarization"
+
+            let smooth = |v: f32| {
+                let c = v.clamp(0.0, 1.0);
+                c * c * (3.0 - 2.0 * c)
             };
+            let dz_exp_raw = if diarize_menu_open {
+                1.0
+            } else {
+                fades.get("tr-diarize-exp").copied().unwrap_or(0.0)
+            };
+            let dz_exp = smooth(dz_exp_raw);
+            let op_dz_chev = ((dz_exp - 0.15) / 0.85).clamp(0.0, 1.0);
+            let dz_chev_hov = fades.get("tr-diarize-chev-hov").copied().unwrap_or(0.0);
+            let dz_menu_fade = fades.get("tr-diarize-menu-fade").copied().unwrap_or(0.0);
+            let dz_menu_eased = smooth(dz_menu_fade);
+            let dz_chev_slot_w = 15.0_f32;
+            let locked_count = restricted_speaker_ids
+                .iter()
+                .filter(|id| speakers.iter().any(|s| s.id == **id))
+                .count();
+            let tt_label = if active {
+                if !diarize_model_ready {
+                    "Speaker Diarization: On (Model Missing)".to_string()
+                } else if locked_count > 0 {
+                    format!(
+                        "Speaker Diarization: On ({} locked)",
+                        locked_count
+                    )
+                } else {
+                    "Speaker Diarization: On".to_string()
+                }
+            } else if locked_count > 0 {
+                format!("Enable Speaker Diarization ({} locked)", locked_count)
+            } else {
+                "Enable Speaker Diarization".to_string()
+            };
+            let any_active = locked_count == 0;
+            let any_hov = fades.get("tr-dz-any-hov").copied().unwrap_or(0.0);
+
             el.child(
                 div()
-                    .w(rem(28.0 * dv_eased))
+                    .relative()
+                    .when(dv_eased < 0.995, |w| {
+                        w.w(rem(28.0 * dv_eased))
+                            .overflow_hidden()
+                            .opacity(dv_eased)
+                    })
                     .h(rem(28.))
                     .mr(rem(4.0 * dv_eased))
-                    .opacity(dv_eased)
-                    .overflow_hidden()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .justify_end()
                     .child(
                         div()
-                            .w(rem(28.))
+                            .id("transcript-page-diarize-wrap")
+                            .relative()
                             .h(rem(28.))
                             .flex_shrink_0()
                             .rounded(rem(9.))
@@ -1788,14 +1841,76 @@ pub fn render_transcript_header_actions(
                             .border_1()
                             .border_color(rgba(border_c))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
+                            .on_hover({
+                                let root = root.clone();
+                                move |hovered, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.set_diarize_wrap_hovered(*hovered, cx);
+                                    });
+                                }
+                            })
+                            // Left sub-button: compact chevron-down that slides in flush on the left
+                            .when(dz_exp > 0.01 && dv_eased > 0.9, |wrap| {
+                                let chev_bg_k = if diarize_menu_open { 1.0 } else { dz_chev_hov };
+                                wrap.child(
+                                    div()
+                                        .id("tr-diarize-chevron-btn")
+                                        .w(rem(dz_chev_slot_w * dz_exp))
+                                        .h_full()
+                                        .rounded(rem(7.))
+                                        .overflow_hidden()
+                                        .opacity(op_dz_chev)
+                                        .bg(rgba(with_alpha(t_copy.bg_hover, chev_bg_k)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_hover({
+                                            let root = root.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        "tr-diarize-chev-hov",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.dismiss_toolbar_tooltip("tr-diarize", cx);
+                                                    r.toggle_diarize_menu(cx);
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_COPY_CHEVRON)
+                                                .w(rem(11.))
+                                                .h(rem(11.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(lerp_rgb(
+                                                    t_copy.text_muted,
+                                                    t_copy.text_primary,
+                                                    chev_bg_k,
+                                                ))),
+                                        ),
+                                )
+                            })
+                            // Right sub-button: fixed 26px diarize toggle (never shifts as chevron expands left)
                             .child(
                                 div()
                                     .id("transcript-page-diarize-btn")
                                     .relative()
                                     .w(rem(26.))
-                                    .h(rem(26.))
+                                    .h_full()
+                                    .flex_shrink_0()
                                     .rounded(rem(8.))
                                     .bg(rgba(inner_bg))
                                     .flex()
@@ -1819,6 +1934,7 @@ pub fn render_transcript_header_actions(
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         let _ = root_c.update(cx, |r, cx| {
                                             r.dismiss_toolbar_tooltip("tr-diarize", cx);
+                                            r.close_diarize_menu(cx);
                                             r.toggle_diarization_enabled(cx);
                                         });
                                         cx.stop_propagation();
@@ -1830,18 +1946,300 @@ pub fn render_transcript_header_actions(
                                             .h(rem(18.))
                                             .text_color(rgba(icon_c)),
                                     )
-                                    .when(show_tt("tr-diarize") && dv_eased > 0.9, |tt_el| {
-                                        tt_el.child(render_anchored_tooltip_with_badge(
-                                            tt_label,
-                                            EXPERIMENTAL_FLASK_SVG,
-                                            "Experimental",
-                                            t.accent,
-                                            tooltip_progress,
-                                            t,
-                                        ))
-                                    }),
+                                    .when(
+                                        show_tt("tr-diarize")
+                                            && dv_eased > 0.9
+                                            && !diarize_menu_open,
+                                        |tt_el| {
+                                            tt_el.child(render_anchored_tooltip_with_badge(
+                                                &tt_label,
+                                                EXPERIMENTAL_FLASK_SVG,
+                                                "Experimental",
+                                                t.accent,
+                                                tooltip_progress,
+                                                t,
+                                            ))
+                                        },
+                                    ),
                             ),
-                    ),
+                    )
+                    // Speaker restriction checklist dropdown (mounted as sibling of the stateful wrap
+                    // inside a plain `div().relative()`, matching `render_recording_settings_modal`)
+                    .when(dz_menu_fade > 0.005, |wrap| {
+                        wrap.child(
+                            deferred(super::paint_in_layer(
+                                div()
+                                    .id("tr-diarize-speakers-menu")
+                                    .occlude()
+                                    .absolute()
+                                    .top(rem(32.0 - 4.0 * (1.0 - dz_menu_eased)))
+                                    .right_0()
+                                            .w(rem(208.))
+                                            .px(rem(PANEL_PADDING_X))
+                                            .py(rem(PANEL_PADDING_Y))
+                                            .gap(rem(2.))
+                                            .rounded(rem(10.))
+                                            .overflow_hidden()
+                                            .bg(rgba(t_copy.bg_canvas))
+                                            .border_1()
+                                            .border_color(rgba(t_copy.border_color))
+                                            .shadow(vec![t_copy.shadow_lg()])
+                                            .opacity(dz_menu_eased)
+                                            .flex()
+                                            .flex_col()
+                                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            // Top option: Any speaker (unrestricted / open-set)
+                                            .child(
+                                                div()
+                                                    .id("tr-dz-opt-any")
+                                                    .h(rem(ENTRY_HEIGHT))
+                                                    .pl(rem(7.))
+                                                    .pr(rem(6.))
+                                                    .rounded(rem(8.))
+                                                    .bg(rgba(if any_active {
+                                                        t_copy.popup_item_active()
+                                                    } else {
+                                                        with_alpha(
+                                                            t_copy.popup_item_hover(),
+                                                            any_hov,
+                                                        )
+                                                    }))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(rem(6.))
+                                                    .on_hover({
+                                                        let root = root.clone();
+                                                        move |hovered, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                r.animate_fade(
+                                                                    "tr-dz-any-hov",
+                                                                    if *hovered { 1.0 } else { 0.0 },
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, {
+                                                        let root = root.clone();
+                                                        move |_, _, cx| {
+                                                            let _ = root.update(cx, |r, cx| {
+                                                                r.clear_meeting_restricted_speakers(
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(rem(7.))
+                                                            .child(
+                                                                svg()
+                                                                    .data(ICON_SPEAKERS)
+                                                                    .w(rem(13.))
+                                                                    .h(rem(13.))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(rgba(
+                                                                        if any_active {
+                                                                            t_copy.text_primary
+                                                                        } else {
+                                                                            t_copy.text_muted
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .whitespace_nowrap()
+                                                                    .text_sm()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(WEIGHT_MEDIUM)
+                                                                    .text_color(rgba(
+                                                                        t_copy.text_primary,
+                                                                    ))
+                                                                    .child("Any speaker"),
+                                                            ),
+                                                    )
+                                                    .when(any_active, |row| {
+                                                        row.child(
+                                                            svg()
+                                                                .data(ICON_CHECK)
+                                                                .w(rem(12.))
+                                                                .h(rem(12.))
+                                                                .flex_shrink_0()
+                                                                .text_color(rgba(
+                                                                    t_copy.text_secondary,
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(super::render_dashed_divider(
+                                                t_copy.border_color,
+                                                4.0,
+                                                4.0,
+                                            ))
+                                            // Saved speakers checklist
+                                            .child(if speakers.is_empty() {
+                                                div()
+                                                    .px(rem(8.))
+                                                    .py(rem(6.))
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(12.))
+                                                    .text_color(rgba(t_copy.text_muted))
+                                                    .child("No saved speakers yet")
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id("tr-dz-speakers-list")
+                                                    .max_h(rem(216.))
+                                                    .overflow_y_scroll()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rem(2.))
+                                                    .children(speakers.iter().map(|sp| {
+                                                        let sid = sp.id;
+                                                        let is_locked = restricted_speaker_ids
+                                                            .contains(&sid);
+                                                        let acc =
+                                                            t_copy.speaker_accent(sp.color_idx);
+                                                        let sp_icon =
+                                                            speaker_icon_by_name(&sp.icon);
+                                                        let hov_key = format!("tr-dz-sp-{sid}");
+                                                        let sp_hov = fades
+                                                            .get(&hov_key)
+                                                            .copied()
+                                                            .unwrap_or(0.0);
+                                                        let root_h = root.clone();
+                                                        let root_c = root.clone();
+                                                        div()
+                                                            .id(format!("tr-dz-sp-row-{sid}"))
+                                                            .h(rem(ENTRY_HEIGHT))
+                                                            .pl(rem(6.))
+                                                            .pr(rem(6.))
+                                                            .rounded(rem(8.))
+                                                            .bg(rgba(if is_locked {
+                                                                t_copy.popup_item_active()
+                                                            } else {
+                                                                with_alpha(
+                                                                    t_copy.popup_item_hover(),
+                                                                    sp_hov,
+                                                                )
+                                                            }))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(rem(6.))
+                                                            .on_hover(move |hovered, _, cx| {
+                                                                let _ =
+                                                                    root_h.update(cx, |r, cx| {
+                                                                        r.animate_fade(
+                                                                            &hov_key,
+                                                                            if *hovered {
+                                                                                1.0
+                                                                            } else {
+                                                                                0.0
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    let _ = root_c.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.toggle_meeting_restricted_speaker(
+                                                                                sid, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(rem(7.))
+                                                                    .child(
+                                                                        div()
+                                                                            .w(rem(16.))
+                                                                            .h(rem(16.))
+                                                                            .rounded(rem(5.))
+                                                                            .bg(rgba(acc.bg))
+                                                                            .border_1()
+                                                                            .border_color(rgba(
+                                                                                acc.border,
+                                                                            ))
+                                                                            .flex_shrink_0()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(
+                                                                                svg()
+                                                                                    .data(sp_icon)
+                                                                                    .w(rem(10.))
+                                                                                    .h(rem(10.))
+                                                                                    .text_color(
+                                                                                        rgba(
+                                                                                            acc.text,
+                                                                                        ),
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w(px(0.))
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .text_ellipsis()
+                                                                            .text_sm()
+                                                                            .font_family(FONT_UI)
+                                                                            .font_weight(
+                                                                                WEIGHT_MEDIUM,
+                                                                            )
+                                                                            .text_color(rgba(
+                                                                                t_copy.text_primary,
+                                                                            ))
+                                                                            .child(
+                                                                                sp.name.clone(),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .when(is_locked, |row| {
+                                                                row.child(
+                                                                    svg()
+                                                                        .data(ICON_CHECK)
+                                                                        .w(rem(12.))
+                                                                        .h(rem(12.))
+                                                                        .flex_shrink_0()
+                                                                        .text_color(rgba(
+                                                                            t_copy.text_secondary,
+                                                                        )),
+                                                                )
+                                                            })
+                                                    }))
+                                                    .into_any_element()
+                                            }),
+                                    ))
+                                    .with_priority(1070),
+                                )
+                            }),
             )
         })
         // Animated expanding Search container (exact 28x28 closed, bg_canvas, border always visible)
@@ -1871,8 +2269,9 @@ pub fn render_transcript_header_actions(
                     div()
                         .id("transcript-page-search-btn")
                         .relative()
-                        .w(rem(26.))
-                        .h(rem(26.))
+                        .when(slide <= 0.01, |el| el.w_full())
+                        .when(slide > 0.01, |el| el.w(rem(26.)))
+                        .h_full()
                         .rounded(rem(8.))
                         .flex_shrink_0()
                         .flex()
@@ -1973,33 +2372,130 @@ pub fn render_transcript_header_actions(
                     )
                 }),
         )
-        // Copy transcript button (exact 28x28 outer + 26x26 inner matching Find button & toggle height)
-        .child(
+        // Copy button capsule: right-anchored 28x28 resting; hovering smoothly slides a chevron-down
+        // sub-button out to the LEFT of the copy icon with zero shift of the copy button itself.
+        .child({
+            let t_copy = *t;
+            let smooth = |v: f32| {
+                let c = v.clamp(0.0, 1.0);
+                c * c * (3.0 - 2.0 * c)
+            };
+            let exp_raw = if copy_menu_open {
+                1.0
+            } else {
+                fades.get("tr-copy-exp").copied().unwrap_or(0.0)
+            };
+            let copy_exp = smooth(exp_raw);
+            let op_chev = ((copy_exp - 0.15) / 0.85).clamp(0.0, 1.0);
+            let chev_hov = fades.get("tr-copy-chev-hov").copied().unwrap_or(0.0);
+            let copy_btn_hov = fades.get("tr-copy-btn-hov").copied().unwrap_or(0.0);
+            let menu_fade = fades.get("tr-copy-menu-fade").copied().unwrap_or(0.0);
+            let menu_eased = smooth(menu_fade);
+            let chev_slot_w = 15.0_f32;
+            let opt_labels: [&str; 2] = if is_transcript_view {
+                ["Copy as transcript", "Copy as raw"]
+            } else {
+                ["Copy as markdown", "Copy as raw"]
+            };
+
             div()
-                .w(rem(28.))
-                .h(rem(28.))
-                .rounded(rem(9.))
-                .border_1()
-                .border_color(rgba(t.border_subtle))
-                .flex()
-                .items_center()
-                .justify_center()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("transcript-page-copy-wrap")
+                        .relative()
+                        .flex_shrink_0()
+                        .h(rem(28.))
+                        .rounded(rem(9.))
+                        .border_1()
+                        .border_color(rgba(t.border_subtle))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                .on_hover({
+                    let root = root.clone();
+                    move |hovered, _, cx| {
+                        let _ = root.update(cx, |r, cx| {
+                            r.set_copy_wrap_hovered(*hovered, cx);
+                        });
+                    }
+                })
+                // Left sub-button: compact chevron-down that slides in flush on the left
+                .when(copy_exp > 0.01, |el| {
+                    let chev_bg_k = if copy_menu_open { 1.0 } else { chev_hov };
+                    el.child(
+                        div()
+                            .id("tr-copy-chevron-btn")
+                            .w(rem(chev_slot_w * copy_exp))
+                            .h_full()
+                            .rounded(rem(7.))
+                            .overflow_hidden()
+                            .opacity(op_chev)
+                            .bg(rgba(with_alpha(t_copy.bg_hover, chev_bg_k)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_hover({
+                                let root = root.clone();
+                                move |hovered, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "tr-copy-chev-hov",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, {
+                                let root = root.clone();
+                                move |_, _, cx| {
+                                    let _ = root.update(cx, |r, cx| {
+                                        r.dismiss_toolbar_tooltip("tr-copy", cx);
+                                        r.toggle_copy_menu(cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_COPY_CHEVRON)
+                                    .w(rem(11.))
+                                    .h(rem(11.))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(lerp_rgb(
+                                        t_copy.text_muted,
+                                        t_copy.text_primary,
+                                        chev_bg_k,
+                                    ))),
+                            ),
+                    )
+                })
+                // Right sub-button: fixed 26x26 copy button (never moves as chevron expands left)
                 .child(
                     div()
                         .id("transcript-page-copy-btn")
                         .relative()
                         .w(rem(26.))
-                        .h(rem(26.))
+                        .h_full()
+                        .flex_shrink_0()
                         .rounded(rem(8.))
+                        .bg(rgba(with_alpha(t.bg_hover, copy_btn_hov)))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(t.bg_hover)))
                         .on_hover({
                             let root = root.clone();
                             move |hovered, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
+                                    r.animate_fade(
+                                        "tr-copy-btn-hov",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
                                     if *hovered {
                                         r.set_toolbar_tooltip_hover(Some("tr-copy"), cx);
                                     } else {
@@ -2013,6 +2509,7 @@ pub fn render_transcript_header_actions(
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
                                     r.dismiss_toolbar_tooltip("tr-copy", cx);
+                                    r.close_copy_menu(cx);
                                     r.copy_active_view(cx);
                                 });
                                 cx.stop_propagation();
@@ -2055,7 +2552,7 @@ pub fn render_transcript_header_actions(
                                     )
                                 }),
                         )
-                        .when(show_tt("tr-copy"), |tt_el| {
+                        .when(show_tt("tr-copy") && !copy_menu_open, |tt_el| {
                             tt_el.child(render_anchored_tooltip(
                                 copy_tooltip,
                                 None,
@@ -2064,7 +2561,184 @@ pub fn render_transcript_header_actions(
                             ))
                         }),
                 ),
-        )
+                )
+                // Copy format dropdown menu (mounted as sibling of the stateful wrap inside plain `div().relative()`)
+                .when(menu_fade > 0.005, |el| {
+                    el.child(
+                        deferred(super::paint_in_layer(
+                            div()
+                                .id("tr-copy-format-menu")
+                                .occlude()
+                                .absolute()
+                                .top(rem(32.0 - 4.0 * (1.0 - menu_eased)))
+                                .right_0()
+                                .w(rem(188.))
+                                .px(rem(PANEL_PADDING_X))
+                                .py(rem(PANEL_PADDING_Y))
+                                .gap(rem(2.))
+                                .rounded(rem(10.))
+                                .overflow_hidden()
+                                .bg(rgba(t_copy.bg_canvas))
+                                .border_1()
+                                .border_color(rgba(t_copy.border_color))
+                                .shadow(vec![t_copy.shadow_lg()])
+                                .opacity(menu_eased)
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .children(opt_labels.into_iter().enumerate().map(|(i, label)| {
+                                    let is_raw_opt = i == 1;
+                                    let is_default = is_raw_opt == copy_raw_is_default;
+                                    let hov_key = format!("tr-copy-opt-{i}");
+                                    let opt_hov =
+                                        fades.get(&hov_key).copied().unwrap_or(0.0);
+                                    let star_hov_key = format!("tr-copy-star-{i}");
+                                    let star_hov =
+                                        fades.get(&star_hov_key).copied().unwrap_or(0.0);
+                                    let show_star_tt =
+                                        tooltip_display == Some("tr-copy-make-default")
+                                            && tooltip_progress > 0.005
+                                            && !is_default;
+                                    let root_h = root.clone();
+                                    let root_c = root.clone();
+                                    let root_sh = root.clone();
+                                    let root_sc = root.clone();
+                                    div()
+                                        .id(format!("tr-copy-opt-{i}"))
+                                        .h(rem(ENTRY_HEIGHT))
+                                        .pl(rem(8.))
+                                        .pr(rem(3.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(with_alpha(
+                                            t_copy.popup_item_hover(),
+                                            opt_hov,
+                                        )))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rem(6.))
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_h.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &hov_key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_c.update(cx, |r, cx| {
+                                                r.close_copy_menu(cx);
+                                                if is_raw_opt {
+                                                    r.copy_active_view_raw(cx);
+                                                } else {
+                                                    r.copy_active_view_formatted(cx);
+                                                }
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_sm()
+                                                .font_family(FONT_UI)
+                                                .font_weight(WEIGHT_MEDIUM)
+                                                .text_color(rgba(t_copy.text_primary))
+                                                .child(label),
+                                        )
+                                        .child(if is_default {
+                                            div()
+                                                .w(rem(18.))
+                                                .h(rem(18.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_STAR_FILLED)
+                                                        .w(rem(12.))
+                                                        .h(rem(12.))
+                                                        .text_color(rgba(t_copy.text_secondary)),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(format!("tr-copy-star-btn-{i}"))
+                                                .relative()
+                                                .w(rem(18.))
+                                                .h(rem(18.))
+                                                .rounded(rem(5.))
+                                                .flex_shrink_0()
+                                                .bg(rgba(with_alpha(
+                                                    t_copy.popup_item_active(),
+                                                    star_hov,
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_hover(move |hovered, _, cx| {
+                                                    let _ = root_sh.update(cx, |r, cx| {
+                                                        r.animate_fade(
+                                                            &star_hov_key,
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            cx,
+                                                        );
+                                                        if *hovered {
+                                                            r.set_toolbar_tooltip_hover(
+                                                                Some("tr-copy-make-default"),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            r.clear_toolbar_tooltip_hover(
+                                                                "tr-copy-make-default",
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                })
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    let _ = root_sc.update(cx, |r, cx| {
+                                                        r.dismiss_toolbar_tooltip(
+                                                            "tr-copy-make-default",
+                                                            cx,
+                                                        );
+                                                        r.set_copy_default_raw(is_raw_opt, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .data(ICON_STAR_OUTLINE)
+                                                        .w(rem(12.))
+                                                        .h(rem(12.))
+                                                        .text_color(rgba(lerp_rgb(
+                                                            t_copy.text_muted,
+                                                            t_copy.text_primary,
+                                                            star_hov,
+                                                        ))),
+                                                )
+                                                .when(show_star_tt, |tt_el| {
+                                                    tt_el.child(render_anchored_tooltip(
+                                                        "Make default",
+                                                        None,
+                                                        tooltip_progress,
+                                                        &t_copy,
+                                                    ))
+                                                })
+                                                .into_any_element()
+                                        })
+                                })),
+                        ))
+                        .with_priority(1070),
+                    )
+                })
+        })
         .into_any_element()
 }
 

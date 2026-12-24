@@ -125,6 +125,36 @@ impl Theme {
         (self.bg_canvas >> 24) < 0x80
     }
 
+    /// Hover background for items inside `bg_canvas` dropdowns/popovers.
+    /// Keeps a clean visual step below `popup_item_active()` in both Light and Dark themes.
+    pub fn popup_item_hover(&self) -> u32 {
+        if self.is_dark() {
+            self.bg_elevated
+        } else {
+            self.bg_hover
+        }
+    }
+
+    /// Selected/active background for items inside `bg_canvas` dropdowns/popovers.
+    /// Avoids dark mode's near-invisible `bg_active` (#2B2A27) on `bg_canvas` (#282724)
+    /// without altering `bg_active` on `bg_sunken` surfaces like the sidebar.
+    pub fn popup_item_active(&self) -> u32 {
+        if self.is_dark() {
+            self.bg_hover
+        } else {
+            self.bg_active
+        }
+    }
+
+    /// Hover background for an inline action button nested inside an active `bg_canvas` menu item.
+    pub fn popup_item_active_btn_hover(&self) -> u32 {
+        if self.is_dark() {
+            0x45433Eff
+        } else {
+            self.bg_active_hover
+        }
+    }
+
     pub fn shadow_sm(&self) -> BoxShadow {
         BoxShadow {
             color: rgba(self.shadow_subtle).into(),

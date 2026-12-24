@@ -1474,8 +1474,14 @@ fn render_slash_menu(
                     .px(rem(6.))
                     .rounded(rem(8.))
                     .cursor_pointer()
-                    .bg(rgba(if is_sel { t_copy.bg_hover } else { 0x00000000 }))
-                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .bg(rgba(if is_sel {
+                        t_copy.popup_item_active()
+                    } else {
+                        0x00000000
+                    }))
+                    .when(!is_sel, |el| {
+                        el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1566,8 +1572,14 @@ fn render_speaker_picker(
                     .px(rem(6.))
                     .rounded(rem(8.))
                     .cursor_pointer()
-                    .bg(rgba(if is_sel { t_copy.bg_hover } else { 0x00000000 }))
-                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .bg(rgba(if is_sel {
+                        t_copy.popup_item_active()
+                    } else {
+                        0x00000000
+                    }))
+                    .when(!is_sel, |el| {
+                        el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1857,6 +1869,126 @@ fn render_text_with_speaker_chips(
     };
     let spans = split_speaker_chips(text);
     let mut chip_counter = 0usize;
+    let mut children: Vec<AnyElement> = Vec::new();
+
+    let render_word_el = |word: &str, word_off: usize| -> AnyElement {
+        let mut local_bold: Vec<std::ops::Range<usize>> = Vec::new();
+        if heading_level == 0 {
+            for br in bold_ranges {
+                let s = br.start.max(word_off);
+                let e = br.end.min(word_off + word.len());
+                if s < e {
+                    local_bold.push((s - word_off)..(e - word_off));
+                }
+            }
+        }
+        let local_search = find_ascii_ci_ranges(word, search_query);
+        if local_bold.is_empty() && local_search.is_empty() {
+            div()
+                .whitespace_nowrap()
+                .child(word.to_string())
+                .into_any_element()
+        } else {
+            let mut bounds = Vec::with_capacity(local_bold.len() * 2 + local_search.len() * 2);
+            for r in &local_bold {
+                bounds.push(r.start);
+                bounds.push(r.end);
+            }
+            for r in &local_search {
+                bounds.push(r.start);
+                bounds.push(r.end);
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            let mut highlights = Vec::new();
+            for pair in bounds.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a >= b {
+                    continue;
+                }
+                let in_b = local_bold.iter().any(|r| r.start <= a && b <= r.end);
+                let in_s = local_search.iter().any(|r| r.start <= a && b <= r.end);
+                if in_b || in_s {
+                    highlights.push((
+                        a..b,
+                        HighlightStyle {
+                            font_weight: if in_b {
+                                Some(FontWeight::SEMIBOLD)
+                            } else {
+                                None
+                            },
+                            background_color: if in_s {
+                                Some(rgba(t.selection).into())
+                            } else {
+                                None
+                            },
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            div()
+                .whitespace_nowrap()
+                .child(StyledText::new(word.to_string()).with_highlights(highlights))
+                .into_any_element()
+        }
+    };
+
+    for span in spans {
+        match span {
+            SpeakerSpan::Speaker(name, _) => {
+                let idx = chip_counter;
+                chip_counter += 1;
+                children.push(render_speaker_chip(
+                    name,
+                    block_idx,
+                    idx,
+                    speakers,
+                    fades,
+                    t,
+                    root.clone(),
+                ));
+            }
+            SpeakerSpan::Text(slice, offset) => {
+                // Split into individual words (each keeping its trailing space) so flex-wrap
+                // flows words naturally beside speaker chips and wraps cleanly at the column edge.
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    let start = pos;
+                    let mut chars = slice[pos..].char_indices();
+                    // Consume any leading whitespace (e.g. space right after a chip)
+                    while let Some((rel, ch)) = chars.next() {
+                        if !ch.is_whitespace() {
+                            pos = start + rel;
+                            break;
+                        }
+                        pos = start + rel + ch.len_utf8();
+                    }
+                    // Consume the word
+                    for (rel, ch) in slice[pos..].char_indices() {
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                        let _ = rel;
+                    }
+                    // Attach trailing whitespace to this word token
+                    for (rel, ch) in slice[pos..].char_indices() {
+                        if !ch.is_whitespace() {
+                            break;
+                        }
+                        pos += ch.len_utf8();
+                        let _ = rel;
+                    }
+                    if pos > start {
+                        children.push(render_word_el(&slice[start..pos], offset + start));
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     div()
         .flex_1()
@@ -1872,72 +2004,7 @@ fn render_text_with_speaker_chips(
         .text_size(rem(font_size_px))
         .line_height(rem(line_h_px))
         .text_color(rgba(color))
-        .children(spans.into_iter().map(|span| match span {
-            SpeakerSpan::Speaker(name, _) => {
-                let idx = chip_counter;
-                chip_counter += 1;
-                render_speaker_chip(name, block_idx, idx, speakers, fades, t, root.clone())
-            }
-            SpeakerSpan::Text(slice, offset) => {
-                let mut local_bold: Vec<std::ops::Range<usize>> = Vec::new();
-                if heading_level == 0 {
-                    for br in bold_ranges {
-                        let s = br.start.max(offset);
-                        let e = br.end.min(offset + slice.len());
-                        if s < e {
-                            local_bold.push((s - offset)..(e - offset));
-                        }
-                    }
-                }
-                let local_search = find_ascii_ci_ranges(slice, search_query);
-                if local_bold.is_empty() && local_search.is_empty() {
-                    div().child(slice.to_string()).into_any_element()
-                } else {
-                    let mut bounds =
-                        Vec::with_capacity(local_bold.len() * 2 + local_search.len() * 2);
-                    for r in &local_bold {
-                        bounds.push(r.start);
-                        bounds.push(r.end);
-                    }
-                    for r in &local_search {
-                        bounds.push(r.start);
-                        bounds.push(r.end);
-                    }
-                    bounds.sort_unstable();
-                    bounds.dedup();
-                    let mut highlights = Vec::new();
-                    for pair in bounds.windows(2) {
-                        let (a, b) = (pair[0], pair[1]);
-                        if a >= b {
-                            continue;
-                        }
-                        let in_b = local_bold.iter().any(|r| r.start <= a && b <= r.end);
-                        let in_s = local_search.iter().any(|r| r.start <= a && b <= r.end);
-                        if in_b || in_s {
-                            highlights.push((
-                                a..b,
-                                HighlightStyle {
-                                    font_weight: if in_b {
-                                        Some(FontWeight::SEMIBOLD)
-                                    } else {
-                                        None
-                                    },
-                                    background_color: if in_s {
-                                        Some(rgba(t.selection).into())
-                                    } else {
-                                        None
-                                    },
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                    }
-                    StyledText::new(slice.to_string())
-                        .with_highlights(highlights)
-                        .into_any_element()
-                }
-            }
-        }))
+        .children(children)
         .into_any_element()
 }
 

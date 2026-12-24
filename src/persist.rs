@@ -42,6 +42,7 @@ pub struct SpaceRecord {
     pub icon: String,
     pub color: u32,
     pub description: String,
+    pub default_template: String,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,7 @@ pub struct FolderRecord {
     pub icon: String,
     pub color: u32,
     pub description: String,
+    pub default_template: String,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +68,10 @@ pub struct MeetingRecord {
     pub participant_count: i64,
     pub raw_notes: String,
     pub enhanced_notes: String,
+    /// Explicit per-note template ID, or empty string `""` to inherit from folder/space/Enhanced.
+    pub template_id: String,
+    /// Optional closed-set speaker restriction for diarization (empty = Any speaker / auto-detect).
+    pub restricted_speaker_ids: Vec<i64>,
     /// Deduplicated recognized speaker names from this meeting's transcript, in order of appearance.
     pub speaker_names: Vec<String>,
     /// First non-empty transcript bubble text for snippet fallback.
@@ -105,6 +111,17 @@ pub struct StandaloneEventRecord {
     pub checkable: bool,
     pub checked: bool,
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DictionaryEntry {
+    pub id: i64,
+    /// Canonical spelling (e.g. `Komma`, `Supabase`, `GPUI`).
+    pub term: String,
+    /// Optional 2-5 word context hint for the LLM (e.g. `local note app`).
+    pub hint: String,
+    /// Optional comma-separated "sounds like" ASR mishearings (e.g. `comma, coma`).
+    pub aliases: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,19 +204,21 @@ impl Store {
                  value TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS spaces (
-                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                 name        TEXT NOT NULL,
-                 icon        TEXT NOT NULL DEFAULT 'lock',
-                 color       INTEGER NOT NULL DEFAULT 0,
-                 description TEXT NOT NULL DEFAULT ''
+                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name             TEXT NOT NULL,
+                 icon             TEXT NOT NULL DEFAULT 'lock',
+                 color            INTEGER NOT NULL DEFAULT 0,
+                 description      TEXT NOT NULL DEFAULT '',
+                 default_template TEXT NOT NULL DEFAULT 'enhanced'
              );
              CREATE TABLE IF NOT EXISTS folders (
-                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                 space_id    INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
-                 name        TEXT NOT NULL,
-                 icon        TEXT NOT NULL DEFAULT 'folder',
-                 color       INTEGER NOT NULL DEFAULT 0,
-                 description TEXT NOT NULL DEFAULT ''
+                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                 space_id         INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                 name             TEXT NOT NULL,
+                 icon             TEXT NOT NULL DEFAULT 'folder',
+                 color            INTEGER NOT NULL DEFAULT 0,
+                 description      TEXT NOT NULL DEFAULT '',
+                 default_template TEXT NOT NULL DEFAULT 'enhanced'
              );
              CREATE TABLE IF NOT EXISTS meetings (
                  id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -210,7 +229,9 @@ impl Store {
                  participants      TEXT NOT NULL DEFAULT 'Me',
                  participant_count INTEGER NOT NULL DEFAULT 1,
                  raw_notes         TEXT NOT NULL DEFAULT '',
-                 enhanced_notes    TEXT NOT NULL DEFAULT ''
+                 enhanced_notes    TEXT NOT NULL DEFAULT '',
+                 template_id       TEXT NOT NULL DEFAULT '',
+                 restricted_speakers TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS speaker_profiles (
                  id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,6 +265,12 @@ impl Store {
                  checkable    INTEGER NOT NULL DEFAULT 0,
                  checked      INTEGER NOT NULL DEFAULT 0,
                  created_at   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS dictionary_entries (
+                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                 term    TEXT NOT NULL,
+                 hint    TEXT NOT NULL DEFAULT '',
+                 aliases TEXT NOT NULL DEFAULT ''
              );",
         )
         .expect("init komma db");
@@ -263,6 +290,22 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE speaker_profiles ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE spaces ADD COLUMN default_template TEXT NOT NULL DEFAULT 'enhanced'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE folders ADD COLUMN default_template TEXT NOT NULL DEFAULT 'enhanced'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meetings ADD COLUMN template_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE meetings ADD COLUMN restricted_speakers TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -286,17 +329,22 @@ impl Store {
             "lock",
             0x686764ff,
             "Notes from all of your private folders.",
+            "enhanced",
         );
         let hq_id = self.create_space(
             "komma HQ",
             "spark",
             0x8fa300ff,
             "Local AI architecture, audio capture, and release planning.",
+            "enhanced",
         );
 
-        let physics_id = self.create_folder(my_notes_id, "AP Physics", "flask", 0x5d8758ff, "");
-        let work_id = self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff, "");
-        let _eng_id = self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff, "");
+        let physics_id =
+            self.create_folder(my_notes_id, "AP Physics", "flask", 0x5d8758ff, "", "enhanced");
+        let work_id =
+            self.create_folder(my_notes_id, "Work", "briefcase", 0xc87a28ff, "", "enhanced");
+        let _eng_id =
+            self.create_folder(hq_id, "Engineering", "code", 0x5377a6ff, "", "enhanced");
 
         let demo_raw = "granola ai\n\n# Tutorial\nthese are my jot down notes:\n[x] need to get start with work\n[ ] finish komma\n[ ] go to school";
         let demo_enhanced = "# Tutorial\n- komma listens locally to desktop audio and your microphone without sending data to the cloud.\n- Jot short bullet points or `# Headers` during the call — komma keeps your headers and fleshes them out using the transcript.\n- Action items: start work tasks, finish komma Phase 1, and head to school.";
@@ -400,20 +448,25 @@ impl Store {
     // ---------- Spaces ----------
 
     pub fn spaces(&self) -> Vec<SpaceRecord> {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT id, name, icon, color, description FROM spaces ORDER BY id")
-        else {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, icon, color, description, default_template FROM spaces ORDER BY id",
+        ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |r| {
             let color: i64 = r.get(3)?;
+            let tpl: String = r.get::<_, String>(5).unwrap_or_default();
             Ok(SpaceRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 icon: r.get(2)?,
                 color: color as u32,
                 description: r.get(4)?,
+                default_template: if tpl.is_empty() {
+                    "enhanced".into()
+                } else {
+                    tpl
+                },
             })
         });
         match rows {
@@ -422,10 +475,22 @@ impl Store {
         }
     }
 
-    pub fn create_space(&self, name: &str, icon: &str, color: u32, description: &str) -> i64 {
+    pub fn create_space(
+        &self,
+        name: &str,
+        icon: &str,
+        color: u32,
+        description: &str,
+        default_template: &str,
+    ) -> i64 {
+        let tpl = if default_template.is_empty() {
+            "enhanced"
+        } else {
+            default_template
+        };
         let _ = self.conn.execute(
-            "INSERT INTO spaces (name, icon, color, description) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![name, icon, color as i64, description],
+            "INSERT INTO spaces (name, icon, color, description, default_template) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![name, icon, color as i64, description, tpl],
         );
         self.conn.last_insert_rowid()
     }
@@ -437,10 +502,23 @@ impl Store {
         );
     }
 
-    pub fn update_space(&self, id: i64, name: &str, icon: &str, color: u32, description: &str) {
+    pub fn update_space(
+        &self,
+        id: i64,
+        name: &str,
+        icon: &str,
+        color: u32,
+        description: &str,
+        default_template: &str,
+    ) {
+        let tpl = if default_template.is_empty() {
+            "enhanced"
+        } else {
+            default_template
+        };
         let _ = self.conn.execute(
-            "UPDATE spaces SET name = ?1, icon = ?2, color = ?3, description = ?4 WHERE id = ?5",
-            rusqlite::params![name, icon, color as i64, description, id],
+            "UPDATE spaces SET name = ?1, icon = ?2, color = ?3, description = ?4, default_template = ?5 WHERE id = ?6",
+            rusqlite::params![name, icon, color as i64, description, tpl, id],
         );
     }
 
@@ -459,14 +537,14 @@ impl Store {
     // ---------- Folders ----------
 
     pub fn folders(&self) -> Vec<FolderRecord> {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT id, space_id, name, icon, color, description FROM folders ORDER BY id")
-        else {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, space_id, name, icon, color, description, default_template FROM folders ORDER BY id",
+        ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |r| {
             let color: i64 = r.get(4)?;
+            let tpl: String = r.get::<_, String>(6).unwrap_or_default();
             Ok(FolderRecord {
                 id: r.get(0)?,
                 space_id: r.get(1)?,
@@ -474,6 +552,11 @@ impl Store {
                 icon: r.get(3)?,
                 color: color as u32,
                 description: r.get(5)?,
+                default_template: if tpl.is_empty() {
+                    "enhanced".into()
+                } else {
+                    tpl
+                },
             })
         });
         match rows {
@@ -489,10 +572,16 @@ impl Store {
         icon: &str,
         color: u32,
         description: &str,
+        default_template: &str,
     ) -> i64 {
+        let tpl = if default_template.is_empty() {
+            "enhanced"
+        } else {
+            default_template
+        };
         let _ = self.conn.execute(
-            "INSERT INTO folders (space_id, name, icon, color, description) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![space_id, name, icon, color as i64, description],
+            "INSERT INTO folders (space_id, name, icon, color, description, default_template) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![space_id, name, icon, color as i64, description, tpl],
         );
         self.conn.last_insert_rowid()
     }
@@ -512,10 +601,16 @@ impl Store {
         icon: &str,
         color: u32,
         description: &str,
+        default_template: &str,
     ) {
+        let tpl = if default_template.is_empty() {
+            "enhanced"
+        } else {
+            default_template
+        };
         let _ = self.conn.execute(
-            "UPDATE folders SET space_id = ?1, name = ?2, icon = ?3, color = ?4, description = ?5 WHERE id = ?6",
-            rusqlite::params![space_id, name, icon, color as i64, description, id],
+            "UPDATE folders SET space_id = ?1, name = ?2, icon = ?3, color = ?4, description = ?5, default_template = ?6 WHERE id = ?7",
+            rusqlite::params![space_id, name, icon, color as i64, description, tpl, id],
         );
     }
 
@@ -583,13 +678,18 @@ impl Store {
         }
 
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes
+            "SELECT id, space_id, folder_id, title, created_at, participants, participant_count, raw_notes, enhanced_notes, template_id, restricted_speakers
              FROM meetings ORDER BY created_at DESC",
         ) else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |r| {
             let id: i64 = r.get(0)?;
+            let restricted_raw: String = r.get::<_, String>(10).unwrap_or_default();
+            let restricted_speaker_ids: Vec<i64> = restricted_raw
+                .split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .collect();
             Ok(MeetingRecord {
                 id,
                 space_id: r.get(1)?,
@@ -600,6 +700,8 @@ impl Store {
                 participant_count: r.get(6)?,
                 raw_notes: r.get(7)?,
                 enhanced_notes: r.get(8)?,
+                template_id: r.get::<_, String>(9).unwrap_or_default(),
+                restricted_speaker_ids,
                 speaker_names: Vec::new(),
                 first_transcript_text: String::new(),
             })
@@ -675,6 +777,25 @@ impl Store {
         let _ = self.conn.execute(
             "UPDATE meetings SET space_id = ?1, folder_id = ?2 WHERE id = ?3",
             rusqlite::params![space_id, folder_id, id],
+        );
+    }
+
+    pub fn update_meeting_template(&self, id: i64, template_id: &str) {
+        let _ = self.conn.execute(
+            "UPDATE meetings SET template_id = ?1 WHERE id = ?2",
+            rusqlite::params![template_id, id],
+        );
+    }
+
+    pub fn update_meeting_restricted_speakers(&self, id: i64, speaker_ids: &[i64]) {
+        let encoded = speaker_ids
+            .iter()
+            .map(|sid| sid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = self.conn.execute(
+            "UPDATE meetings SET restricted_speakers = ?1 WHERE id = ?2",
+            rusqlite::params![encoded, id],
         );
     }
 
@@ -1060,6 +1181,44 @@ impl Store {
         let _ = self
             .conn
             .execute("DELETE FROM standalone_events WHERE id = ?1", [id]);
+        self.reclaim_space();
+    }
+
+    // ---------- Personal Dictionary ----------
+
+    pub fn dictionary_entries(&self) -> Vec<DictionaryEntry> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, term, hint, aliases FROM dictionary_entries ORDER BY id DESC")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(DictionaryEntry {
+                id: r.get(0)?,
+                term: r.get(1)?,
+                hint: r.get(2)?,
+                aliases: r.get(3)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn add_dictionary_entry(&self, term: &str, hint: &str, aliases: &str) -> i64 {
+        let _ = self.conn.execute(
+            "INSERT INTO dictionary_entries (term, hint, aliases) VALUES (?1, ?2, ?3)",
+            rusqlite::params![term.trim(), hint.trim(), aliases.trim()],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn delete_dictionary_entry(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM dictionary_entries WHERE id = ?1", [id]);
         self.reclaim_space();
     }
 }

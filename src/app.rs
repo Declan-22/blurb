@@ -9,6 +9,7 @@ use crate::shell::actions::*;
 use crate::theme::{self, ThemeMode};
 
 pub fn run() {
+    crate::tray::init();
     application().run(move |cx: &mut App| {
         load_fonts(cx);
         let store = Store::open_default();
@@ -33,7 +34,7 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(520.))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("komma".into()),
+                    title: Some("Komma".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -45,12 +46,27 @@ pub fn run() {
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
                 cx.set_global(RootHandle(view.downgrade()));
+                let view_for_close = view.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    let close_to_tray = view_for_close
+                        .read_with(cx, |root, _| root.close_to_tray)
+                        .unwrap_or(false);
+                    if close_to_tray {
+                        crate::tray::capture_main_window();
+                        crate::tray::hide_main_window();
+                        false
+                    } else {
+                        crate::tray::shutdown();
+                        true
+                    }
+                });
                 view
             },
         )
         .expect("open komma window");
 
         cx.activate(true);
+        crate::tray::capture_main_window();
     });
 }
 
@@ -76,7 +92,10 @@ fn with_root(cx: &mut App, f: impl FnOnce(&mut RootView, &mut gpui::Context<Root
 }
 
 fn register_action_handlers(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        crate::tray::shutdown();
+        cx.quit();
+    });
     cx.on_action(|_: &ToggleTheme, cx| {
         with_root(cx, |root, cx| root.toggle_theme(cx));
     });

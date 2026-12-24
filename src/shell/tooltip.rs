@@ -70,7 +70,7 @@ pub fn render_anchored_tooltip(
 
 /// Compact two-line tooltip with a centered secondary badge line (`icon + text`) below the primary label.
 pub fn render_anchored_tooltip_with_badge(
-    label: &'static str,
+    label: &str,
     badge_icon: &'static [u8],
     badge_label: &'static str,
     badge_icon_color: u32,
@@ -112,7 +112,7 @@ pub fn render_anchored_tooltip_with_badge(
                 .line_height(rem(16.))
                 .text_color(rgba(t.text_primary))
                 .whitespace_nowrap()
-                .child(label),
+                .child(label.to_string()),
         )
         .child(
             div()

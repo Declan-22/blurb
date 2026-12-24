@@ -495,20 +495,31 @@ pub enum DiarizerSync {
         speaker_id: i64,
         saved_profiles: Vec<SpeakerProfileRecord>,
     },
+    SetRestrictedSpeakers {
+        speaker_ids: Vec<i64>,
+        saved_profiles: Vec<SpeakerProfileRecord>,
+    },
 }
 
 /// Stateful per-meeting online speaker diarizer + saved-speaker recognizer.
 pub struct MeetingDiarizer {
     saved_profiles: Vec<SpeakerProfileRecord>,
+    /// When non-empty, closed-set mode: only match against these saved speaker IDs
+    /// and never spawn anonymous `Speaker N` clusters.
+    restricted_speaker_ids: Vec<i64>,
     clusters: Vec<LocalCluster>,
     last_cluster_idx: Option<usize>,
     last_utterance_ms: i64,
 }
 
 impl MeetingDiarizer {
-    pub fn new(saved_profiles: Vec<SpeakerProfileRecord>) -> Self {
+    pub fn new(
+        saved_profiles: Vec<SpeakerProfileRecord>,
+        restricted_speaker_ids: Vec<i64>,
+    ) -> Self {
         Self {
             saved_profiles,
+            restricted_speaker_ids,
             clusters: Vec::new(),
             last_cluster_idx: None,
             last_utterance_ms: 0,
@@ -626,10 +637,152 @@ impl MeetingDiarizer {
                 saved_profiles,
             } => {
                 self.saved_profiles = saved_profiles;
+                self.restricted_speaker_ids.retain(|&id| id != speaker_id);
                 self.clusters.retain(|c| c.speaker_id != Some(speaker_id));
                 self.last_cluster_idx = None;
             }
+            DiarizerSync::SetRestrictedSpeakers {
+                speaker_ids,
+                saved_profiles,
+            } => {
+                self.saved_profiles = saved_profiles;
+                self.restricted_speaker_ids = speaker_ids;
+                if !self.restricted_speaker_ids.is_empty() {
+                    // Drop any anonymous or out-of-set clusters so closed-set matching is clean.
+                    self.clusters.retain(|c| {
+                        c.speaker_id
+                            .is_some_and(|id| self.restricted_speaker_ids.contains(&id))
+                    });
+                    self.last_cluster_idx = None;
+                }
+            }
         }
+    }
+
+    /// Closed-set identification when this note is restricted to specific saved speakers.
+    /// Never spawns new `Speaker N` clusters or auto-creates profiles.
+    fn identify_restricted(
+        &mut self,
+        embedder: &mut SpeakerEmbedder,
+        samples: &[f32],
+        start_ms: i64,
+    ) -> Option<SpeakerAssignment> {
+        let candidates: Vec<(i64, String, u32, Vec<Vec<f32>>)> = self
+            .saved_profiles
+            .iter()
+            .filter(|p| self.restricted_speaker_ids.contains(&p.id))
+            .map(|p| (p.id, p.name.clone(), p.color_idx, p.embeddings.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // Single locked speaker: 100% deterministic attribution with zero false splits.
+        if candidates.len() == 1 {
+            let (pid, ref pname, pcolor, _) = candidates[0];
+            self.last_utterance_ms = start_ms;
+            return Some(SpeakerAssignment {
+                speaker_id: Some(pid),
+                label: pname.clone(),
+                color_idx: pcolor,
+                auto_created: None,
+            });
+        }
+
+        // Short utterance protection (< ~1.1s): inherit immediately preceding restricted speaker.
+        if samples.len() < MIN_EMBED_SAMPLES {
+            if let Some(idx) = self.last_cluster_idx {
+                if let Some(c) = self.clusters.get(idx) {
+                    if c.speaker_id
+                        .is_some_and(|id| self.restricted_speaker_ids.contains(&id))
+                        && (start_ms - self.last_utterance_ms).abs() <= 8_000
+                    {
+                        self.last_utterance_ms = start_ms;
+                        return Some(SpeakerAssignment {
+                            speaker_id: c.speaker_id,
+                            label: c.label.clone(),
+                            color_idx: c.color_idx,
+                            auto_created: None,
+                        });
+                    }
+                }
+            }
+            return None;
+        }
+
+        let emb = embedder.extract_embedding(samples).ok()?;
+        let is_short = samples.len() < MIN_NEW_CLUSTER_SAMPLES;
+        self.last_utterance_ms = start_ms;
+
+        let last_pid = self
+            .last_cluster_idx
+            .and_then(|i| self.clusters.get(i))
+            .and_then(|c| c.speaker_id);
+
+        // Score each restricted speaker against both their saved voiceprint embeddings
+        // and any in-meeting adapted cluster centroids.
+        let mut best: Option<(usize, f32, f32)> = None; // (cand_idx, boosted_score, raw_score)
+        for (ci, (pid, _, _, saved_embs)) in candidates.iter().enumerate() {
+            let mut raw = saved_embs
+                .iter()
+                .map(|se| cosine_similarity(&emb, se))
+                .fold(-1.0_f32, f32::max);
+            if let Some(cluster) = self.clusters.iter().find(|c| c.speaker_id == Some(*pid)) {
+                let c_sim = cluster
+                    .embeddings
+                    .iter()
+                    .map(|ce| cosine_similarity(&emb, ce))
+                    .fold(-1.0_f32, f32::max);
+                raw = raw.max(c_sim);
+            }
+            let mut boosted = raw;
+            if last_pid == Some(*pid) {
+                boosted += CONTINUITY_BONUS;
+            }
+            if best.is_none_or(|(_, b_score, _)| boosted > b_score) {
+                best = Some((ci, boosted, raw));
+            }
+        }
+
+        let (winner_ci, _, raw_sim) = best?;
+        let (pid, pname, pcolor, _) = candidates[winner_ci].clone();
+
+        // Update or create the in-meeting tracking cluster for continuity + safe adaptation
+        // (only adapt centroids on confident 2s+ clips so noise/crosstalk never drifts a voiceprint).
+        let cluster_idx = if let Some(idx) = self.clusters.iter().position(|c| c.speaker_id == Some(pid)) {
+            if !is_short && raw_sim >= CLUSTER_MATCH_THRESHOLD {
+                let c = &mut self.clusters[idx];
+                merge_speaker_embedding(&mut c.embeddings, emb);
+                c.count += 1;
+                c.total_speech_samples += samples.len();
+            }
+            idx
+        } else {
+            let idx = self.clusters.len();
+            let init_embs = if !is_short && raw_sim >= CLUSTER_MATCH_THRESHOLD {
+                vec![emb]
+            } else {
+                Vec::new()
+            };
+            self.clusters.push(LocalCluster {
+                embeddings: init_embs,
+                clips: Vec::new(),
+                count: 1,
+                total_speech_samples: samples.len(),
+                speaker_id: Some(pid),
+                label: pname.clone(),
+                color_idx: pcolor,
+                auto_promoted: true,
+            });
+            idx
+        };
+
+        self.last_cluster_idx = Some(cluster_idx);
+        Some(SpeakerAssignment {
+            speaker_id: Some(pid),
+            label: pname,
+            color_idx: pcolor,
+            auto_created: None,
+        })
     }
 
     /// Identify the speaker for a finalized desktop audio utterance.
@@ -639,6 +792,9 @@ impl MeetingDiarizer {
         samples: &[f32],
         start_ms: i64,
     ) -> Option<SpeakerAssignment> {
+        if !self.restricted_speaker_ids.is_empty() {
+            return self.identify_restricted(embedder, samples, start_ms);
+        }
         // Short utterance protection (< ~1.1s): inherit recent speaker if close in time.
         if samples.len() < MIN_EMBED_SAMPLES {
             if let Some(idx) = self.last_cluster_idx {

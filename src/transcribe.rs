@@ -67,6 +67,7 @@ impl RecordingSession {
         diarize_model_path: Option<PathBuf>,
         seg_model_path: Option<PathBuf>,
         saved_speakers: Vec<SpeakerProfileRecord>,
+        restricted_speaker_ids: Vec<i64>,
         input_device: Option<String>,
         output_device: Option<String>,
         base_offset_ms: i64,
@@ -189,7 +190,11 @@ impl RecordingSession {
                         );
                         // Shed temporary ONNX protobuf parse scratch buffers immediately after load
                         trim_working_set();
-                        Some((emb, seg, MeetingDiarizer::new(saved_speakers)))
+                        Some((
+                            emb,
+                            seg,
+                            MeetingDiarizer::new(saved_speakers, restricted_speaker_ids),
+                        ))
                     }
                     Err(e) => {
                         eprintln!("[komma::diarize] failed to load: {e}");

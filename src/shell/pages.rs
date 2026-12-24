@@ -34,9 +34,10 @@ const PICKER_CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m5 13.26l2.586 2.697C8.252 16.652 8.586 17 9 17s.748-.348 1.414-1.043L19 7" />
 </svg>"#;
 
-const EDIT_BADGE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
-	<path d="M0 0h24v24H0z" fill="none" />
-	<path fill="currentColor" d="M21.731 2.269a2.625 2.625 0 0 0-3.712 0l-1.157 1.157l3.712 3.712l1.157-1.157a2.625 2.625 0 0 0 0-3.712m-2.218 5.93l-3.712-3.712l-12.15 12.15a5.25 5.25 0 0 0-1.32 2.214l-.8 2.685a.75.75 0 0 0 .933.933l2.685-.8a5.25 5.25 0 0 0 2.214-1.32z" />
+const EDIT_BADGE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 36 36">
+	<path d="M0 0h36v36H0z" fill="none" />
+	<path fill="currentColor" d="m4.22 23.2l-1.9 8.2a2.06 2.06 0 0 0 2 2.5a2 2 0 0 0 .43 0L13 32l15.84-15.78L20 7.4Z" />
+	<path fill="currentColor" d="m33.82 8.32l-5.9-5.9a2.07 2.07 0 0 0-2.92 0L21.72 5.7l8.83 8.83l3.28-3.28a2.07 2.07 0 0 0-.01-2.93" />
 </svg>"#;
 
 fn date_bucket_label(timestamp_secs: i64) -> String {
@@ -193,6 +194,7 @@ pub fn render_collection_page(
 
     let mut inner = div()
         .w_full()
+        .min_w(px(0.))
         .max_w(rem(680.))
         .flex()
         .flex_col();
@@ -318,18 +320,29 @@ pub fn render_collection_page(
                                                         .rounded_full()
                                                         .bg(rgba(lerp_rgb(
                                                             tag.fg,
-                                                            t.text_primary,
+                                                            t.bg_elevated,
                                                             0.10,
                                                         )))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
                                                         .child(
-                                                            svg()
-                                                                .data(EDIT_BADGE_ICON)
-                                                                .w(rem(7.))
-                                                                .h(rem(7.))
-                                                                .text_color(rgba(0xffffffff)),
+                                                            div()
+                                                                .relative()
+                                                                .left(px(1.))
+                                                                .top(px(-1.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    svg()
+                                                                        .data(EDIT_BADGE_ICON)
+                                                                        .w(rem(7.))
+                                                                        .h(rem(7.))
+                                                                        .text_color(rgba(
+                                                                            0xffffffff,
+                                                                        )),
+                                                                ),
                                                         ),
                                                 ),
                                         )
@@ -435,9 +448,9 @@ pub fn render_collection_page(
                                             div()
                                                 .id("collection-icon-badge")
                                                 .relative()
-                                                .w(rem(34.))
-                                                .h(rem(34.))
-                                                .rounded(rem(9.))
+                                                .w(rem(32.))
+                                                .h(rem(32.))
+                                                .rounded(rem(8.))
                                                 .bg(rgba(tag.bg))
                                                 .border(px(2.))
                                                 .border_color(rgba(tag.border))
@@ -458,8 +471,8 @@ pub fn render_collection_page(
                                                 .child(
                                                     svg()
                                                         .data(icon_by_name(&sp.icon))
-                                                        .w(rem(17.))
-                                                        .h(rem(17.))
+                                                        .w(rem(16.))
+                                                        .h(rem(16.))
                                                         .text_color(rgba(tag.fg)),
                                                 ),
                                         )
@@ -493,18 +506,29 @@ pub fn render_collection_page(
                                                         .rounded_full()
                                                         .bg(rgba(lerp_rgb(
                                                             tag.fg,
-                                                            t.text_primary,
+                                                            t.bg_elevated,
                                                             0.10,
                                                         )))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
                                                         .child(
-                                                            svg()
-                                                                .data(EDIT_BADGE_ICON)
-                                                                .w(rem(7.))
-                                                                .h(rem(7.))
-                                                                .text_color(rgba(0xffffffff)),
+                                                            div()
+                                                                .relative()
+                                                                .left(px(1.))
+                                                                .top(px(-1.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    svg()
+                                                                        .data(EDIT_BADGE_ICON)
+                                                                        .w(rem(7.))
+                                                                        .h(rem(7.))
+                                                                        .text_color(rgba(
+                                                                            0xffffffff,
+                                                                        )),
+                                                                ),
                                                         ),
                                                 ),
                                         )
@@ -792,8 +816,10 @@ pub fn render_collection_page(
             cx.stop_propagation();
         })
         .flex_1()
+        .min_w(px(0.))
         .h_full()
         .overflow_y_scroll()
+        .overflow_x_hidden()
         .bg(rgba(t.bg_canvas))
         .flex()
         .flex_col()
@@ -1100,14 +1126,14 @@ pub fn render_models_page(
     let llm_options: [ModelRowSpec; 2] = [
         ModelRowSpec {
             id: KOMMA_BRIEF_1_7B_ID,
-            name: "komma Brief 1.7B",
+            name: "Komma Brief 1.7B",
             size: "1.85 GB",
             desc: "Best detail retention for long notes.",
             logo: ICON_LOGO_KOMMA,
         },
         ModelRowSpec {
             id: KOMMA_JOT_0_6B_ID,
-            name: "komma Jot 0.6B",
+            name: "Komma Jot 0.6B",
             size: "400 MB",
             desc: "Fastest local note enhancement.",
             logo: ICON_LOGO_KOMMA,
@@ -1126,8 +1152,10 @@ pub fn render_models_page(
             cx.stop_propagation();
         })
         .flex_1()
+        .min_w(px(0.))
         .h_full()
         .overflow_y_scroll()
+        .overflow_x_hidden()
         .bg(rgba(t.bg_canvas))
         .flex()
         .flex_col()

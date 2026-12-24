@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod diarize;
+mod dictionary;
 mod enhance;
 mod events;
 mod filled_icons;
@@ -12,6 +13,7 @@ mod persist;
 mod shell;
 mod theme;
 mod transcribe;
+mod tray;
 
 fn main() {
     // Windows Vulkan stability env vars (matching Handy):

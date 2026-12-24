@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::root::RootView;
+use super::text_field::{TextFieldState, render_text_field_content};
 use crate::events::{EventSchedule, EventSource, HomeEventItem, format_12h};
 use crate::persist::TabTarget;
 use crate::theme::{FONT_MONO, FONT_SERIF, FONT_UI, Theme, lerp_rgb, rem, with_alpha};
@@ -38,7 +39,7 @@ const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em"
 pub struct EventModalState {
     /// `None` when creating a brand-new standalone event from Home `+ New`.
     pub source: Option<EventSource>,
-    pub title: String,
+    pub title: TextFieldState,
     pub checkable: bool,
     pub checked: bool,
     pub has_date: bool,
@@ -64,7 +65,7 @@ impl EventModalState {
         let next_hour = (now.hour() + 1).min(22);
         Self {
             source: None,
-            title: String::new(),
+            title: TextFieldState::default(),
             checkable: false,
             checked: false,
             has_date: true,
@@ -120,7 +121,7 @@ impl EventModalState {
 
         Self {
             source: Some(source),
-            title,
+            title: TextFieldState::new(title),
             checkable,
             checked,
             has_date,
@@ -297,10 +298,13 @@ pub fn render_home_coming_up(
     let root_next_wk_h = root.clone();
 
     let fade_color = t.bg_canvas;
-    let bottom_fade_h = if day_events.is_empty() { 44.0 } else { 62.0 };
+    let bottom_fade_h = if day_events.is_empty() { 34.0 } else { 56.0 };
 
     div()
         .w_full()
+        .min_w(px(0.))
+        .max_w(rem(680.))
+        .overflow_hidden()
         .mb(rem(22.))
         .flex()
         .flex_col()
@@ -368,6 +372,7 @@ pub fn render_home_coming_up(
             div()
                 .relative()
                 .w_full()
+                .min_w(px(0.))
                 .rounded(rem(38.))
                 .bg(rgba(with_alpha(t.bg_elevated, 0.50)))
                 .border_1()
@@ -659,10 +664,17 @@ pub fn render_home_coming_up(
                 .child(
                     div()
                         .w_full()
+                        .min_w(px(0.))
                         .h(rem(anim_ev_h))
                         .overflow_hidden()
                         .child({
-                            let mut list = div().w_full().flex().flex_col().gap(rem(7.));
+                            let mut list = div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(7.));
                             if day_events.is_empty() {
                                 list = list.child(
                                     div()
@@ -704,41 +716,19 @@ pub fn render_home_coming_up(
                             list
                         }),
                 )
-                // Bottom gradient fade overlay (visible over both event items and empty state)
+                // Smooth GPU linear gradient fade melting the bottom of the Upcoming card into bg_canvas
                 .child(
                     div()
                         .absolute()
                         .left_0()
                         .right_0()
-                        .bottom_0()
+                        .bottom(px(-1.))
                         .h(rem(bottom_fade_h))
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                move |bounds, _, window, _| {
-                                    let steps: usize = 24;
-                                    let x = bounds.origin.x.as_f32();
-                                    let w = bounds.size.width.as_f32();
-                                    let top_y = bounds.origin.y.as_f32();
-                                    let total_h = bounds.size.height.as_f32();
-                                    let strip_h = total_h / steps as f32;
-                                    for i in 0..steps {
-                                        let frac = (i as f32 + 0.5) / steps as f32;
-                                        let alpha = (frac * frac) * 0.92;
-                                        let y = top_y + i as f32 * strip_h;
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: point(px(x), px(y)),
-                                                size: gpui_size(px(w), px(strip_h + 0.75)),
-                                            },
-                                            rgba(with_alpha(fade_color, alpha)),
-                                        ));
-                                    }
-                                },
-                            )
-                            .w_full()
-                            .h_full(),
-                        ),
+                        .bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(rgba(fade_color & 0xffffff00), 0.0),
+                            gpui::linear_color_stop(rgba(fade_color), 1.0),
+                        )),
                 ),
         )
         .into_any_element()
@@ -942,6 +932,8 @@ fn render_home_event_row(
     div()
         .id(row_key)
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .px(rem(14.))
         .py(rem(12.))
         .rounded(rem(16.))
@@ -988,11 +980,14 @@ fn render_home_event_row(
             div()
                 .flex_1()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .font_family(FONT_UI)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(rem(15.5))
@@ -1006,6 +1001,11 @@ fn render_home_event_row(
                 .when(!subtitle.is_empty(), |el| {
                     el.child(
                         div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .font_family(FONT_UI)
                             .text_size(rem(12.5))
                             .line_height(rem(16.))
@@ -1508,19 +1508,37 @@ pub fn render_event_modal(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .font_family(FONT_UI)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(rem(15.))
-                                    .text_color(rgba(if state.title.is_empty() {
-                                        t.text_faint
-                                    } else {
-                                        t.text_primary
-                                    }))
-                                    .child(if state.title.is_empty() {
-                                        "Event title… (type to edit)".to_string()
-                                    } else {
-                                        state.title.clone()
-                                    }),
+                                    .h(rem(26.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(render_text_field_content(
+                                        "evt-modal-title-field",
+                                        t,
+                                        &state.title,
+                                        "Event title",
+                                        15.0,
+                                        true,
+                                        true,
+                                        {
+                                            let root = root.clone();
+                                            move |x, clicks, shift, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.event_modal_title_mouse_down(
+                                                        x, clicks, shift, window, cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                        {
+                                            let root = root.clone();
+                                            move |x, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.event_modal_title_mouse_move(x, window, cx);
+                                                });
+                                            }
+                                        },
+                                    )),
                             )
                             .child(
                                 div()

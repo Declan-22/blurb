@@ -15,7 +15,93 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::persist::{SpeakerChannel, TranscriptSegment};
+use crate::icons::{
+    ICON_SPARK, ICON_TEMPLATE_BRAINSTORM, ICON_TEMPLATE_INTERVIEW, ICON_TEMPLATE_LECTURE,
+    ICON_TEMPLATE_MEDIA_INTERVIEW, ICON_TEMPLATE_TEAM_SYNC,
+};
+use crate::persist::{DictionaryEntry, SpeakerChannel, TranscriptSegment};
+
+#[derive(Clone, Copy, Debug)]
+pub struct NoteTemplate {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Section list & guidance injected into the v3 `Template:` prompt block (empty for Enhanced/auto).
+    pub prompt_spec: &'static str,
+}
+
+impl NoteTemplate {
+    pub fn icon(&self) -> &'static [u8] {
+        match self.id {
+            "lecture" => ICON_TEMPLATE_LECTURE,
+            "brainstorm" => ICON_TEMPLATE_BRAINSTORM,
+            "team_sync" => ICON_TEMPLATE_TEAM_SYNC,
+            "interview" => ICON_TEMPLATE_INTERVIEW,
+            "media_interview" => ICON_TEMPLATE_MEDIA_INTERVIEW,
+            _ => ICON_SPARK,
+        }
+    }
+}
+
+pub const DEFAULT_TEMPLATE_ID: &str = "enhanced";
+
+pub const NOTE_TEMPLATES: &[NoteTemplate] = &[
+    NoteTemplate {
+        id: "enhanced",
+        name: "Enhanced",
+        prompt_spec: "",
+    },
+    NoteTemplate {
+        id: "lecture",
+        name: "Lecture",
+        prompt_spec: "\
+- `## Key Concepts`: Core definitions, theories, principles, and frameworks explained.\n\
+- `## Examples & Walkthroughs`: Worked examples, formulas, analogies, and real-world applications.\n\
+- `## Open Questions`: Unresolved questions, confusing points, or topics flagged for review.\n\
+- `## Deadlines & Exams`: Assignments, readings, quizzes, or exam dates (use `@event` for real upcoming dates).",
+    },
+    NoteTemplate {
+        id: "brainstorm",
+        name: "Brainstorm",
+        prompt_spec: "\
+- `## Core Ideas`: Proposed concepts, directions, and creative pitches discussed.\n\
+- `## Tradeoffs & Risks`: Pros, cons, constraints, or concerns raised about the ideas.\n\
+- `## Decisions`: Ideas selected, narrowed down, or agreed upon to pursue.\n\
+- `## Next Steps`: Concrete follow-up experiments, prototypes, or tasks (`- [ ]` checklist).",
+    },
+    NoteTemplate {
+        id: "team_sync",
+        name: "Team Sync",
+        prompt_spec: "\
+- `## Progress & Updates`: Completed work, current status, and project updates shared.\n\
+- `## Blockers & Risks`: Dependencies, issues, or bottlenecks needing attention.\n\
+- `## Decisions`: Agreements, priority shifts, or alignment reached during the sync.\n\
+- `## Action Items`: Concrete follow-ups with owners (`- [ ]` checklist, and `@event` for upcoming deadlines).",
+    },
+    NoteTemplate {
+        id: "interview",
+        name: "Interview",
+        prompt_spec: "\
+- `## Background & Experience`: Candidate's past roles, projects, and relevant experience discussed.\n\
+- `## Strengths & Highlights`: Standout answers, technical depth, skills, and positive signals.\n\
+- `## Concerns & Gaps`: Missing skills, weak areas, risks, or unanswered questions.\n\
+- `## Recommendation & Next Steps`: Hiring signal, debrief points, or follow-up interview steps.",
+    },
+    NoteTemplate {
+        id: "media_interview",
+        name: "Media Interview",
+        prompt_spec: "\
+- `## Key Highlights`: Main stories, reveals, themes, and memorable takeaways from the interview.\n\
+- `## Notable Moments & Anecdotes`: Funny exchanges, standout stories, or vivid details (paraphrased cleanly, no verbatim quotes).\n\
+- `## Questions & Topics Covered`: Key questions asked by the host and how the guest responded.",
+    },
+];
+
+pub fn template_by_id(id: &str) -> &'static NoteTemplate {
+    NOTE_TEMPLATES
+        .iter()
+        .find(|t| t.id == id)
+        .unwrap_or(&NOTE_TEMPLATES[0])
+}
 
 fn resolve_llm_worker_path() -> PathBuf {
     let exe_name = if cfg!(target_os = "windows") {
@@ -57,6 +143,8 @@ impl EnhanceSession {
         created_at: i64,
         raw_notes: String,
         segments: Vec<TranscriptSegment>,
+        template_id: String,
+        dictionary: Vec<DictionaryEntry>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
@@ -106,8 +194,14 @@ impl EnhanceSession {
                 }
             };
 
-            let (prefix, body, suffix) =
-                build_prompt_parts(&meeting_title, created_at, &raw_notes, &segments);
+            let (prefix, body, suffix) = build_prompt_parts(
+                &meeting_title,
+                created_at,
+                &raw_notes,
+                &segments,
+                &template_id,
+                &dictionary,
+            );
             let stdin_opt = child.stdin.take();
             let stderr_opt = child.stderr.take();
             let stdout_opt = child.stdout.take();
@@ -221,7 +315,7 @@ impl EnhanceSession {
                 return;
             }
 
-            let cleaned = clean_model_output(&full_text, &meeting_title, created_at);
+            let cleaned = clean_model_output(&full_text, &meeting_title, created_at, &segments);
             push(EnhanceEvent::Finished(cleaned));
         });
 
@@ -347,7 +441,13 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
     for raw_line in lines {
         let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = raw_line[leading_spaces..].trim();
+        let is_hr = trimmed.len() >= 3
+            && trimmed
+                .chars()
+                .all(|c| c == '-' || c == '*' || c == '_' || c.is_whitespace())
+            && trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 3;
         if trimmed.is_empty()
+            || is_hr
             || trimmed.starts_with("Others:")
             || trimmed.starts_with("Unknown speaker:")
             || trimmed.starts_with("Me:")
@@ -515,7 +615,105 @@ fn normalize_heading_key(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn clean_model_output(raw: &str, meeting_title: &str, created_at: i64) -> String {
+/// Collect deduplicated recognized speaker names from transcript segments.
+fn recognized_speaker_names(segments: &[TranscriptSegment]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for seg in segments {
+        if seg.channel == SpeakerChannel::Desktop {
+            let lbl = seg.speaker_label.trim();
+            if !lbl.is_empty()
+                && lbl != "Others"
+                && lbl != "Unknown speaker"
+                && lbl != "Me"
+                && !out.iter().any(|s| s.eq_ignore_ascii_case(lbl))
+            {
+                out.push(lbl.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Deterministically wraps mentions of recognized speakers from this meeting's transcript
+/// in `@speaker[Exact Name]` chips (skipping headings and already-chipped mentions).
+fn annotate_recognized_speakers_in_markdown(md: &str, speakers: &[String]) -> String {
+    if speakers.is_empty() {
+        return md.to_string();
+    }
+    // Longest names first so "Tom Simons" matches before "Tom"
+    let mut sorted: Vec<&str> = speakers.iter().map(|s| s.as_str()).collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    let mut out_lines = Vec::new();
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut cur = line.to_string();
+        for name in &sorted {
+            if name.len() < 2 {
+                continue;
+            }
+            cur = wrap_speaker_mentions_in_line(&cur, name);
+        }
+        out_lines.push(cur);
+    }
+    out_lines.join("\n")
+}
+
+fn wrap_speaker_mentions_in_line(line: &str, name: &str) -> String {
+    let lower_line = line.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    if lower_line.len() != line.len() || lower_name.len() != name.len() {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    let mut in_chip = false;
+    while i < line.len() {
+        if !in_chip && line[i..].starts_with("@speaker[") {
+            in_chip = true;
+            out.push_str("@speaker[");
+            i += 9;
+            continue;
+        }
+        if in_chip {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == ']' {
+                in_chip = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if lower_line[i..].starts_with(&lower_name) {
+            let end = i + name.len();
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str("@speaker[");
+                out.push_str(name);
+                out.push(']');
+                i = end;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_model_output(
+    raw: &str,
+    meeting_title: &str,
+    created_at: i64,
+    segments: &[TranscriptSegment],
+) -> String {
     use chrono::{Local, TimeZone};
     let normalized = normalize_enhanced_markdown(raw, meeting_title);
     let ref_date = Local
@@ -523,7 +721,9 @@ fn clean_model_output(raw: &str, meeting_title: &str, created_at: i64) -> String
         .single()
         .unwrap_or_else(Local::now)
         .date_naive();
-    crate::events::annotate_enhanced_markdown_dates(&normalized, ref_date)
+    let with_events = crate::events::annotate_enhanced_markdown_dates(&normalized, ref_date);
+    let speakers = recognized_speaker_names(segments);
+    annotate_recognized_speakers_in_markdown(&with_events, &speakers)
 }
 
 /// Format a millisecond offset as `MM:SS`.
@@ -611,6 +811,8 @@ fn build_prompt_parts(
     created_at: i64,
     raw_notes: &str,
     segments: &[TranscriptSegment],
+    template_id: &str,
+    dictionary: &[DictionaryEntry],
 ) -> (String, String, String) {
     let date_str = format_recording_date(created_at);
     let title_str = if title.trim().is_empty() {
@@ -680,12 +882,35 @@ fn build_prompt_parts(
         format!("Speakers: {}\n", recognized_speakers.join(", "))
     };
 
+    let tpl = template_by_id(template_id);
+    let template_block = if tpl.prompt_spec.is_empty() {
+        String::new()
+    } else if raw_notes.trim().is_empty() {
+        format!(
+            "Template: {}\n\
+             Stick to these exact `##` sections (omit any section that has no relevant information in the transcript):\n\
+             {}\n\n",
+            tpl.name, tpl.prompt_spec
+        )
+    } else {
+        format!(
+            "Template: {}\n\
+             Use these `##` sections as the primary structure (omit any section with no relevant information), and also incorporate any custom headings, questions, or points from Rough Notes:\n\
+             {}\n\n",
+            tpl.name, tpl.prompt_spec
+        )
+    };
+
+    let vocab_line = crate::dictionary::format_vocabulary_prompt_line(dictionary);
+
     let prefix = format!(
         "<|im_start|>system\n{KOMMA_SYSTEM_PROMPT}<|im_end|>\n\
          <|im_start|>user\n\
          Date: {date_str}\n\
          Title: {title_str}\n\
          {speakers_line}\
+         {vocab_line}\
+         {template_block}\
          Rough Notes:\n{notes_str}{rough_directive}\n\n\
          Transcript:\n"
     );

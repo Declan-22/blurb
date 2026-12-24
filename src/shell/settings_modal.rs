@@ -9,7 +9,23 @@ use gpui::{
 
 use super::render_dashed_divider;
 use super::root::RootView;
+use super::text_field::{TextFieldState, render_text_field_content};
+use crate::icons::ICON_TRASH;
+use crate::persist::DictionaryEntry;
 use crate::theme::{FONT_MONO, FONT_UI, Theme, ThemeMode, lerp_rgb, rem, with_alpha};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Dictionary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictField {
+    Term,
+    Hint,
+    Aliases,
+}
 
 pub const UI_SCALE_STEPS: &[f32] = &[0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.25];
 
@@ -50,12 +66,42 @@ const TAB_BAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e
 	</g>
 </svg>"#;
 
+const TRAY_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<rect width="18" height="16" x="3" y="4" rx="3" />
+		<path d="M3 15h18M15 17.5h2" />
+	</g>
+</svg>"#;
+
+const DICTIONARY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M6 9H4.571C3.57 9 3.068 9 2.702 8.77a1.5 1.5 0 0 1-.472-.472C2 7.932 2 7.431 2 6.428V5a2 2 0 1 1 4 0zm0 0v10a2 2 0 0 0 2 2m0 0h11.143c.798 0 1.197 0 1.518-.112a2 2 0 0 0 1.227-1.227c.112-.321.112-.72.112-1.518c0-.599 0-.898-.084-1.138a1.5 1.5 0 0 0-.92-.92C20.754 16 20.455 16 19.856 16H13c-1.414 0-2.121 0-2.56.44C10 16.878 10 17.585 10 19a2 2 0 0 1-2 2" />
+		<path d="M4 3h10c2.357 0 3.535 0 4.268.732S19 5.643 19 8v8m-9-9h5m-5 4h3" />
+	</g>
+</svg>"#;
+
+const ARROW_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12 5.5V19m6-8s-4.419-6-6-6s-6 6-6 6" />
+</svg>"#;
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_modal(
     t: &Theme,
     root: WeakEntity<RootView>,
+    active_tab: SettingsTab,
     mode: ThemeMode,
     ui_scale: f32,
     hide_tab_bar: bool,
+    close_to_tray: bool,
+    dictionary: &[DictionaryEntry],
+    dict_term: &TextFieldState,
+    dict_hint: &TextFieldState,
+    dict_aliases: &TextFieldState,
+    dict_focus: DictField,
+    caret_visible: bool,
     progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -101,6 +147,14 @@ pub fn render_settings_modal(
     );
     let root_hide_tabs = root.clone();
 
+    let close_tray_pos = smooth(
+        fades
+            .get("settings-close-tray-pos")
+            .copied()
+            .unwrap_or(if close_to_tray { 1.0 } else { 0.0 }),
+    );
+    let root_close_tray = root.clone();
+
     let root_bg = root.clone();
     let root_light = root.clone();
     let root_light_h = root.clone();
@@ -112,6 +166,22 @@ pub fn render_settings_modal(
     let root_inc_h = root.clone();
     let root_reset = root.clone();
     let root_reset_h = root.clone();
+
+    let dict_panel: Option<AnyElement> = if active_tab == SettingsTab::Dictionary {
+        Some(render_dictionary_tab(
+            t,
+            root.clone(),
+            dictionary,
+            dict_term,
+            dict_hint,
+            dict_aliases,
+            dict_focus,
+            caret_visible,
+            fades,
+        ))
+    } else {
+        None
+    };
 
     deferred(
         div()
@@ -151,7 +221,15 @@ pub fn render_settings_modal(
                         cx.stop_propagation();
                     })
                     // Full-height left sidebar styled identically to the main app sidebar
-                    .child(
+                    .child({
+                        let is_app = active_tab == SettingsTab::Appearance;
+                        let is_dict = active_tab == SettingsTab::Dictionary;
+                        let app_hov = fades.get("settings-nav-app").copied().unwrap_or(0.0);
+                        let dict_hov = fades.get("settings-nav-dict").copied().unwrap_or(0.0);
+                        let root_app_h = root.clone();
+                        let root_app_c = root.clone();
+                        let root_dict_h = root.clone();
+                        let root_dict_c = root.clone();
                         div()
                             .w(rem(176.))
                             .h_full()
@@ -170,32 +248,117 @@ pub fn render_settings_modal(
                                     .h(rem(26.))
                                     .px(rem(6.))
                                     .rounded(rem(12.))
-                                    .bg(rgba(t.bg_active))
+                                    .bg(rgba(if is_app {
+                                        t.bg_active
+                                    } else {
+                                        with_alpha(t.bg_active, app_hov * 0.65)
+                                    }))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(rem(7.))
                                     .cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_app_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "settings-nav-app",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root_app_c.update(cx, |r, cx| {
+                                            r.set_settings_tab(SettingsTab::Appearance, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
                                     .child(
                                         svg()
                                             .data(APPEARANCE_SVG)
                                             .w(rem(15.))
                                             .h(rem(15.))
                                             .flex_shrink_0()
-                                            .text_color(rgba(t.text_secondary)),
+                                            .text_color(rgba(if is_app {
+                                                t.text_primary
+                                            } else {
+                                                t.text_muted
+                                            })),
                                     )
                                     .child(
                                         div()
                                             .font_family(FONT_UI)
                                             .font_weight(FontWeight::NORMAL)
                                             .text_size(rem(13.))
-                                            .text_color(rgba(t.text_secondary))
+                                            .text_color(rgba(if is_app {
+                                                t.text_primary
+                                            } else {
+                                                t.text_secondary
+                                            }))
                                             .child("Appearance"),
                                     ),
-                            ),
-                    )
+                            )
+                            .child(
+                                div()
+                                    .id("settings-nav-dictionary")
+                                    .h(rem(26.))
+                                    .px(rem(6.))
+                                    .rounded(rem(12.))
+                                    .bg(rgba(if is_dict {
+                                        t.bg_active
+                                    } else {
+                                        with_alpha(t.bg_active, dict_hov * 0.65)
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rem(7.))
+                                    .cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        let _ = root_dict_h.update(cx, |r, cx| {
+                                            r.animate_fade(
+                                                "settings-nav-dict",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root_dict_c.update(cx, |r, cx| {
+                                            r.set_settings_tab(SettingsTab::Dictionary, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(DICTIONARY_SVG)
+                                            .w(rem(15.))
+                                            .h(rem(15.))
+                                            .flex_shrink_0()
+                                            .text_color(rgba(if is_dict {
+                                                t.text_primary
+                                            } else {
+                                                t.text_muted
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_size(rem(13.))
+                                            .text_color(rgba(if is_dict {
+                                                t.text_primary
+                                            } else {
+                                                t.text_secondary
+                                            }))
+                                            .child("Dictionary"),
+                                    ),
+                            )
+                    })
                     // Right content area
-                    .child(
+                    .child(if let Some(panel) = dict_panel {
+                        panel
+                    } else {
                         div()
                             .flex_1()
                             .min_w(px(0.))
@@ -904,11 +1067,505 @@ pub fn render_settings_modal(
                                                             ))),
                                                     ),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(rem(14.))
+                                            .child(render_dashed_divider(t.border_color, 4.0, 4.0)),
+                                    )
+                                    // Row 4: Keep in system tray on close
+                                    .child(
+                                        div()
+                                            .id("settings-row-close-tray")
+                                            .px(rem(14.))
+                                            .py(rem(12.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(rem(12.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(10.))
+                                                    .child(
+                                                        div()
+                                                            .w(rem(30.))
+                                                            .h(rem(30.))
+                                                            .rounded(rem(9.))
+                                                            .bg(rgba(t.bg_sunken))
+                                                            .border_1()
+                                                            .border_color(rgba(t.border_subtle))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                svg()
+                                                                    .data(TRAY_ICON_SVG)
+                                                                    .w(rem(16.))
+                                                                    .h(rem(16.))
+                                                                    .text_color(rgba(
+                                                                        t.text_secondary,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(rem(30.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(13.))
+                                                                    .line_height(rem(15.))
+                                                                    .text_color(rgba(
+                                                                        t.text_primary,
+                                                                    ))
+                                                                    .child("Keep in system tray"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(FONT_UI)
+                                                                    .text_size(rem(11.5))
+                                                                    .line_height(rem(13.))
+                                                                    .text_color(rgba(t.text_muted))
+                                                                    .child(
+                                                                        "Hide to tray when closing window",
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-close-tray-toggle")
+                                                    .relative()
+                                                    .w(rem(36.))
+                                                    .h(rem(20.))
+                                                    .rounded(rem(10.))
+                                                    .bg(rgba(lerp_rgb(
+                                                        t.bg_sunken,
+                                                        t.accent,
+                                                        close_tray_pos,
+                                                    )))
+                                                    .border_1()
+                                                    .border_color(rgba(lerp_rgb(
+                                                        t.border_color,
+                                                        t.accent,
+                                                        close_tray_pos,
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, _, cx| {
+                                                            let _ = root_close_tray.update(
+                                                                cx,
+                                                                |r, cx| {
+                                                                    r.set_close_to_tray(
+                                                                        !close_to_tray,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(rem(1.5))
+                                                            .left(rem(
+                                                                1.5 + 16.0 * close_tray_pos,
+                                                            ))
+                                                            .w(rem(15.))
+                                                            .h(rem(15.))
+                                                            .rounded(rem(7.5))
+                                                            .bg(rgba(lerp_rgb(
+                                                                t.text_muted,
+                                                                0xffffffff,
+                                                                close_tray_pos,
+                                                            ))),
+                                                    ),
+                                            ),
                                     ),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                    }),
             ),
     )
     .with_priority(1060)
     .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dictionary_tab(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    dictionary: &[DictionaryEntry],
+    dict_term: &TextFieldState,
+    dict_hint: &TextFieldState,
+    dict_aliases: &TextFieldState,
+    dict_focus: DictField,
+    caret_visible: bool,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let can_add = !dict_term.as_str().trim().is_empty();
+    let add_hov = fades.get("settings-dict-add").copied().unwrap_or(0.0);
+
+    let render_input = |id: &'static str,
+                        field: DictField,
+                        state: &TextFieldState,
+                        placeholder: &'static str|
+     -> AnyElement {
+        let focused = dict_focus == field;
+        let root_d = root.clone();
+        let root_m = root.clone();
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(px(0.))
+            .h(rem(30.))
+            .px(rem(9.))
+            .rounded(rem(9.))
+            .bg(rgba(t_copy.bg_sunken))
+            .border_1()
+            .border_color(rgba(t_copy.border_color))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(render_text_field_content(
+                format!("{id}-inner"),
+                &t_copy,
+                state,
+                placeholder,
+                12.5,
+                focused,
+                caret_visible,
+                move |x, clicks, shift, window, cx| {
+                    let _ = root_d.update(cx, |r, cx| {
+                        r.dict_field_mouse_down(field, x, clicks, shift, window, cx);
+                    });
+                },
+                move |x, window, cx| {
+                    let _ = root_m.update(cx, |r, cx| {
+                        r.dict_field_mouse_move(field, x, window, cx);
+                    });
+                },
+            ))
+            .into_any_element()
+    };
+
+    let root_add_h = root.clone();
+    let root_add_c = root.clone();
+    let root_term_d = root.clone();
+    let root_term_m = root.clone();
+
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .p(rem(14.))
+        .flex()
+        .flex_col()
+        .gap(rem(8.))
+        .child(
+            div()
+                .pl(rem(10.))
+                .font_family(FONT_UI)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(rem(13.))
+                .text_color(rgba(t.text_muted))
+                .child("Dictionary"),
+        )
+        // Add-term elevated card
+        .child(
+            div()
+                .w_full()
+                .p(rem(10.))
+                .rounded(rem(16.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .flex()
+                .flex_col()
+                .gap(rem(6.))
+                // Row 1: Term input with nested up-arrow submit button inside on the right
+                .child(
+                    div()
+                        .id("dict-input-term")
+                        .w_full()
+                        .h(rem(32.))
+                        .pl(rem(9.))
+                        .pr(rem(3.5))
+                        .rounded(rem(9.))
+                        .bg(rgba(t.bg_sunken))
+                        .border_1()
+                        .border_color(rgba(t.border_color))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(6.))
+                        .child(render_text_field_content(
+                            "dict-input-term-inner",
+                            t,
+                            dict_term,
+                            "Term",
+                            12.5,
+                            dict_focus == DictField::Term,
+                            caret_visible,
+                            move |x, clicks, shift, window, cx| {
+                                let _ = root_term_d.update(cx, |r, cx| {
+                                    r.dict_field_mouse_down(
+                                        DictField::Term,
+                                        x,
+                                        clicks,
+                                        shift,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                            move |x, window, cx| {
+                                let _ = root_term_m.update(cx, |r, cx| {
+                                    r.dict_field_mouse_move(DictField::Term, x, window, cx);
+                                });
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("settings-dict-add-btn")
+                                .w(rem(23.))
+                                .h(rem(23.))
+                                .rounded(rem(5.5))
+                                .bg(rgba(if can_add {
+                                    lerp_rgb(t.accent, t.bg_elevated, add_hov * 0.14)
+                                } else {
+                                    t.bg_active
+                                }))
+                                .flex_shrink_0()
+                                .when(can_add, |el| el.cursor_pointer())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_hover(move |hovered, _, cx| {
+                                    let _ = root_add_h.update(cx, |r, cx| {
+                                        r.animate_fade(
+                                            "settings-dict-add",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if can_add {
+                                        let _ = root_add_c
+                                            .update(cx, |r, cx| r.submit_dictionary_entry(cx));
+                                    }
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    svg()
+                                        .data(ARROW_UP_SVG)
+                                        .w(rem(13.5))
+                                        .h(rem(13.5))
+                                        .text_color(rgba(if can_add {
+                                            t.bg_elevated
+                                        } else {
+                                            t.text_muted
+                                        })),
+                                ),
+                        ),
+                )
+                // Row 2: Optional context hint + optional comma-separated "sounds like" aliases
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(6.))
+                        .child(render_input(
+                            "dict-input-hint",
+                            DictField::Hint,
+                            dict_hint,
+                            "Context hint (optional)",
+                        ))
+                        .child(render_input(
+                            "dict-input-aliases",
+                            DictField::Aliases,
+                            dict_aliases,
+                            "Sounds like (comma-separated)",
+                        )),
+                ),
+        )
+        // Saved terms list card
+        .child(
+            div()
+                .id("settings-dict-list")
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .rounded(rem(16.))
+                .bg(rgba(t.bg_elevated))
+                .border_1()
+                .border_color(rgba(t.border_color))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(if dictionary.is_empty() {
+                    div()
+                        .p(rem(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(rem(4.))
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rem(13.))
+                                .text_color(rgba(t.text_secondary))
+                                .child("No custom terms yet"),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(rem(12.))
+                                .line_height(rem(17.))
+                                .text_color(rgba(t.text_muted))
+                                .child(
+                                    "Add names, acronyms, or jargon above. Komma phonetically fixes mishearings in live transcripts and passes your vocabulary into Enhanced Notes.",
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    let mut col = div().w_full().flex().flex_col();
+                    for (i, entry) in dictionary.iter().enumerate() {
+                        if i > 0 {
+                            col = col.child(
+                                div()
+                                    .w_full()
+                                    .px(rem(14.))
+                                    .child(render_dashed_divider(t.border_color, 4.0, 4.0)),
+                            );
+                        }
+                        let eid = entry.id;
+                        let del_key = format!("dict-del-{eid}");
+                        let del_hov = fades.get(&del_key).copied().unwrap_or(0.0);
+                        let root_dh = root.clone();
+                        let root_dc = root.clone();
+                        let has_hint = !entry.hint.trim().is_empty();
+                        let has_aliases = !entry.aliases.trim().is_empty();
+                        col = col.child(
+                            div()
+                                .id(format!("dict-row-{eid}"))
+                                .w_full()
+                                .px(rem(14.))
+                                .py(rem(9.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(rem(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(rem(6.))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(t_copy.text_primary))
+                                                        .child(entry.term.clone()),
+                                                )
+                                                .when(has_hint, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(rem(6.))
+                                                            .py(px(1.))
+                                                            .rounded(rem(5.))
+                                                            .bg(rgba(t_copy.bg_sunken))
+                                                            .font_family(FONT_UI)
+                                                            .text_size(rem(11.))
+                                                            .text_color(rgba(t_copy.text_muted))
+                                                            .child(entry.hint.clone()),
+                                                    )
+                                                }),
+                                        )
+                                        .when(has_aliases, |el| {
+                                            el.child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .text_size(rem(11.5))
+                                                    .text_color(rgba(t_copy.text_muted))
+                                                    .child(format!(
+                                                        "Sounds like: {}",
+                                                        entry.aliases
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("dict-del-btn-{eid}"))
+                                        .w(rem(24.))
+                                        .h(rem(24.))
+                                        .rounded(rem(6.))
+                                        .bg(rgba(with_alpha(t_copy.bg_hover, del_hov)))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let _ = root_dh.update(cx, |r, cx| {
+                                                r.animate_fade(
+                                                    &del_key,
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = root_dc.update(cx, |r, cx| {
+                                                r.delete_dictionary_entry(eid, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(ICON_TRASH)
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .text_color(rgba(lerp_rgb(
+                                                    t_copy.text_muted,
+                                                    t_copy.error,
+                                                    del_hov,
+                                                ))),
+                                        ),
+                                ),
+                        );
+                    }
+                    col.into_any_element()
+                }),
+        )
+        .into_any_element()
 }

@@ -171,7 +171,7 @@ pub fn render_speakers_page(
                                 .font_family(FONT_UI)
                                 .text_size(rem(13.))
                                 .text_color(rgba(t.text_muted))
-                                .child("Save short voice clips so komma recognizes speakers in your transcripts."),
+                                .child("Save short voice clips so Komma recognizes speakers in your transcripts."),
                         ),
                 )
                 // Model download callout if diarization models aren't downloaded yet

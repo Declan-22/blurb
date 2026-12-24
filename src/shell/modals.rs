@@ -10,6 +10,8 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use super::text_field::{TextFieldState, render_text_field_content};
+use crate::enhance::{DEFAULT_TEMPLATE_ID, NOTE_TEMPLATES, template_by_id};
 use crate::icons::{FILLED_ICONS, SPEAKER_ICONS, icon_by_name, speaker_icon_by_name};
 use crate::persist::{
     FolderRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord, TranscriptSegment,
@@ -98,13 +100,15 @@ pub enum CreateModalField {
 pub struct CreateModalState {
     pub kind: CreateModalKind,
     pub editing_id: Option<i64>,
-    pub name: String,
-    pub description: String,
+    pub name: TextFieldState,
+    pub description: TextFieldState,
     pub icon: String,
     pub color_idx: usize,
+    pub default_template: String,
     pub focused_field: CreateModalField,
     pub picker_open: bool,
     pub space_dropdown_open: bool,
+    pub template_dropdown_open: bool,
     pub popover_progress: f32,
     pub progress: f32,
     pub closing: bool,
@@ -115,13 +119,15 @@ impl CreateModalState {
         Self {
             kind: CreateModalKind::Space,
             editing_id: None,
-            name: String::new(),
-            description: String::new(),
+            name: TextFieldState::default(),
+            description: TextFieldState::default(),
             icon: "spark".into(),
             color_idx: 0,
+            default_template: DEFAULT_TEMPLATE_ID.into(),
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -132,13 +138,15 @@ impl CreateModalState {
         Self {
             kind: CreateModalKind::Folder { space_id },
             editing_id: None,
-            name: String::new(),
-            description: String::new(),
+            name: TextFieldState::default(),
+            description: TextFieldState::default(),
             icon: "folder".into(),
             color_idx: 0,
+            default_template: DEFAULT_TEMPLATE_ID.into(),
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -149,13 +157,19 @@ impl CreateModalState {
         Self {
             kind: CreateModalKind::Space,
             editing_id: Some(space.id),
-            name: space.name.clone(),
-            description: space.description.clone(),
+            name: TextFieldState::new(space.name.clone()),
+            description: TextFieldState::new(space.description.clone()),
             icon: space.icon.clone(),
             color_idx: color_index_from_stored(space.color),
+            default_template: if space.default_template.is_empty() {
+                DEFAULT_TEMPLATE_ID.into()
+            } else {
+                space.default_template.clone()
+            },
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -168,13 +182,19 @@ impl CreateModalState {
                 space_id: folder.space_id,
             },
             editing_id: Some(folder.id),
-            name: folder.name.clone(),
-            description: folder.description.clone(),
+            name: TextFieldState::new(folder.name.clone()),
+            description: TextFieldState::new(folder.description.clone()),
             icon: folder.icon.clone(),
             color_idx: color_index_from_stored(folder.color),
+            default_template: if folder.default_template.is_empty() {
+                DEFAULT_TEMPLATE_ID.into()
+            } else {
+                folder.default_template.clone()
+            },
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -185,13 +205,15 @@ impl CreateModalState {
         Self {
             kind: CreateModalKind::Speaker,
             editing_id: None,
-            name: String::new(),
-            description: String::new(),
+            name: TextFieldState::default(),
+            description: TextFieldState::default(),
             icon: "user".into(),
             color_idx: (default_color_idx as usize) % SPEAKER_ACCENT_COUNT,
+            default_template: DEFAULT_TEMPLATE_ID.into(),
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -202,17 +224,19 @@ impl CreateModalState {
         Self {
             kind: CreateModalKind::Speaker,
             editing_id: Some(speaker.id),
-            name: speaker.name.clone(),
-            description: String::new(),
+            name: TextFieldState::new(speaker.name.clone()),
+            description: TextFieldState::default(),
             icon: if speaker.icon.is_empty() {
                 "user".into()
             } else {
                 speaker.icon.clone()
             },
             color_idx: (speaker.color_idx as usize) % SPEAKER_ACCENT_COUNT,
+            default_template: DEFAULT_TEMPLATE_ID.into(),
             focused_field: CreateModalField::Name,
             picker_open: false,
             space_dropdown_open: false,
+            template_dropdown_open: false,
             popover_progress: 0.0,
             progress: 0.0,
             closing: false,
@@ -254,7 +278,7 @@ pub fn render_create_modal(
         let tag = t.tag_colors[modal.color_idx.min(TAG_COLOR_COUNT - 1)];
         (tag.bg, tag.border, tag.fg)
     };
-    let can_submit = !modal.name.trim().is_empty();
+    let can_submit = !modal.name.as_str().trim().is_empty();
     let close_fade = fades.get("modal-close-btn").copied().unwrap_or(0.0);
     let cancel_fade = fades.get("modal-cancel-btn").copied().unwrap_or(0.0);
     let create_fade = fades.get("modal-create-btn").copied().unwrap_or(0.0);
@@ -395,13 +419,7 @@ pub fn render_create_modal(
                                     .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
                                     .border_1()
-                                    .border_color(rgba(
-                                        if modal.focused_field == CreateModalField::Name {
-                                            t.border_strong
-                                        } else {
-                                            t.border_color
-                                        },
-                                    ))
+                                    .border_color(rgba(t.border_color))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -452,62 +470,44 @@ pub fn render_create_modal(
                                                     .text_color(rgba(badge_fg)),
                                             ),
                                     )
-                                    // Name text + 1px blinking cursor
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .font_family(FONT_UI)
-                                            .text_size(rem(13.5))
-                                            .text_color(rgba(if modal.name.is_empty() {
-                                                t.text_faint
-                                            } else {
-                                                t.text_primary
-                                            }))
-                                            .when(
-                                                modal.name.is_empty()
-                                                    && modal.focused_field == CreateModalField::Name,
-                                                |el| {
-                                                    el.child(
-                                                        div()
-                                                            .w(px(1.))
-                                                            .h(rem(15.))
-                                                            .bg(rgba(t.text_primary))
-                                                            .opacity(if caret_visible {
-                                                                1.0
-                                                            } else {
-                                                                0.0
-                                                            }),
-                                                    )
-                                                },
-                                            )
-                                            .child(if modal.name.is_empty() {
-                                                "Name".to_string()
-                                            } else {
-                                                modal.name.clone()
-                                            })
-                                            .when(
-                                                !modal.name.is_empty()
-                                                    && modal.focused_field == CreateModalField::Name,
-                                                |el| {
-                                                    el.child(
-                                                        div()
-                                                            .ml(px(1.))
-                                                            .w(px(1.))
-                                                            .h(rem(15.))
-                                                            .bg(rgba(t.text_primary))
-                                                            .opacity(if caret_visible {
-                                                                1.0
-                                                            } else {
-                                                                0.0
-                                                            }),
-                                                    )
-                                                },
-                                            ),
-                                    ),
+                                    // Interactive name text field (click/drag/double-click/select)
+                                    .child(render_text_field_content(
+                                        "modal-name-field-inner",
+                                        t,
+                                        &modal.name,
+                                        "Name",
+                                        13.5,
+                                        modal.focused_field == CreateModalField::Name,
+                                        caret_visible,
+                                        {
+                                            let root = root.clone();
+                                            move |x, clicks, shift, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.create_modal_field_mouse_down(
+                                                        CreateModalField::Name,
+                                                        x,
+                                                        clicks,
+                                                        shift,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                        {
+                                            let root = root.clone();
+                                            move |x, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.create_modal_field_mouse_move(
+                                                        CreateModalField::Name,
+                                                        x,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    )),
                             )
                             // Floating 10-color + 70-filled-icon picker (Icons only, no Emojis)
                             .when(modal.picker_open, |el| {
@@ -536,73 +536,53 @@ pub fn render_create_modal(
                             .child(
                                 div()
                                     .id("modal-desc-input")
-                                    .min_h(rem(46.))
-                                    .p(rem(7.))
+                                    .h(rem(34.))
+                                    .px(rem(8.))
                                     .rounded(rem(8.))
                                     .bg(rgba(t.bg_sunken))
                                     .border_1()
-                                    .border_color(rgba(
-                                        if modal.focused_field == CreateModalField::Description {
-                                            t.border_strong
-                                        } else {
-                                            t.border_color
-                                        },
-                                    ))
+                                    .border_color(rgba(t.border_color))
                                     .cursor_text()
-                                    .on_mouse_down(MouseButton::Left, {
-                                        let root = root.clone();
-                                        move |_, _, cx| {
-                                            let _ = root.update(cx, |r, cx| {
-                                                r.set_modal_field(CreateModalField::Description, cx)
-                                            });
-                                            cx.stop_propagation();
-                                        }
-                                    })
                                     .flex()
                                     .flex_row()
-                                    .items_start()
-                                    .font_family(FONT_UI)
-                                    .text_size(rem(13.))
-                                    .line_height(rem(18.))
-                                    .text_color(rgba(if modal.description.is_empty() {
-                                        t.text_faint
-                                    } else {
-                                        t.text_primary
-                                    }))
-                                    .when(
-                                        modal.description.is_empty()
-                                            && modal.focused_field == CreateModalField::Description,
-                                        |el| {
-                                            el.child(
-                                                div()
-                                                    .mt(rem(2.))
-                                                    .w(px(1.))
-                                                    .h(rem(14.))
-                                                    .bg(rgba(t.text_primary))
-                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
-                                            )
+                                    .items_center()
+                                    .child(render_text_field_content(
+                                        "modal-desc-field-inner",
+                                        t,
+                                        &modal.description,
+                                        desc_placeholder,
+                                        13.0,
+                                        modal.focused_field == CreateModalField::Description,
+                                        caret_visible,
+                                        {
+                                            let root = root.clone();
+                                            move |x, clicks, shift, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.create_modal_field_mouse_down(
+                                                        CreateModalField::Description,
+                                                        x,
+                                                        clicks,
+                                                        shift,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
                                         },
-                                    )
-                                    .child(if modal.description.is_empty() {
-                                        desc_placeholder.to_string()
-                                    } else {
-                                        modal.description.clone()
-                                    })
-                                    .when(
-                                        !modal.description.is_empty()
-                                            && modal.focused_field == CreateModalField::Description,
-                                        |el| {
-                                            el.child(
-                                                div()
-                                                    .mt(rem(2.))
-                                                    .ml(px(1.))
-                                                    .w(px(1.))
-                                                    .h(rem(14.))
-                                                    .bg(rgba(t.text_primary))
-                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
-                                            )
+                                        {
+                                            let root = root.clone();
+                                            move |x, window, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.create_modal_field_mouse_move(
+                                                        CreateModalField::Description,
+                                                        x,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
                                         },
-                                    ),
+                                    )),
                             ),
                     ))
                     // Space selector (only when creating/editing a Folder)
@@ -713,6 +693,110 @@ pub fn render_create_modal(
                                         &t_copy,
                                         root.clone(),
                                         spaces,
+                                        sp.id,
+                                        modal.popover_progress,
+                                        fades,
+                                    ))
+                                }),
+                        )
+                    })
+                    // Default template selector (Space & Folder — defaults to Enhanced)
+                    .when(!is_speaker, |el| {
+                        let sel_tpl = template_by_id(&modal.default_template);
+                        let tpl_sel_fade = if modal.template_dropdown_open {
+                            1.0
+                        } else {
+                            fades.get("modal-tpl-select").copied().unwrap_or(0.0)
+                        };
+                        el.child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(3.))
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(rem(12.))
+                                        .text_color(rgba(t.text_primary))
+                                        .child("Default template"),
+                                )
+                                .child(
+                                    div()
+                                        .id("modal-tpl-select")
+                                        .h(rem(32.))
+                                        .px(rem(8.))
+                                        .rounded(rem(8.))
+                                        .bg(rgba(t.bg_sunken))
+                                        .border_1()
+                                        .border_color(rgba(lerp_rgb(
+                                            t.border_color,
+                                            t.border_strong,
+                                            tpl_sel_fade,
+                                        )))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .on_hover({
+                                            let root = root.clone();
+                                            move |hovered, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.animate_fade(
+                                                        "modal-tpl-select",
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .on_mouse_down(MouseButton::Left, {
+                                            let root = root.clone();
+                                            move |_, _, cx| {
+                                                let _ = root.update(cx, |r, cx| {
+                                                    r.toggle_modal_template_dropdown(cx)
+                                                });
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(rem(8.))
+                                                .child(
+                                                    svg()
+                                                        .data(sel_tpl.icon())
+                                                        .w(rem(14.))
+                                                        .h(rem(14.))
+                                                        .flex_shrink_0()
+                                                        .text_color(rgba(t.text_secondary)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(rem(13.))
+                                                        .text_color(rgba(t.text_primary))
+                                                        .child(sel_tpl.name),
+                                                ),
+                                        )
+                                        .child(
+                                            svg()
+                                                .data(CHEVRON_DOWN_ICON)
+                                                .w(rem(14.))
+                                                .h(rem(14.))
+                                                .text_color(rgba(t.text_muted)),
+                                        ),
+                                )
+                                .when(modal.template_dropdown_open, |wrap| {
+                                    wrap.child(render_template_dropdown(
+                                        &t_copy,
+                                        root.clone(),
+                                        &modal.default_template,
                                         modal.popover_progress,
                                         fades,
                                     ))
@@ -1022,6 +1106,7 @@ fn render_space_dropdown(
     t: &Theme,
     root: WeakEntity<RootView>,
     spaces: &[SpaceRecord],
+    selected_space_id: i64,
     progress: f32,
     fades: &HashMap<String, f32>,
 ) -> AnyElement {
@@ -1048,6 +1133,7 @@ fn render_space_dropdown(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(spaces.iter().map(|sp| {
                 let sid = sp.id;
+                let is_active = sid == selected_space_id;
                 let sp_tag = t_copy.tag_color(sp.color);
                 let opt_key = format!("modal-sp-opt-{sid}");
                 let opt_fade = fades.get(&opt_key).copied().unwrap_or(0.0);
@@ -1059,7 +1145,11 @@ fn render_space_dropdown(
                     .px(rem(6.))
                     .rounded(rem(8.))
                     .cursor_pointer()
-                    .bg(rgba(with_alpha(t_copy.bg_hover, opt_fade)))
+                    .bg(rgba(if is_active {
+                        t_copy.popup_item_active()
+                    } else {
+                        with_alpha(t_copy.popup_item_hover(), opt_fade)
+                    }))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1099,6 +1189,109 @@ fn render_space_dropdown(
                             .text_color(rgba(t_copy.text_primary))
                             .child(sp.name.clone()),
                     )
+            })),
+    )
+    .with_priority(1200)
+    .into_any_element()
+}
+
+fn render_template_dropdown(
+    t: &Theme,
+    root: WeakEntity<RootView>,
+    selected_id: &str,
+    progress: f32,
+    fades: &HashMap<String, f32>,
+) -> AnyElement {
+    let t_copy = *t;
+    let active_id = template_by_id(selected_id).id;
+    deferred(
+        div()
+            .id("modal-template-dropdown")
+            .occlude()
+            .absolute()
+            .top(rem(52.))
+            .left_0()
+            .w_full()
+            .px(rem(PANEL_PADDING_X))
+            .py(rem(PANEL_PADDING_Y))
+            .gap(rem(2.))
+            .rounded(rem(10.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .shadow(vec![t.shadow_lg()])
+            .opacity(progress.clamp(0.0, 1.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(NOTE_TEMPLATES.iter().map(|tpl| {
+                let tid = tpl.id;
+                let is_active = tid == active_id;
+                let opt_key = format!("modal-tpl-opt-{tid}");
+                let opt_fade = fades.get(&opt_key).copied().unwrap_or(0.0);
+                let root_h = root.clone();
+                let root_c = root.clone();
+                div()
+                    .id(format!("modal-tpl-opt-{tid}"))
+                    .h(rem(ENTRY_HEIGHT + 2.0))
+                    .px(rem(7.))
+                    .rounded(rem(8.))
+                    .cursor_pointer()
+                    .bg(rgba(if is_active {
+                        t_copy.popup_item_active()
+                    } else {
+                        with_alpha(t_copy.popup_item_hover(), opt_fade)
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(rem(8.))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_h.update(cx, |r, cx| {
+                            r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = root_c.update(cx, |r, cx| r.set_modal_template(tid, cx));
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(8.))
+                            .child(
+                                svg()
+                                    .data(tpl.icon())
+                                    .w(rem(13.5))
+                                    .h(rem(13.5))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(if is_active {
+                                        t_copy.text_primary
+                                    } else {
+                                        t_copy.text_muted
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_color(rgba(t_copy.text_primary))
+                                    .child(tpl.name),
+                            ),
+                    )
+                    .when(is_active, |row| {
+                        row.child(
+                            svg()
+                                .data(MODAL_CHECK_ICON)
+                                .w(rem(13.))
+                                .h(rem(13.))
+                                .flex_shrink_0()
+                                .text_color(rgba(t_copy.text_secondary)),
+                        )
+                    })
             })),
     )
     .with_priority(1200)
@@ -1365,7 +1558,7 @@ pub struct SpeakerMergeModalState {
     pub groups: Vec<SelectionSpeakerGroup>,
     pub target: SpeakerMergeTarget,
     pub scope: SpeakerMergeScope,
-    pub new_speaker_name: String,
+    pub new_speaker_name: TextFieldState,
     pub new_speaker_color_idx: u32,
     pub list_scroll: ScrollHandle,
     pub progress: f32,
@@ -1481,7 +1674,7 @@ impl SpeakerMergeModalState {
             groups,
             target,
             scope: SpeakerMergeScope::SelectedOnly,
-            new_speaker_name: String::new(),
+            new_speaker_name: TextFieldState::default(),
             new_speaker_color_idx: next_color,
             list_scroll: ScrollHandle::new(),
             progress: 0.0,
@@ -1590,7 +1783,7 @@ pub fn render_speaker_merge_modal(
 
     let is_new_target = matches!(modal.target, SpeakerMergeTarget::NewSpeaker);
     let is_unk_target = matches!(modal.target, SpeakerMergeTarget::Unknown);
-    let apply_enabled = !is_new_target || !modal.new_speaker_name.trim().is_empty();
+    let apply_enabled = !is_new_target || !modal.new_speaker_name.as_str().trim().is_empty();
 
     let target_display_name = match &modal.target {
         SpeakerMergeTarget::SavedSpeaker(tid) => speakers
@@ -1600,7 +1793,7 @@ pub fn render_speaker_merge_modal(
             .unwrap_or_else(|| "Speaker".to_string()),
         SpeakerMergeTarget::TranscriptSpeaker { label, .. } => label.clone(),
         SpeakerMergeTarget::NewSpeaker => {
-            let trimmed = modal.new_speaker_name.trim();
+            let trimmed = modal.new_speaker_name.as_str().trim();
             if trimmed.is_empty() {
                 "new speaker".to_string()
             } else {
@@ -2514,44 +2707,33 @@ pub fn render_speaker_merge_modal(
                                                 .text_color(rgba(acc.text)),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .font_family(FONT_UI)
-                                        .text_size(rem(13.))
-                                        .text_color(rgba(if modal.new_speaker_name.is_empty() {
-                                            t_copy.text_faint
-                                        } else {
-                                            t_copy.text_primary
-                                        }))
-                                        .when(modal.new_speaker_name.is_empty(), |b| {
-                                            b.child(
-                                                div()
-                                                    .absolute()
-                                                    .left_0()
-                                                    .w(px(1.))
-                                                    .h(rem(14.))
-                                                    .bg(rgba(t_copy.text_primary))
-                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
-                                            )
-                                            .child(div().pl(px(2.)).child("New speaker name..."))
-                                        })
-                                        .when(!modal.new_speaker_name.is_empty(), |b| {
-                                            b.child(modal.new_speaker_name.clone()).child(
-                                                div()
-                                                    .ml(px(1.))
-                                                    .w(px(1.))
-                                                    .h(rem(14.))
-                                                    .bg(rgba(t_copy.text_primary))
-                                                    .opacity(if caret_visible { 1.0 } else { 0.0 }),
-                                            )
-                                        }),
-                                ),
+                                .child(render_text_field_content(
+                                    "merge-new-speaker-field",
+                                    &t_copy,
+                                    &modal.new_speaker_name,
+                                    "New speaker name",
+                                    13.0,
+                                    true,
+                                    caret_visible,
+                                    {
+                                        let root = root.clone();
+                                        move |x, clicks, shift, window, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.merge_modal_field_mouse_down(
+                                                    x, clicks, shift, window, cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                    {
+                                        let root = root.clone();
+                                        move |x, window, cx| {
+                                            let _ = root.update(cx, |r, cx| {
+                                                r.merge_modal_field_mouse_move(x, window, cx);
+                                            });
+                                        }
+                                    },
+                                )),
                         )
                     })
                     // Smart Scope picker (readable descriptions + sans pills, no checkmarks)

@@ -8,6 +8,10 @@ fn main() {
         return;
     }
 
+    // Give the Windows main thread an 8 MB stack (matching macOS/Linux defaults) so deep
+    // GPUI element trees in debug builds never overflow the tiny 1 MB Windows default stack.
+    println!("cargo:rustc-link-arg=/STACK:8388608");
+
     // Ensure `vulkan-1.lib` is always on the linker search path (even in shells where
     // `VULKAN_SDK` wasn't added to `LIB`, like VS 2022 Developer Command Prompt).
     if let Some(vk_lib) = find_vulkan_lib_dir() {
@@ -25,7 +29,37 @@ fn main() {
     let res_path = out_dir.join("komma.res");
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
-    let rc_contents = format!("1 ICON \"{ico_escaped}\"\n");
+    let rc_contents = format!(
+        r#"1 ICON "{ico_escaped}"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Komma\0"
+            VALUE "ProductName", "Komma\0"
+            VALUE "InternalName", "Komma\0"
+            VALUE "OriginalFilename", "komma.exe\0"
+            VALUE "FileVersion", "0.1.0\0"
+            VALUE "ProductVersion", "0.1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
     if std::fs::write(&rc_path, rc_contents).is_err() {
         return;
     }

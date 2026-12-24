@@ -145,6 +145,21 @@ pub const ICON_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 	</g>
 </svg>"#;
 
+pub const ICON_COPY_CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M18 9s-4.419 6-6 6s-6-6-6-6" />
+</svg>"#;
+
+pub const ICON_STAR_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="currentColor" fill-rule="evenodd" d="M10.788 3.21c.448-1.077 1.976-1.077 2.424 0l2.082 5.006l5.404.434c1.164.093 1.636 1.545.749 2.305l-4.117 3.527l1.257 5.273c.271 1.136-.964 2.033-1.96 1.425L12 18.354L7.373 21.18c-.996.608-2.231-.29-1.96-1.425l1.257-5.273l-4.117-3.527c-.887-.76-.415-2.212.749-2.305l5.404-.434z" clip-rule="evenodd" />
+</svg>"#;
+
+pub const ICON_STAR_OUTLINE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.56.56 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.56.56 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.56.56 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.56.56 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.56.56 0 0 0 .475-.345z" />
+</svg>"#;
+
 pub const ICON_SEARCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.7">
@@ -493,5 +508,40 @@ pub const ICON_UNINSTALL_MODEL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/s
 		<path stroke-linejoin="round" d="M11 22c-.818 0-1.6-.33-3.163-.99C3.946 19.366 2 18.543 2 17.16V7m9 15V11.355M11 22c.617 0 1.12-.188 2-.563M20 7v5" />
 		<path d="m16 15l3 3m0 0l3 3m-3-3l-3 3m3-3l3-3" />
 		<path stroke-linejoin="round" d="M7.326 9.691L4.405 8.278C2.802 7.502 2 7.114 2 6.5s.802-1.002 2.405-1.778l2.92-1.413C9.13 2.436 10.03 2 11 2s1.871.436 3.674 1.309l2.921 1.413C19.198 5.498 20 5.886 20 6.5s-.802 1.002-2.405 1.778l-2.92 1.413C12.87 10.564 11.97 11 11 11s-1.871-.436-3.674-1.309M5 12l2 1m9-9L6 9" />
+	</g>
+</svg>"#;
+
+// ---------- Note Enhancement Template Icons ----------
+
+pub const ICON_TEMPLATE_LECTURE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 14 14">
+	<path d="M0 0h14v14H0z" fill="none" />
+	<path fill="currentColor" fill-rule="evenodd" d="M8.75 1.75C8.75 2.87 8.12 3.5 7 3.5s-1.75-.63-1.75-1.75S5.88 0 7 0s1.75.63 1.75 1.75M4.608 6.498c-.365 0-.6-.379-.376-.667C4.86 5.021 5.847 4.5 7 4.5s2.138.52 2.767 1.331c.224.288-.011.667-.376.667zm7.202 2a.75.75 0 0 1-.75.75h-.48c-.05 1.103-.357 2.336-.673 3.252h.273a.75.75 0 1 1 0 1.5H3.82a.75.75 0 0 1 0-1.5h.273c-.316-.916-.622-2.15-.673-3.252h-.47a.75.75 0 0 1 0-1.5h8.11a.75.75 0 0 1 .75.75" clip-rule="evenodd" />
+</svg>"#;
+
+pub const ICON_TEMPLATE_BRAINSTORM: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="currentColor">
+		<path d="M12 .75a8.25 8.25 0 0 0-4.135 15.39c.686.398 1.115 1.008 1.134 1.623a.75.75 0 0 0 .577.706q.528.124 1.074.195c.323.041.6-.218.6-.544v-4.661a7 7 0 0 1-.937-.171a.75.75 0 1 1 .374-1.453a5.26 5.26 0 0 0 2.626 0a.75.75 0 1 1 .374 1.452a7 7 0 0 1-.937.172v4.66a.54.54 0 0 0 .6.545q.546-.07 1.074-.195a.75.75 0 0 0 .577-.706c.02-.615.448-1.225 1.134-1.623A8.25 8.25 0 0 0 12 .75" />
+		<path fill-rule="evenodd" d="M9.013 19.9a.75.75 0 0 1 .877-.597a11.3 11.3 0 0 0 4.22 0a.75.75 0 1 1 .28 1.473a12.8 12.8 0 0 1-4.78 0a.75.75 0 0 1-.597-.876m.741 2.444a.75.75 0 0 1 .824-.668a13.7 13.7 0 0 0 2.844 0a.75.75 0 1 1 .156 1.492a15 15 0 0 1-3.156 0a.75.75 0 0 1-.668-.824" clip-rule="evenodd" />
+	</g>
+</svg>"#;
+
+pub const ICON_TEMPLATE_TEAM_SYNC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 28 28">
+	<path d="M0 0h28v28H0z" fill="none" />
+	<path fill="currentColor" d="M9.5 13a4.5 4.5 0 1 0 0-9a4.5 4.5 0 0 0 0 9m14-3.5a3.5 3.5 0 1 1-7 0a3.5 3.5 0 0 1 7 0M2 17.25A2.25 2.25 0 0 1 4.25 15h10.5q.298.001.573.074A7.48 7.48 0 0 0 13 20.5c0 .665.086 1.309.249 1.922c-.975.355-2.203.578-3.749.578C2 23 2 17.75 2 17.75zm12 3.25a6.5 6.5 0 1 0 13 0a6.5 6.5 0 0 0-13 0m5.349-4.08A4 4 0 0 1 24 18.313V17.5a.5.5 0 0 1 1 0v2a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1 0-1h.727a2.998 2.998 0 0 0-4.848-.871a.5.5 0 0 1-.707-.707a4 4 0 0 1 1.677-1.003m2.302 8.16A4 4 0 0 1 17 22.687v.814a.5.5 0 0 1-1 0v-2a.5.5 0 0 1 .5-.5h2a.5.5 0 0 1 0 1h-.727a2.998 2.998 0 0 0 4.848.871a.5.5 0 0 1 .707.707a4 4 0 0 1-1.677 1.003" />
+</svg>"#;
+
+pub const ICON_TEMPLATE_INTERVIEW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="currentColor" d="M2 7a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2a5 5 0 0 1-5 5H9c-.749 0-1.737.152-2.293.707l-1 1a1.71 1.71 0 0 1-1.498.485c-.461-.078-.866-.328-1.193-.655a3.4 3.4 0 0 1-.732-1.116A3.7 3.7 0 0 1 2 13Zm20 4v6c0 .488-.097.971-.284 1.421a3.4 3.4 0 0 1-.732 1.116c-.327.327-.732.577-1.193.655a1.71 1.71 0 0 1-1.498-.485l-1-1C16.737 18.152 15.749 18 15 18H9a1 1 0 0 1 0-2h6c1.317 0 2.748.335 3.707 1.293l.846.846c.295-.28.447-.74.447-1.139v-6a1 1 0 0 0-1-1a1 1 0 0 1 0-2a3 3 0 0 1 3 3" />
+</svg>"#;
+
+pub const ICON_TEMPLATE_MEDIA_INTERVIEW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none">
+		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 19a9.99 9.99 0 0 1-4-8C2 5.477 6.477 1 12 1s10 4.477 10 10a9.99 9.99 0 0 1-4 8" />
+		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7.528 15a6 6 0 1 1 8.944 0" />
+		<path fill="currentColor" fill-rule="evenodd" d="M9.25 11a2.75 2.75 0 1 1 5.5 0a2.75 2.75 0 0 1-5.5 0" clip-rule="evenodd" />
+		<path fill="currentColor" d="M15.078 21.487a2.75 2.75 0 0 1-2.713 2.297h-.611a2.75 2.75 0 0 1-2.713-2.297l-.509-3.054c-.24-1.438.899-2.548 2.002-3.283c1.378-.919 1.852-.81 3.05-.01c1.058.704 2.242 1.855 2.002 3.293z" />
 	</g>
 </svg>"#;

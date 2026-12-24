@@ -34,11 +34,14 @@ use super::note_editor::{
     render_block_editor, render_enhanced_view, shape_text_line,
 };
 use super::pages::{CollectionKind, render_collection_page, render_models_page};
-use super::settings_modal::{UI_SCALE_STEPS, render_settings_modal};
+use super::settings_modal::{
+    DictField, SettingsTab, UI_SCALE_STEPS, render_settings_modal,
+};
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
 };
 use super::speakers_page::{SpeakerEnrollUi, render_speakers_page};
+use super::text_field::TextFieldState;
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
     render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
@@ -50,21 +53,21 @@ use crate::diarize::{
     delete_speaker_sample_wav, merge_speaker_embedding, move_speaker_samples,
     save_speaker_sample_wav,
 };
-use crate::enhance::{EnhanceEvent, EnhanceSession};
+use crate::enhance::{EnhanceEvent, EnhanceSession, NOTE_TEMPLATES, NoteTemplate, template_by_id};
 use crate::events::{
     EventSchedule, EventSource, HomeEventItem, collect_home_items, update_note_markdown_block,
 };
 use crate::icons::{
     ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
-    ICON_SPARK, ICON_STOP, ICON_TRANSCRIPT, icon_by_name,
+    ICON_STOP, ICON_TRANSCRIPT, icon_by_name,
 };
 use crate::models::{
     self, DownloadProgress, KOMMA_BRIEF_1_7B_ID, KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID,
     WESPEAKER_RESNET34_ID,
 };
 use crate::persist::{
-    FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel, SpeakerProfileRecord,
-    StandaloneEventRecord, Store, TabRecord, TabTarget, TranscriptSegment,
+    DictionaryEntry, FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel,
+    SpeakerProfileRecord, StandaloneEventRecord, Store, TabRecord, TabTarget, TranscriptSegment,
 };
 use crate::theme::{
     self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
@@ -166,6 +169,12 @@ pub struct RootView {
     collapsed_spaces: HashSet<i64>,
     folder_picker_open: bool,
     enhanced_menu_open: bool,
+    copy_menu_open: bool,
+    copy_wrap_hovered: bool,
+    diarize_menu_open: bool,
+    diarize_wrap_hovered: bool,
+    copy_notes_raw_default: bool,
+    copy_transcript_raw_default: bool,
     icon_picker_open: bool,
     create_modal: Option<CreateModalState>,
     delete_modal: Option<DeleteConfirmModalState>,
@@ -283,8 +292,16 @@ pub struct RootView {
 
     // Settings modal & persisted UI scale
     settings_modal_open: bool,
+    settings_tab: SettingsTab,
+    dictionary: Vec<DictionaryEntry>,
+    dict_term_input: TextFieldState,
+    dict_hint_input: TextFieldState,
+    dict_aliases_input: TextFieldState,
+    dict_focus_field: DictField,
     ui_scale: f32,
     hide_tab_bar: bool,
+    pub close_to_tray: bool,
+    tray_menu_window: Option<gpui::WindowHandle<super::tray_menu::TrayMenuView>>,
     /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
     /// its tab without typing a title/notes or recording anything, it is auto-deleted.
     untouched_new_meeting_id: Option<i64>,
@@ -379,6 +396,14 @@ impl RootView {
             .map(|s| s.clamp(0.85, 1.25))
             .unwrap_or(1.0);
         let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
+        let close_to_tray = store.get("ui.close_to_tray").as_deref() != Some("0");
+        let copy_notes_raw_default = store
+            .get("copy.notes_default")
+            .is_some_and(|v| v == "raw");
+        let copy_transcript_raw_default = store
+            .get("copy.transcript_default")
+            .is_some_and(|v| v == "raw");
+        let dictionary = store.dictionary_entries();
 
         let mut view = Self {
             focus: cx.focus_handle(),
@@ -418,6 +443,12 @@ impl RootView {
             collapsed_spaces: HashSet::new(),
             folder_picker_open: false,
             enhanced_menu_open: false,
+            copy_menu_open: false,
+            copy_wrap_hovered: false,
+            diarize_menu_open: false,
+            diarize_wrap_hovered: false,
+            copy_notes_raw_default,
+            copy_transcript_raw_default,
             icon_picker_open: false,
             create_modal: None,
             delete_modal: None,
@@ -432,8 +463,16 @@ impl RootView {
             event_edit_stage: 0,
             event_edit_block: None,
             settings_modal_open: false,
+            settings_tab: SettingsTab::Appearance,
+            dictionary,
+            dict_term_input: TextFieldState::default(),
+            dict_hint_input: TextFieldState::default(),
+            dict_aliases_input: TextFieldState::default(),
+            dict_focus_field: DictField::Term,
             ui_scale,
             hide_tab_bar,
+            close_to_tray,
+            tray_menu_window: None,
             untouched_new_meeting_id: None,
             sidebar_item_menu: None,
             sidebar_item_menu_progress: 0.0,
@@ -546,6 +585,37 @@ impl RootView {
             if diarize_enabled { 1.0 } else { 0.0 },
         );
         view.sync_active_meeting();
+        // Background tray command poller + live recording badge sync (20ms for instant popup spawn)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let cmds = crate::tray::drain_commands();
+                let alive = this
+                    .update(cx, |root, cx| {
+                        for cmd in cmds {
+                            root.handle_tray_command(cmd, cx);
+                        }
+                        if let Some(rmid) = root.recording_meeting_id {
+                            let title = root
+                                .meetings
+                                .iter()
+                                .find(|m| m.id == rmid)
+                                .map(|m| m.title.as_str())
+                                .unwrap_or("Untitled meeting");
+                            crate::tray::set_recording_state(true, title);
+                        } else {
+                            crate::tray::set_recording_state(false, "");
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
     }
 
@@ -1536,6 +1606,189 @@ impl RootView {
         }
     }
 
+    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        if tab == SettingsTab::Dictionary {
+            self.dict_focus_field = DictField::Term;
+            self.reset_caret_blink();
+        }
+        cx.notify();
+    }
+
+    pub fn set_dict_field(&mut self, field: DictField, cx: &mut Context<Self>) {
+        self.dict_focus_field = field;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn dict_field_mouse_down(
+        &mut self,
+        field: DictField,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dict_focus_field = field;
+        let state = match field {
+            DictField::Term => &mut self.dict_term_input,
+            DictField::Hint => &mut self.dict_hint_input,
+            DictField::Aliases => &mut self.dict_aliases_input,
+        };
+        state.handle_mouse_down(window, abs_x, 12.5, clicks, shift);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn dict_field_mouse_move(
+        &mut self,
+        field: DictField,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = match field {
+            DictField::Term => &mut self.dict_term_input,
+            DictField::Hint => &mut self.dict_hint_input,
+            DictField::Aliases => &mut self.dict_aliases_input,
+        };
+        if state.handle_mouse_move(window, abs_x, 12.5) {
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn create_modal_field_mouse_down(
+        &mut self,
+        field: CreateModalField,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.focused_field = field;
+            modal.picker_open = false;
+            modal.space_dropdown_open = false;
+            modal.template_dropdown_open = false;
+            let (state, fsize) = match field {
+                CreateModalField::Name => (&mut modal.name, 13.5),
+                CreateModalField::Description => (&mut modal.description, 13.0),
+            };
+            state.handle_mouse_down(window, abs_x, fsize, clicks, shift);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn create_modal_field_mouse_move(
+        &mut self,
+        field: CreateModalField,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            let (state, fsize) = match field {
+                CreateModalField::Name => (&mut modal.name, 13.5),
+                CreateModalField::Description => (&mut modal.description, 13.0),
+            };
+            if state.handle_mouse_move(window, abs_x, fsize) {
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn merge_modal_field_mouse_down(
+        &mut self,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            modal.new_speaker_name
+                .handle_mouse_down(window, abs_x, 13.0, clicks, shift);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn merge_modal_field_mouse_move(
+        &mut self,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            if modal.new_speaker_name.handle_mouse_move(window, abs_x, 13.0) {
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn event_modal_title_mouse_down(
+        &mut self,
+        abs_x: f32,
+        clicks: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.event_modal.as_mut() {
+            modal
+                .title
+                .handle_mouse_down(window, abs_x, 15.0, clicks, shift);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    pub fn event_modal_title_mouse_move(
+        &mut self,
+        abs_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.event_modal.as_mut() {
+            if modal.title.handle_mouse_move(window, abs_x, 15.0) {
+                self.reset_caret_blink();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn submit_dictionary_entry(&mut self, cx: &mut Context<Self>) {
+        let term = self.dict_term_input.as_str().trim();
+        if term.is_empty() {
+            return;
+        }
+        self.store.add_dictionary_entry(
+            term,
+            self.dict_hint_input.as_str().trim(),
+            self.dict_aliases_input.as_str().trim(),
+        );
+        self.dictionary = self.store.dictionary_entries();
+        self.dict_term_input.clear();
+        self.dict_hint_input.clear();
+        self.dict_aliases_input.clear();
+        self.dict_focus_field = DictField::Term;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn delete_dictionary_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.store.delete_dictionary_entry(id);
+        self.dictionary = self.store.dictionary_entries();
+        self.clear_fades_with_prefix(&format!("dict-del-{id}"));
+        cx.notify();
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         let prev = theme::mode(cx);
         if prev != mode {
@@ -1576,6 +1829,83 @@ impl RootView {
             self.store
                 .set("ui.hide_tab_bar", if hide { "1" } else { "0" });
             cx.notify();
+        }
+    }
+
+    pub fn set_close_to_tray(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.close_to_tray != keep {
+            let from = if self.close_to_tray { 1.0 } else { 0.0 };
+            let to = if keep { 1.0 } else { 0.0 };
+            self.fades
+                .entry("settings-close-tray-pos".to_string())
+                .or_insert(from);
+            self.animate_fade("settings-close-tray-pos", to, cx);
+            self.close_to_tray = keep;
+            self.store
+                .set("ui.close_to_tray", if keep { "1" } else { "0" });
+            cx.notify();
+        }
+    }
+
+    pub fn handle_tray_command(&mut self, cmd: crate::tray::TrayCommand, cx: &mut Context<Self>) {
+        use crate::tray::TrayCommand;
+        match cmd {
+            TrayCommand::OpenContextMenu { x, y } => {
+                if let Some(prev) = self.tray_menu_window.take() {
+                    let _ = prev.update(cx, |_, window, _| window.remove_window());
+                }
+                let is_rec = self.recording_meeting_id.is_some();
+                let rec_title = self
+                    .recording_meeting_id
+                    .and_then(|rmid| self.meetings.iter().find(|m| m.id == rmid))
+                    .map(|m| m.title.clone())
+                    .unwrap_or_default();
+                self.tray_menu_window = super::tray_menu::TrayMenuView::open(
+                    cx.entity().downgrade(),
+                    is_rec,
+                    rec_title,
+                    x,
+                    y,
+                    cx,
+                );
+            }
+            TrayCommand::ShowWindow => {
+                if let Some(prev) = self.tray_menu_window.take() {
+                    let _ = prev.update(cx, |_, window, _| window.remove_window());
+                }
+                cx.activate(true);
+                cx.notify();
+            }
+            TrayCommand::NewNote => {
+                self.create_and_open_meeting(cx);
+                cx.activate(true);
+            }
+            TrayCommand::NewNoteAndRecord => {
+                // Headless: create a new note and immediately start recording without showing the window
+                if self.recording_session.is_some() {
+                    self.stop_active_recording(cx);
+                }
+                self.create_and_open_meeting(cx);
+                self.untouched_new_meeting_id = None;
+                self.toggle_recording(cx);
+            }
+            TrayCommand::StopRecording => {
+                self.stop_active_recording(cx);
+            }
+            TrayCommand::OpenSettings => {
+                self.settings_modal_open = true;
+                self.menu_open = false;
+                self.active_menu = None;
+                cx.activate(true);
+                cx.notify();
+            }
+            TrayCommand::Quit => {
+                if self.recording_session.is_some() {
+                    self.stop_active_recording(cx);
+                }
+                crate::tray::shutdown();
+                cx.quit();
+            }
         }
     }
 
@@ -1981,9 +2311,10 @@ impl RootView {
 
     pub fn close_modal_popovers(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.create_modal.as_mut() {
-            if modal.picker_open || modal.space_dropdown_open {
+            if modal.picker_open || modal.space_dropdown_open || modal.template_dropdown_open {
                 modal.picker_open = false;
                 modal.space_dropdown_open = false;
+                modal.template_dropdown_open = false;
                 cx.notify();
             }
         }
@@ -1994,6 +2325,7 @@ impl RootView {
             modal.focused_field = field;
             modal.picker_open = false;
             modal.space_dropdown_open = false;
+            modal.template_dropdown_open = false;
             self.reset_caret_blink();
             cx.notify();
         }
@@ -2003,6 +2335,7 @@ impl RootView {
         let should_fade = if let Some(modal) = self.create_modal.as_mut() {
             modal.picker_open = !modal.picker_open;
             modal.space_dropdown_open = false;
+            modal.template_dropdown_open = false;
             if modal.picker_open {
                 modal.popover_progress = 0.0;
                 true
@@ -2022,6 +2355,7 @@ impl RootView {
         let should_fade = if let Some(modal) = self.create_modal.as_mut() {
             modal.space_dropdown_open = !modal.space_dropdown_open;
             modal.picker_open = false;
+            modal.template_dropdown_open = false;
             if modal.space_dropdown_open {
                 modal.popover_progress = 0.0;
                 true
@@ -2038,6 +2372,27 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn toggle_modal_template_dropdown(&mut self, cx: &mut Context<Self>) {
+        let should_fade = if let Some(modal) = self.create_modal.as_mut() {
+            modal.template_dropdown_open = !modal.template_dropdown_open;
+            modal.picker_open = false;
+            modal.space_dropdown_open = false;
+            if modal.template_dropdown_open {
+                modal.popover_progress = 0.0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_fade {
+            self.clear_fades_with_prefix("modal-tpl-opt-");
+            self.start_modal_popover_fade(cx);
+        }
+        cx.notify();
+    }
+
     fn start_modal_popover_fade(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -2049,7 +2404,10 @@ impl RootView {
                         let Some(modal) = root.create_modal.as_mut() else {
                             return false;
                         };
-                        if !modal.picker_open && !modal.space_dropdown_open {
+                        if !modal.picker_open
+                            && !modal.space_dropdown_open
+                            && !modal.template_dropdown_open
+                        {
                             return false;
                         }
                         modal.popover_progress += (1.0 - modal.popover_progress) * 0.36;
@@ -2093,6 +2451,14 @@ impl RootView {
         }
     }
 
+    pub fn set_modal_template(&mut self, template_id: &str, cx: &mut Context<Self>) {
+        if let Some(modal) = self.create_modal.as_mut() {
+            modal.default_template = template_id.to_string();
+            modal.template_dropdown_open = false;
+            cx.notify();
+        }
+    }
+
     pub fn submit_create_modal(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.create_modal.as_ref().cloned() else {
             return;
@@ -2100,31 +2466,35 @@ impl RootView {
         if modal.closing {
             return;
         }
-        let name = modal.name.trim();
+        let name = modal.name.as_str().trim();
         if name.is_empty() {
             return;
         }
-        let desc = modal.description.trim();
+        let desc = modal.description.as_str().trim();
         let color = modal.color_idx.min(crate::theme::TAG_COLOR_COUNT - 1) as u32;
+        let tpl = modal.default_template.as_str();
         match (modal.editing_id, modal.kind) {
             (Some(sid), CreateModalKind::Space) => {
-                self.store.update_space(sid, name, &modal.icon, color, desc);
+                self.store
+                    .update_space(sid, name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
             }
             (Some(fid), CreateModalKind::Folder { space_id }) => {
                 self.store
-                    .update_folder(fid, space_id, name, &modal.icon, color, desc);
+                    .update_folder(fid, space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
             }
             (None, CreateModalKind::Space) => {
-                let sid = self.store.create_space(name, &modal.icon, color, desc);
+                let sid = self
+                    .store
+                    .create_space(name, &modal.icon, color, desc, tpl);
                 self.spaces = self.store.spaces();
                 self.open_or_focus(TabTarget::Space(sid), cx);
             }
             (None, CreateModalKind::Folder { space_id }) => {
                 let fid = self
                     .store
-                    .create_folder(space_id, name, &modal.icon, color, desc);
+                    .create_folder(space_id, name, &modal.icon, color, desc, tpl);
                 self.folders = self.store.folders();
                 self.open_or_focus(TabTarget::Folder(fid), cx);
             }
@@ -2553,6 +2923,12 @@ impl RootView {
             self.enhanced_menu_open = false;
             self.animate_fade("enh-menu-fade", 0.0, cx);
         }
+        if self.copy_menu_open {
+            self.close_copy_menu(cx);
+        }
+        if self.diarize_menu_open {
+            self.close_diarize_menu(cx);
+        }
         if mode != NoteViewMode::Transcript && !self.selected_segments.is_empty() {
             self.selected_segments.clear();
             self.clear_fades_with_prefix("tr-chk-val-");
@@ -2779,7 +3155,7 @@ impl RootView {
         let Some(modal) = self.event_modal.take() else {
             return;
         };
-        let title = modal.title.trim().to_string();
+        let title = modal.title.as_str().trim().to_string();
         let sched = modal.to_schedule();
         let tag_str = sched.as_ref().map(|s| s.to_tag_string()).unwrap_or_default();
 
@@ -3302,7 +3678,7 @@ impl RootView {
                 (None, label.clone(), Some(*color_idx))
             }
             SpeakerMergeTarget::NewSpeaker => {
-                let name = modal.new_speaker_name.trim().to_string();
+                let name = modal.new_speaker_name.as_str().trim().to_string();
                 if name.is_empty() {
                     return;
                 }
@@ -3681,14 +4057,190 @@ impl RootView {
         }
     }
 
+    pub fn set_diarize_wrap_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.diarize_wrap_hovered = hovered;
+        let target = if hovered || self.diarize_menu_open {
+            1.0
+        } else {
+            0.0
+        };
+        self.animate_fade("tr-diarize-exp", target, cx);
+        if !hovered {
+            self.animate_fade("tr-diarize-chev-hov", 0.0, cx);
+            self.animate_fade("tr-diarize-hov", 0.0, cx);
+        }
+    }
+
+    pub fn toggle_diarize_menu(&mut self, cx: &mut Context<Self>) {
+        self.diarize_menu_open = !self.diarize_menu_open;
+        if self.diarize_menu_open {
+            self.clear_fades_with_prefix("tr-dz-");
+            self.close_copy_menu(cx);
+            self.enhanced_menu_open = false;
+            self.animate_fade("enh-menu-fade", 0.0, cx);
+            self.folder_picker_open = false;
+            self.animate_fade("tr-diarize-exp", 1.0, cx);
+            self.animate_fade("tr-diarize-menu-fade", 1.0, cx);
+        } else {
+            self.clear_fades_with_prefix("tr-dz-");
+            self.animate_fade("tr-diarize-menu-fade", 0.0, cx);
+            if !self.diarize_wrap_hovered {
+                self.animate_fade("tr-diarize-exp", 0.0, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_diarize_menu(&mut self, cx: &mut Context<Self>) {
+        if self.diarize_menu_open {
+            self.diarize_menu_open = false;
+            self.clear_fades_with_prefix("tr-dz-");
+            self.animate_fade("tr-diarize-menu-fade", 0.0, cx);
+            if !self.diarize_wrap_hovered {
+                self.animate_fade("tr-diarize-exp", 0.0, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_meeting_restricted_speakers(&mut self, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        self.store.update_meeting_restricted_speakers(mid, &[]);
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+            m.restricted_speaker_ids.clear();
+        }
+        if self.recording_meeting_id == Some(mid) {
+            if let Some(session) = self.recording_session.as_ref() {
+                session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
+                    speaker_ids: Vec::new(),
+                    saved_profiles: self.speakers.clone(),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_meeting_restricted_speaker(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
+        let Some(mid) = self.active_meeting_id else {
+            return;
+        };
+        let mut next_ids: Vec<i64> = self
+            .meetings
+            .iter()
+            .find(|m| m.id == mid)
+            .map(|m| m.restricted_speaker_ids.clone())
+            .unwrap_or_default();
+        if let Some(pos) = next_ids.iter().position(|&id| id == speaker_id) {
+            next_ids.remove(pos);
+        } else {
+            next_ids.push(speaker_id);
+        }
+        self.store
+            .update_meeting_restricted_speakers(mid, &next_ids);
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == mid) {
+            m.restricted_speaker_ids = next_ids.clone();
+        }
+        if self.recording_meeting_id == Some(mid) {
+            if let Some(session) = self.recording_session.as_ref() {
+                session.push_diarizer_sync(DiarizerSync::SetRestrictedSpeakers {
+                    speaker_ids: next_ids,
+                    saved_profiles: self.speakers.clone(),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_copy_wrap_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.copy_wrap_hovered = hovered;
+        let target = if hovered || self.copy_menu_open {
+            1.0
+        } else {
+            0.0
+        };
+        self.animate_fade("tr-copy-exp", target, cx);
+        if !hovered {
+            self.animate_fade("tr-copy-chev-hov", 0.0, cx);
+            self.animate_fade("tr-copy-btn-hov", 0.0, cx);
+        }
+    }
+
+    pub fn toggle_copy_menu(&mut self, cx: &mut Context<Self>) {
+        self.copy_menu_open = !self.copy_menu_open;
+        if self.copy_menu_open {
+            self.clear_fades_with_prefix("tr-copy-opt-");
+            self.clear_fades_with_prefix("tr-copy-star-");
+            self.close_diarize_menu(cx);
+            self.enhanced_menu_open = false;
+            self.animate_fade("enh-menu-fade", 0.0, cx);
+            self.folder_picker_open = false;
+            self.animate_fade("tr-copy-exp", 1.0, cx);
+            self.animate_fade("tr-copy-menu-fade", 1.0, cx);
+        } else {
+            self.clear_fades_with_prefix("tr-copy-star-");
+            self.animate_fade("tr-copy-menu-fade", 0.0, cx);
+            if !self.copy_wrap_hovered {
+                self.animate_fade("tr-copy-exp", 0.0, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_copy_menu(&mut self, cx: &mut Context<Self>) {
+        if self.copy_menu_open {
+            self.copy_menu_open = false;
+            self.clear_fades_with_prefix("tr-copy-opt-");
+            self.clear_fades_with_prefix("tr-copy-star-");
+            self.animate_fade("tr-copy-menu-fade", 0.0, cx);
+            if !self.copy_wrap_hovered {
+                self.animate_fade("tr-copy-exp", 0.0, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_copy_default_raw(&mut self, raw_default: bool, cx: &mut Context<Self>) {
+        if self.view_mode == NoteViewMode::Transcript {
+            self.copy_transcript_raw_default = raw_default;
+            self.store.set(
+                "copy.transcript_default",
+                if raw_default { "raw" } else { "transcript" },
+            );
+        } else {
+            self.copy_notes_raw_default = raw_default;
+            self.store.set(
+                "copy.notes_default",
+                if raw_default { "raw" } else { "markdown" },
+            );
+        }
+        self.clear_fades_with_prefix("tr-copy-star-");
+        cx.notify();
+    }
+
     pub fn copy_active_view(&mut self, cx: &mut Context<Self>) {
+        let use_raw = if self.view_mode == NoteViewMode::Transcript {
+            self.copy_transcript_raw_default
+        } else {
+            self.copy_notes_raw_default
+        };
+        if use_raw {
+            self.copy_active_view_raw(cx);
+        } else {
+            self.copy_active_view_formatted(cx);
+        }
+    }
+
+    pub fn copy_active_view_formatted(&mut self, cx: &mut Context<Self>) {
         match self.view_mode {
             NoteViewMode::MyNotes => {
                 let md = self.note_doc.to_markdown();
                 if md.trim().is_empty() {
                     return;
                 }
-                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                let cleaned = clean_markdown_for_copy(&md);
+                cx.write_to_clipboard(ClipboardItem::new_string(cleaned));
                 self.trigger_copy_done_fade(cx);
             }
             NoteViewMode::Enhanced => {
@@ -3704,11 +4256,62 @@ impl RootView {
                 else {
                     return;
                 };
-                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                let cleaned = clean_markdown_for_copy(&md);
+                cx.write_to_clipboard(ClipboardItem::new_string(cleaned));
                 self.trigger_copy_done_fade(cx);
             }
             NoteViewMode::Transcript => {
                 self.copy_transcript(cx);
+            }
+        }
+    }
+
+    pub fn copy_active_view_raw(&mut self, cx: &mut Context<Self>) {
+        match self.view_mode {
+            NoteViewMode::MyNotes => {
+                let md = self.note_doc.to_markdown();
+                if md.trim().is_empty() {
+                    return;
+                }
+                let raw = markdown_to_raw_text(&md);
+                cx.write_to_clipboard(ClipboardItem::new_string(raw));
+                self.trigger_copy_done_fade(cx);
+            }
+            NoteViewMode::Enhanced => {
+                let Some(mid) = self.active_meeting_id else {
+                    return;
+                };
+                let Some(md) = self
+                    .meetings
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.enhanced_notes.clone())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return;
+                };
+                let raw = markdown_to_raw_text(&md);
+                cx.write_to_clipboard(ClipboardItem::new_string(raw));
+                self.trigger_copy_done_fade(cx);
+            }
+            NoteViewMode::Transcript => {
+                if self.segments.is_empty() {
+                    return;
+                }
+                let mut out = String::new();
+                for seg in &self.segments {
+                    let txt = seg.text.trim();
+                    if !txt.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(txt);
+                    }
+                }
+                if !out.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    self.trigger_copy_done_fade(cx);
+                }
             }
         }
     }
@@ -3971,6 +4574,42 @@ impl RootView {
         }
     }
 
+    /// Resolve the active enhancement template for a meeting:
+    /// per-note override -> folder default (if non-Enhanced) -> space default (if non-Enhanced) -> Enhanced.
+    fn effective_template_for_meeting(&self, meeting: &MeetingRecord) -> &'static NoteTemplate {
+        if !meeting.template_id.is_empty() {
+            return template_by_id(&meeting.template_id);
+        }
+        if let Some(fid) = meeting.folder_id {
+            if let Some(folder) = self.folders.iter().find(|f| f.id == fid) {
+                if !folder.default_template.is_empty() && folder.default_template != "enhanced" {
+                    return template_by_id(&folder.default_template);
+                }
+            }
+        }
+        if let Some(space) = self.spaces.iter().find(|s| s.id == meeting.space_id) {
+            if !space.default_template.is_empty() && space.default_template != "enhanced" {
+                return template_by_id(&space.default_template);
+            }
+        }
+        template_by_id("enhanced")
+    }
+
+    pub fn select_meeting_template(
+        &mut self,
+        meeting_id: i64,
+        template_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update_meeting_template(meeting_id, template_id);
+        if let Some(m) = self.meetings.iter_mut().find(|m| m.id == meeting_id) {
+            m.template_id = template_id.to_string();
+        }
+        self.clear_fades_with_prefix("enh-menu-regen");
+        // Keep the template menu open so the user can click Regenerate when ready.
+        cx.notify();
+    }
+
     pub fn start_enhancement(&mut self, cx: &mut Context<Self>) {
         let Some(mid) = self.active_meeting_id else {
             return;
@@ -4006,6 +4645,7 @@ impl RootView {
         let Some(meeting) = self.meetings.iter().find(|m| m.id == mid).cloned() else {
             return;
         };
+        let template_id = self.effective_template_for_meeting(&meeting).id.to_string();
         let raw_notes = self.note_doc.to_markdown();
         let segments = self.segments.clone();
 
@@ -4030,6 +4670,8 @@ impl RootView {
             meeting.created_at,
             raw_notes,
             segments,
+            template_id,
+            self.dictionary.clone(),
         ));
         cx.notify();
 
@@ -4201,12 +4843,19 @@ impl RootView {
         } else {
             (None, None)
         };
+        let restricted_speaker_ids = self
+            .meetings
+            .iter()
+            .find(|m| m.id == mid)
+            .map(|m| m.restricted_speaker_ids.clone())
+            .unwrap_or_default();
         let session = RecordingSession::start(
             mid,
             model_path,
             diarize_model_path,
             seg_model_path,
             self.speakers.clone(),
+            restricted_speaker_ids,
             self.selected_input_device.clone(),
             self.selected_output_device.clone(),
             base_offset_ms,
@@ -4268,6 +4917,10 @@ impl RootView {
                                             root.meeting_scroll.max_offset().y.as_f32().max(0.0);
                                         let was_at_bottom =
                                             max_y <= 1.0 || (max_y - cur_y) <= 36.0;
+                                        let text = crate::dictionary::apply_dictionary_to_transcript(
+                                            &text,
+                                            &root.dictionary,
+                                        );
                                         root.recording_partial = Some((channel, text));
                                         root.animate_live_bubble(cx);
                                         if root.view_mode == NoteViewMode::Transcript
@@ -4346,6 +4999,10 @@ impl RootView {
                                     start_ms,
                                     text,
                                 } => {
+                                    let text = crate::dictionary::apply_dictionary_to_transcript(
+                                        &text,
+                                        &root.dictionary,
+                                    );
                                     if root
                                         .recording_partial
                                         .as_ref()
@@ -5015,34 +5672,40 @@ impl RootView {
             return;
         }
 
-        // Modal keyboard capture (Name & Description inputs, Escape, Tab, Enter, Paste)
+        // Modal keyboard capture (full cursor, selection, word-jump, copy/cut/paste)
         if self.speaker_merge_modal.is_some() {
             match key {
                 "escape" => self.close_speaker_merge_modal(cx),
                 "enter" => self.confirm_speaker_merge_modal(cx),
-                "backspace" => {
-                    if let Some(modal) = self.speaker_merge_modal.as_mut() {
-                        if modal.target == SpeakerMergeTarget::NewSpeaker {
-                            modal.new_speaker_name.pop();
+                _ => {
+                    let is_new = self
+                        .speaker_merge_modal
+                        .as_ref()
+                        .is_some_and(|m| m.target == SpeakerMergeTarget::NewSpeaker);
+                    if is_new {
+                        let mut to_copy: Option<String> = None;
+                        let clip_read = || {
+                            cx.read_from_clipboard()
+                                .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+                        };
+                        let handled = if let Some(modal) = self.speaker_merge_modal.as_mut() {
+                            modal.new_speaker_name.handle_key(
+                                key,
+                                key_char,
+                                &mods,
+                                48,
+                                clip_read,
+                                |s| to_copy = Some(s),
+                            )
+                        } else {
+                            false
+                        };
+                        if let Some(s) = to_copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(s));
+                        }
+                        if handled {
                             self.reset_caret_blink();
                             cx.notify();
-                        }
-                    }
-                }
-                _ => {
-                    if !mods.control && !mods.platform && !mods.alt {
-                        if let Some(ch) = key_char {
-                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
-                                if let Some(modal) = self.speaker_merge_modal.as_mut() {
-                                    if modal.target == SpeakerMergeTarget::NewSpeaker
-                                        && modal.new_speaker_name.len() < 48
-                                    {
-                                        modal.new_speaker_name.push_str(ch);
-                                        self.reset_caret_blink();
-                                        cx.notify();
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -5053,6 +5716,50 @@ impl RootView {
         if self.settings_modal_open {
             if key == "escape" {
                 self.close_settings(cx);
+                return;
+            }
+            if self.settings_tab == SettingsTab::Dictionary {
+                match key {
+                    "tab" => {
+                        self.dict_focus_field = match self.dict_focus_field {
+                            DictField::Term => DictField::Hint,
+                            DictField::Hint => DictField::Aliases,
+                            DictField::Aliases => DictField::Term,
+                        };
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        self.submit_dictionary_entry(cx);
+                    }
+                    _ => {
+                        let mut to_copy: Option<String> = None;
+                        let clip_read = || {
+                            cx.read_from_clipboard()
+                                .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+                        };
+                        let target = match self.dict_focus_field {
+                            DictField::Term => &mut self.dict_term_input,
+                            DictField::Hint => &mut self.dict_hint_input,
+                            DictField::Aliases => &mut self.dict_aliases_input,
+                        };
+                        let handled = target.handle_key(
+                            key,
+                            key_char,
+                            &mods,
+                            120,
+                            clip_read,
+                            |s| to_copy = Some(s),
+                        );
+                        if let Some(s) = to_copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(s));
+                        }
+                        if handled {
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                }
             }
             return;
         }
@@ -5065,22 +5772,30 @@ impl RootView {
                     self.close_event_modal(cx);
                 }
                 "enter" | "tab" => self.save_event_modal(cx),
-                "backspace" => {
-                    if let Some(m) = self.event_modal.as_mut() {
-                        m.title.pop();
-                    }
-                    cx.notify();
-                }
                 _ => {
-                    if !mods.control && !mods.platform && !mods.alt {
-                        if let Some(ch) = key_char {
-                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
-                                if let Some(m) = self.event_modal.as_mut() {
-                                    m.title.push_str(ch);
-                                }
-                                cx.notify();
-                            }
-                        }
+                    let mut to_copy: Option<String> = None;
+                    let clip_read = || {
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+                    };
+                    let handled = if let Some(m) = self.event_modal.as_mut() {
+                        m.title.handle_key(
+                            key,
+                            key_char,
+                            &mods,
+                            120,
+                            clip_read,
+                            |s| to_copy = Some(s),
+                        )
+                    } else {
+                        false
+                    };
+                    if let Some(s) = to_copy {
+                        cx.write_to_clipboard(ClipboardItem::new_string(s));
+                    }
+                    if handled {
+                        self.reset_caret_blink();
+                        cx.notify();
                     }
                 }
             }
@@ -5098,10 +5813,9 @@ impl RootView {
 
         if self.create_modal.is_some() {
             if key == "escape" {
-                let had_popover = self
-                    .create_modal
-                    .as_ref()
-                    .is_some_and(|m| m.picker_open || m.space_dropdown_open);
+                let had_popover = self.create_modal.as_ref().is_some_and(|m| {
+                    m.picker_open || m.space_dropdown_open || m.template_dropdown_open
+                });
                 if had_popover {
                     self.close_modal_popovers(cx);
                 } else {
@@ -5111,91 +5825,52 @@ impl RootView {
             }
             if key == "tab" {
                 if let Some(modal) = self.create_modal.as_mut() {
-                    modal.focused_field = match modal.focused_field {
-                        CreateModalField::Name => CreateModalField::Description,
-                        CreateModalField::Description => CreateModalField::Name,
-                    };
-                    modal.picker_open = false;
-                    modal.space_dropdown_open = false;
-                    self.reset_caret_blink();
-                    cx.notify();
+                    if !matches!(modal.kind, CreateModalKind::Speaker) {
+                        modal.focused_field = match modal.focused_field {
+                            CreateModalField::Name => CreateModalField::Description,
+                            CreateModalField::Description => CreateModalField::Name,
+                        };
+                        modal.picker_open = false;
+                        modal.space_dropdown_open = false;
+                        modal.template_dropdown_open = false;
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
                 }
                 return;
             }
             if key == "enter" {
-                let is_name = self
-                    .create_modal
-                    .as_ref()
-                    .is_some_and(|m| m.focused_field == CreateModalField::Name);
                 let can_submit = self
                     .create_modal
                     .as_ref()
-                    .is_some_and(|m| !m.name.trim().is_empty());
-                if is_name && can_submit {
+                    .is_some_and(|m| !m.name.as_str().trim().is_empty());
+                if can_submit {
                     self.submit_create_modal(cx);
-                } else if !is_name {
-                    if let Some(modal) = self.create_modal.as_mut() {
-                        modal.description.push(' ');
-                        self.reset_caret_blink();
-                        cx.notify();
-                    }
                 }
                 return;
             }
-            if (mods.control || mods.platform) && !mods.alt {
-                if key == "v" {
-                    if let Some(raw) = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text().map(|s| s.to_string()))
-                    {
-                        let clean = raw.replace(['\r', '\n'], " ");
-                        if let Some(modal) = self.create_modal.as_mut() {
-                            match modal.focused_field {
-                                CreateModalField::Name => modal.name.push_str(&clean),
-                                CreateModalField::Description => modal.description.push_str(&clean),
-                            }
-                            self.reset_caret_blink();
-                            cx.notify();
-                        }
-                    }
-                }
-                return;
-            }
-            if key == "backspace" {
-                if let Some(modal) = self.create_modal.as_mut() {
-                    match modal.focused_field {
-                        CreateModalField::Name => {
-                            modal.name.pop();
-                        }
-                        CreateModalField::Description => {
-                            modal.description.pop();
-                        }
-                    }
-                    self.reset_caret_blink();
-                    cx.notify();
-                }
-                return;
-            }
-            if !mods.control && !mods.alt && !mods.platform {
-                let insert_str: Option<&str> = if key == "space" {
-                    Some(" ")
-                } else if let Some(s) = key_char.filter(|s| !s.chars().any(|c| c.is_control())) {
-                    Some(s)
-                } else if key.chars().count() == 1 {
-                    Some(key)
-                } else {
-                    None
+            let mut to_copy: Option<String> = None;
+            let clip_read = || {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+            };
+            let handled = if let Some(modal) = self.create_modal.as_mut() {
+                let target = match modal.focused_field {
+                    CreateModalField::Name => &mut modal.name,
+                    CreateModalField::Description => &mut modal.description,
                 };
-                if let Some(text) = insert_str {
-                    if let Some(modal) = self.create_modal.as_mut() {
-                        match modal.focused_field {
-                            CreateModalField::Name => modal.name.push_str(text),
-                            CreateModalField::Description => modal.description.push_str(text),
-                        }
-                        self.reset_caret_blink();
-                        cx.notify();
-                    }
-                }
+                target.handle_key(key, key_char, &mods, 160, clip_read, |s| {
+                    to_copy = Some(s)
+                })
+            } else {
+                false
+            };
+            if let Some(s) = to_copy {
+                cx.write_to_clipboard(ClipboardItem::new_string(s));
+            }
+            if handled {
+                self.reset_caret_blink();
+                cx.notify();
             }
             return;
         }
@@ -5851,8 +6526,9 @@ impl RootView {
             );
             (shaped.width.as_f32() / scale).ceil()
         };
+        let active_tpl = self.effective_template_for_meeting(meeting);
         let notes_txt_w = measure_rem(window, "Notes", 13.0, FontWeight::MEDIUM) + 2.0;
-        let enh_txt_w = measure_rem(window, "Enhanced", 13.0, FontWeight::MEDIUM) + 2.0;
+        let enh_txt_w = measure_rem(window, active_tpl.name, 13.0, FontWeight::MEDIUM) + 2.0;
         let tr_txt_w = measure_rem(window, "Transcript", 13.0, FontWeight::MEDIUM) + 2.0;
         let folder_txt_w = measure_rem(window, &folder_label, 12.0, FontWeight::NORMAL) + 2.0;
 
@@ -6080,6 +6756,10 @@ impl RootView {
                                                     if this.view_mode == NoteViewMode::Enhanced {
                                                         this.enhanced_menu_open =
                                                             !this.enhanced_menu_open;
+                                                        if this.enhanced_menu_open {
+                                                            this.clear_fades_with_prefix("enh-tpl-hov-");
+                                                            this.clear_fades_with_prefix("enh-menu-regen");
+                                                        }
                                                         this.animate_fade(
                                                             "enh-menu-fade",
                                                             if this.enhanced_menu_open {
@@ -6110,7 +6790,7 @@ impl RootView {
                                                     .justify_center()
                                                     .child(
                                                         svg()
-                                                            .data(ICON_SPARK)
+                                                            .data(active_tpl.icon())
                                                             .w(rem(14.))
                                                             .h(rem(14.))
                                                             .flex_shrink_0()
@@ -6142,7 +6822,7 @@ impl RootView {
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_size(rem(13.))
                                                                 .text_color(rgba(t.text_secondary))
-                                                                .child("Enhanced"),
+                                                                .child(active_tpl.name),
                                                         )
                                                         .child(
                                                             div()
@@ -6167,7 +6847,7 @@ impl RootView {
                                             })
                                             .when(show_tt("vtab-enhanced"), |el| {
                                                 el.child(render_anchored_tooltip(
-                                                    "Enhanced",
+                                                    active_tpl.name,
                                                     None,
                                                     self.toolbar_tooltip_progress,
                                                     t,
@@ -6270,6 +6950,8 @@ impl RootView {
                             .when(self.fade("enh-menu-fade") > 0.005, |el| {
                                 el.child(self.render_enhanced_menu(
                                     &t_copy,
+                                    mid,
+                                    active_tpl.id,
                                     self.fade("enh-menu-fade"),
                                     cx,
                                 ))
@@ -6496,6 +7178,14 @@ impl RootView {
                             self.focus_target == FocusTarget::TranscriptSearch
                                 && self.caret_visible(),
                             self.fade("tr-copy-done"),
+                            self.view_mode == NoteViewMode::Transcript,
+                            if self.view_mode == NoteViewMode::Transcript {
+                                self.copy_transcript_raw_default
+                            } else {
+                                self.copy_notes_raw_default
+                            },
+                            self.copy_menu_open,
+                            &self.fades,
                             find_tt,
                             copy_tt,
                             self.fade("tr-diarize-vis"),
@@ -6503,6 +7193,9 @@ impl RootView {
                             self.fade("tr-diarize-act"),
                             models::is_model_downloaded(WESPEAKER_RESNET34_ID),
                             self.fade("tr-diarize-hov"),
+                            self.diarize_menu_open,
+                            &meeting.restricted_speaker_ids,
+                            &self.speakers,
                             self.toolbar_tooltip_display.as_deref(),
                             self.toolbar_tooltip_progress,
                         )
@@ -6531,7 +7224,7 @@ impl RootView {
                                                 .id("rec-audio-dropdown-btn")
                                                 .relative()
                                                 .w(rem(42.0 * e_rec))
-                                                .h(rem(26.0 - 4.0 * e_rec))
+                                                .h_full()
                                                 .rounded(rem(8.0 - 1.0 * e_rec))
                                                 .bg(rgba(with_alpha(t.bg_hover, wf_btn_fade)))
                                                 .overflow_hidden()
@@ -6615,7 +7308,7 @@ impl RootView {
                                             .id("header-play-stop-btn")
                                             .relative()
                                             .w(rem(26.0 - 4.0 * e_rec))
-                                            .h(rem(26.0 - 4.0 * e_rec))
+                                            .h_full()
                                             .rounded(rem(8.0 - 1.0 * e_rec))
                                             .bg(rgba(with_alpha(t.bg_hover, play_btn_fade)))
                                             .flex_shrink_0()
@@ -7342,9 +8035,12 @@ impl RootView {
     fn render_enhanced_menu(
         &self,
         t: &Theme,
+        meeting_id: i64,
+        active_template_id: &str,
         fade: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t_copy = *t;
         let p = fade.clamp(0.0, 1.0);
         let eased = p * p * (3.0 - 2.0 * p);
         let regen_fade = self.fade("enh-menu-regen");
@@ -7358,7 +8054,7 @@ impl RootView {
                 .absolute()
                 .top(rem(32.0 - 4.0 * (1.0 - eased)))
                 .left(rem(8.))
-                .w(rem(164.))
+                .w(rem(188.))
                 .px(rem(PANEL_PADDING_X))
                 .py(rem(PANEL_PADDING_Y))
                 .gap(rem(2.))
@@ -7371,19 +8067,44 @@ impl RootView {
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
+                .children(NOTE_TEMPLATES.iter().map(|tpl| {
+                    let tid = tpl.id;
+                    let is_active = tid == active_template_id;
+                    let hov_key = format!("enh-tpl-hov-{tid}");
+                    let hov_fade = self.fade(&hov_key);
                     div()
-                        .id("enh-tpl-enhanced")
+                        .id(format!("enh-tpl-{tid}"))
                         .h(rem(ENTRY_HEIGHT))
                         .pl(rem(7.))
-                        .pr(rem(3.))
+                        .pr(rem(if is_active { 3. } else { 7. }))
                         .rounded(rem(8.))
-                        .bg(rgba(t.bg_active))
+                        .bg(rgba(if is_active {
+                            t_copy.popup_item_active()
+                        } else {
+                            with_alpha(t_copy.popup_item_hover(), hov_fade)
+                        }))
+                        .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(rem(6.))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            this.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if is_active {
+                                    this.enhanced_menu_open = false;
+                                    this.animate_fade("enh-menu-fade", 0.0, cx);
+                                    cx.notify();
+                                } else {
+                                    this.select_meeting_template(meeting_id, tid, cx);
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -7392,77 +8113,88 @@ impl RootView {
                                 .gap(rem(7.))
                                 .child(
                                     svg()
-                                        .data(ICON_SPARK)
+                                        .data(tpl.icon())
                                         .w(rem(13.))
                                         .h(rem(13.))
                                         .flex_shrink_0()
-                                        .text_color(rgba(t.text_muted)),
+                                        .text_color(rgba(if is_active {
+                                            t_copy.text_primary
+                                        } else {
+                                            t_copy.text_muted
+                                        })),
                                 )
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_sm()
                                         .font_family(FONT_UI)
                                         .font_weight(WEIGHT_MEDIUM)
-                                        .text_color(rgba(t.text_primary))
-                                        .child("Enhanced"),
+                                        .text_color(rgba(t_copy.text_primary))
+                                        .child(tpl.name),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("enh-menu-regen-btn")
-                                .relative()
-                                .w(rem(22.))
-                                .h(rem(22.))
-                                .rounded(rem(6.))
-                                .bg(rgba(with_alpha(t.bg_hover, regen_fade)))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.animate_fade(
-                                        "enh-menu-regen",
-                                        if *hovered { 1.0 } else { 0.0 },
-                                        cx,
-                                    );
-                                    if *hovered {
-                                        this.set_toolbar_tooltip_hover(Some("enh-regen"), cx);
-                                    } else {
-                                        this.clear_toolbar_tooltip_hover("enh-regen", cx);
-                                    }
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.dismiss_toolbar_tooltip("enh-regen", cx);
-                                        this.enhanced_menu_open = false;
-                                        this.animate_fade("enh-menu-fade", 0.0, cx);
-                                        this.start_enhancement(cx);
-                                        cx.stop_propagation();
+                        .when(is_active, |row| {
+                            row.child(
+                                div()
+                                    .id("enh-menu-regen-btn")
+                                    .relative()
+                                    .w(rem(18.))
+                                    .h(rem(18.))
+                                    .rounded(rem(5.))
+                                    .bg(rgba(with_alpha(
+                                        t_copy.popup_item_active_btn_hover(),
+                                        regen_fade,
+                                    )))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.animate_fade(
+                                            "enh-menu-regen",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                        if *hovered {
+                                            this.set_toolbar_tooltip_hover(Some("enh-regen"), cx);
+                                        } else {
+                                            this.clear_toolbar_tooltip_hover("enh-regen", cx);
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dismiss_toolbar_tooltip("enh-regen", cx);
+                                            this.clear_fades_with_prefix("enh-menu-regen");
+                                            this.enhanced_menu_open = false;
+                                            this.animate_fade("enh-menu-fade", 0.0, cx);
+                                            this.start_enhancement(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .data(ICON_REGENERATE)
+                                            .w(rem(11.5))
+                                            .h(rem(11.5))
+                                            .text_color(rgba(crate::theme::lerp_rgb(
+                                                t_copy.text_muted,
+                                                t_copy.text_primary,
+                                                regen_fade,
+                                            ))),
+                                    )
+                                    .when(show_regen_tt, |el| {
+                                        el.child(render_anchored_tooltip(
+                                            "Regenerate",
+                                            None,
+                                            self.toolbar_tooltip_progress,
+                                            &t_copy,
+                                        ))
                                     }),
-                                )
-                                .child(
-                                    svg()
-                                        .data(ICON_REGENERATE)
-                                        .w(rem(13.))
-                                        .h(rem(13.))
-                                        .text_color(rgba(crate::theme::lerp_rgb(
-                                            t.text_muted,
-                                            t.text_primary,
-                                            regen_fade,
-                                        ))),
-                                )
-                                .when(show_regen_tt, |el| {
-                                    el.child(render_anchored_tooltip(
-                                        "Regenerate",
-                                        None,
-                                        self.toolbar_tooltip_progress,
-                                        t,
-                                    ))
-                                }),
-                        ),
-                ),
+                            )
+                        })
+                })),
         )
         .with_priority(950)
         .into_any_element()
@@ -7493,8 +8225,10 @@ impl RootView {
                     .px(rem(6.))
                     .rounded(rem(8.))
                     .cursor_pointer()
-                    .when(is_space_active, |el| el.bg(rgba(t_copy.bg_active)))
-                    .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                    .when(is_space_active, |el| el.bg(rgba(t_copy.popup_item_active())))
+                    .when(!is_space_active, |el| {
+                        el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -7539,8 +8273,10 @@ impl RootView {
                         .pr(rem(6.))
                         .rounded(rem(8.))
                         .cursor_pointer()
-                        .when(is_folder_active, |el| el.bg(rgba(t_copy.bg_active)))
-                        .hover(|s| s.bg(rgba(t_copy.bg_hover)))
+                        .when(is_folder_active, |el| el.bg(rgba(t_copy.popup_item_active())))
+                        .when(!is_folder_active, |el| {
+                            el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
@@ -8199,6 +8935,19 @@ impl Render for RootView {
                     this.note_selecting = false;
                     this.enhanced_selecting = false;
                     this.title_selecting = false;
+                    this.dict_term_input.end_drag();
+                    this.dict_hint_input.end_drag();
+                    this.dict_aliases_input.end_drag();
+                    if let Some(m) = this.create_modal.as_mut() {
+                        m.name.end_drag();
+                        m.description.end_drag();
+                    }
+                    if let Some(m) = this.speaker_merge_modal.as_mut() {
+                        m.new_speaker_name.end_drag();
+                    }
+                    if let Some(m) = this.event_modal.as_mut() {
+                        m.title.end_drag();
+                    }
                     if this.transcript_resize_drag.take().is_some() {
                         cx.notify();
                     }
@@ -8217,6 +8966,8 @@ impl Render for RootView {
                     if this.menu_open
                         || this.folder_picker_open
                         || this.enhanced_menu_open
+                        || this.copy_menu_open
+                        || this.diarize_menu_open
                         || this.icon_picker_open
                         || this.audio_settings_open
                         || this.model_picker_open
@@ -8226,6 +8977,8 @@ impl Render for RootView {
                         this.folder_picker_open = false;
                         this.enhanced_menu_open = false;
                         this.animate_fade("enh-menu-fade", 0.0, cx);
+                        this.close_copy_menu(cx);
+                        this.close_diarize_menu(cx);
                         this.icon_picker_open = false;
                         this.audio_settings_open = false;
                         this.model_picker_open = false;
@@ -8258,7 +9011,9 @@ impl Render for RootView {
                 div()
                     .flex_1()
                     .min_h(px(0.))
+                    .min_w(px(0.))
                     .w_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .when(self.sidebar_progress > 0.001, |el| {
@@ -8292,7 +9047,34 @@ impl Render for RootView {
                                 ),
                         )
                     })
-                    .child(main_content),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(main_content)
+                            .when(self.hide_tab_bar, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(rem(22.))
+                                        .bg(gpui::linear_gradient(
+                                            180.,
+                                            gpui::linear_color_stop(rgba(t.bg_canvas), 0.0),
+                                            gpui::linear_color_stop(
+                                                rgba(t.bg_canvas & 0xffffff00),
+                                                1.0,
+                                            ),
+                                        )),
+                                )
+                            }),
+                    ),
             )
             // Peeklet's `dropdown.rs` AppMenu overlay
             .when(self.menu_open || self.menu_animation > 0.01, |el| {
@@ -8349,9 +9131,17 @@ impl Render for RootView {
                 el.child(render_settings_modal(
                     &t,
                     root.clone(),
+                    self.settings_tab,
                     theme::mode(cx),
                     self.ui_scale,
                     self.hide_tab_bar,
+                    self.close_to_tray,
+                    &self.dictionary,
+                    &self.dict_term_input,
+                    &self.dict_hint_input,
+                    &self.dict_aliases_input,
+                    self.dict_focus_field,
+                    self.caret_visible(),
                     settings_modal_progress,
                     &self.fades,
                 ))
@@ -8601,4 +9391,127 @@ impl Render for RootView {
                 },
             )
     }
+}
+
+/// Replace `@speaker[Exact Name]` tokens with plain `Exact Name`.
+fn strip_speaker_chips_to_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("@speaker[") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 9..];
+        if let Some(end) = after.find(']') {
+            out.push_str(&after[..end]);
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("@speaker[");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replace trailing ` @{YYYY-MM-DD...}` tags with ` (YYYY-MM-DD...)`.
+fn replace_inline_schedule_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("@{") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find('}') {
+            let tag = after[..end].trim();
+            if !tag.is_empty() {
+                out.push('(');
+                out.push_str(tag);
+                out.push(')');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("@{");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format note/enhanced content as clean standard Markdown (turning Komma-specific
+/// `@speaker[...]` and `@event [...]` syntax into clean portable Markdown).
+fn clean_markdown_for_copy(md: &str) -> String {
+    md.lines()
+        .map(|line| {
+            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let indent = &line[..lead_spaces];
+            let trimmed = &line[lead_spaces..];
+            if let Some(ev_rest) = trimmed.strip_prefix("@event ") {
+                let (checked, title, sched, trailing) = crate::events::parse_event_line(ev_rest);
+                let title_clean = strip_speaker_chips_to_plain(&title);
+                let trailing_clean = strip_speaker_chips_to_plain(&trailing);
+                let prefix = match checked {
+                    Some(true) => "- [x] ",
+                    Some(false) => "- [ ] ",
+                    None => "- ",
+                };
+                let mut row = format!("{indent}{prefix}{title_clean}");
+                if let Some(sc) = sched {
+                    row.push_str(&format!(" ({})", sc.to_tag_string()));
+                }
+                if !trailing_clean.trim().is_empty() {
+                    row.push(' ');
+                    row.push_str(trailing_clean.trim());
+                }
+                row
+            } else {
+                let no_spk = strip_speaker_chips_to_plain(line);
+                replace_inline_schedule_tags(&no_spk)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Strip Markdown formatting (`#`, `- `, `- [ ] `, `**bold**`, `@speaker[...]`, `@event [...]`)
+/// into clean plain raw text.
+fn markdown_to_raw_text(md: &str) -> String {
+    md.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let body: String = if let Some(ev_rest) = trimmed.strip_prefix("@event ") {
+                let (_checked, title, sched, trailing) = crate::events::parse_event_line(ev_rest);
+                let mut s = title;
+                if let Some(sc) = sched {
+                    s.push_str(&format!(" ({})", sc.to_tag_string()));
+                }
+                if !trailing.trim().is_empty() {
+                    s.push(' ');
+                    s.push_str(trailing.trim());
+                }
+                s
+            } else {
+                let mut s = trimmed;
+                // Strip heading hashes (`# `, `## `, `### `, ...)
+                let hashes = s.bytes().take_while(|&b| b == b'#').count();
+                if hashes > 0 && hashes <= 6 && s.as_bytes().get(hashes) == Some(&b' ') {
+                    s = s[hashes + 1..].trim_start();
+                } else if let Some(r) = s
+                    .strip_prefix("- [x] ")
+                    .or_else(|| s.strip_prefix("- [X] "))
+                    .or_else(|| s.strip_prefix("- [ ] "))
+                    .or_else(|| s.strip_prefix("[x] "))
+                    .or_else(|| s.strip_prefix("[X] "))
+                    .or_else(|| s.strip_prefix("[ ] "))
+                    .or_else(|| s.strip_prefix("- "))
+                    .or_else(|| s.strip_prefix("* "))
+                {
+                    s = r;
+                }
+                s.to_string()
+            };
+            let no_spk = strip_speaker_chips_to_plain(&body);
+            let no_sched = replace_inline_schedule_tags(&no_spk);
+            no_sched.replace("**", "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

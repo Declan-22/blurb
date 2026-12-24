@@ -86,9 +86,16 @@ impl EventSchedule {
         if s.is_empty() {
             return None;
         }
-        let mut parts = s.splitn(2, char::is_whitespace);
-        let date_part = parts.next()?.trim();
-        let time_part = parts.next().map(str::trim).filter(|t| !t.is_empty());
+        // Support ISO-8601 timestamps like `2026-12-21T09:35:00+00:00` or `2026-12-21T09:35Z`
+        let (date_part, time_part): (&str, Option<&str>) =
+            if let Some((d, t)) = split_iso_datetime(s) {
+                (d, Some(t))
+            } else {
+                let mut parts = s.splitn(2, char::is_whitespace);
+                let dp = parts.next()?.trim();
+                let tp = parts.next().map(str::trim).filter(|t| !t.is_empty());
+                (dp, tp)
+            };
 
         let (start_date, end_date) = if let Some((a, b)) = date_part.split_once("..") {
             let sd = NaiveDate::parse_from_str(a.trim(), "%Y-%m-%d").ok()?;
@@ -100,6 +107,7 @@ impl EventSchedule {
         };
 
         let (start_time, end_time) = if let Some(tp) = time_part {
+            let tp = strip_iso_tz_and_seconds(tp);
             // Split on `-`, `–`, or `—`
             let sep = tp
                 .find('–')
@@ -370,13 +378,112 @@ pub fn parse_event_line(rest: &str) -> (Option<bool>, String, Option<EventSchedu
         if let Some(end_br) = after_br.find(']') {
             let inside = &after_br[..end_br];
             if let Some(sched) = EventSchedule::parse(inside) {
-                let title = after_br[end_br + 1..].trim_start().to_string();
+                let title = clean_event_title(after_br[end_br + 1..].trim_start());
                 return (checked, title, Some(sched), trailing);
             }
         }
     }
+    // Forgiving fallback for unbracketed LLM event lines:
+    // `@event 2026-12-21T09:35:00+00:00 "Team Sync" ...`
+    // `@event 2026-12-21 09:35 Team Sync`
+    // `@event 2026-12-21 Team Sync`
+    if let Some((sched, title_rest)) = parse_leading_unbracketed_schedule(main_part) {
+        return (checked, clean_event_title(title_rest), Some(sched), trailing);
+    }
     let (title, sched) = strip_trailing_schedule(main_part);
     (checked, title, sched, trailing)
+}
+
+/// Split `YYYY-MM-DDTHH:MM...` (no spaces) into `(date, time_and_tz)`.
+fn split_iso_datetime(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    if b.len() >= 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b't')
+        && !s.contains(char::is_whitespace)
+    {
+        Some((&s[..10], &s[11..]))
+    } else {
+        None
+    }
+}
+
+/// Strip trailing ISO-8601 timezone (`Z`, `+00:00`, `-05:00`) and `:SS` seconds from a single time token.
+fn strip_iso_tz_and_seconds(tp: &str) -> &str {
+    let mut s = tp.trim();
+    if let Some(stripped) = s.strip_suffix('Z').or_else(|| s.strip_suffix('z')) {
+        s = stripped;
+    } else if s.len() >= 6 {
+        let tail = &s[s.len() - 6..];
+        let tb = tail.as_bytes();
+        if (tb[0] == b'+' || tb[0] == b'-')
+            && tb[1].is_ascii_digit()
+            && tb[2].is_ascii_digit()
+            && tb[3] == b':'
+            && tb[4].is_ascii_digit()
+            && tb[5].is_ascii_digit()
+        {
+            s = &s[..s.len() - 6];
+        }
+    }
+    // Strip `.sss` fractional seconds if present
+    if let Some(dot) = s.find('.') {
+        s = &s[..dot];
+    }
+    // Strip `:SS` from `HH:MM:SS` (only when it's a single time, not a range `HH:MM-HH:MM`)
+    let sb = s.as_bytes();
+    if sb.len() == 8 && sb[2] == b':' && sb[5] == b':' && !s.contains('-') {
+        s = &s[..5];
+    }
+    s
+}
+
+fn parse_leading_unbracketed_schedule(s: &str) -> Option<(EventSchedule, &str)> {
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let first_end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let first_tok = &s[..first_end];
+    let after_first = s[first_end..].trim_start();
+    // Case 1: ISO-8601 token like `2026-12-21T09:35:00+00:00`
+    if split_iso_datetime(first_tok).is_some() {
+        let sched = EventSchedule::parse(first_tok)?;
+        return Some((sched, after_first));
+    }
+    // Case 2: `YYYY-MM-DD HH:MM[-HH:MM] Title`
+    if !after_first.is_empty() {
+        let second_end = after_first.find(char::is_whitespace).unwrap_or(after_first.len());
+        let second_tok = &after_first[..second_end];
+        if second_tok.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
+            && (second_tok.contains(':') || second_tok.to_ascii_lowercase().ends_with("am") || second_tok.to_ascii_lowercase().ends_with("pm"))
+        {
+            let combined = format!("{first_tok} {second_tok}");
+            if let Some(sched) = EventSchedule::parse(&combined) {
+                return Some((sched, after_first[second_end..].trim_start()));
+            }
+        }
+    }
+    // Case 3: `YYYY-MM-DD[..YYYY-MM-DD] Title`
+    let sched = EventSchedule::parse(first_tok)?;
+    Some((sched, after_first))
+}
+
+fn clean_event_title(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(close) = rest.find('"') {
+            let quoted = rest[..close].trim();
+            let after = rest[close + 1..].trim();
+            if after.is_empty() {
+                return quoted.to_string();
+            }
+            return format!("{quoted} {after}");
+        }
+    }
+    s.to_string()
 }
 
 /// Format an `@event` line back to Markdown.
@@ -679,9 +786,37 @@ pub fn annotate_enhanced_markdown_dates(md: &str, ref_date: NaiveDate) -> String
     md.lines()
         .map(|line| {
             let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let indent = &line[..leading_spaces];
             let trimmed = &line[leading_spaces..];
+            // Canonicalize `@event` (and bulleted `- @event` / `- [ ] @event`) lines so malformed
+            // ISO-8601 or unbracketed LLM dates render as proper Komma event chips.
+            let event_rest: Option<(Option<bool>, &str)> = if let Some(rest) = trimmed.strip_prefix("@event ") {
+                Some((None, rest))
+            } else if let Some(rest) = trimmed.strip_prefix("- @event ") {
+                Some((None, rest))
+            } else if let Some(rest) = trimmed.strip_prefix("- [ ] @event ") {
+                Some((Some(false), rest))
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- [x] @event ")
+                .or_else(|| trimmed.strip_prefix("- [X] @event "))
+            {
+                Some((Some(true), rest))
+            } else {
+                None
+            };
+            if let Some((forced_checked, rest)) = event_rest {
+                let (parsed_checked, title, sched, trailing) = parse_event_line(rest);
+                if sched.is_some() {
+                    let chk = forced_checked.or(parsed_checked);
+                    return format!(
+                        "{indent}{}",
+                        format_event_markdown(chk, &title, sched.as_ref(), &trailing)
+                    );
+                }
+                return line.to_string();
+            }
             // Already tagged? Leave untouched.
-            if trimmed.contains("@{") || trimmed.starts_with("@event ") {
+            if trimmed.contains("@{") {
                 return line.to_string();
             }
             if let Some((_checked, rest)) = parse_checklist_prefix(trimmed) {

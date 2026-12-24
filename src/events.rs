@@ -547,8 +547,139 @@ pub struct HomeEventItem {
     pub container_color: Option<u32>,
 }
 
+/// Scan all meetings (`raw_notes` and `enhanced_notes`) plus standalone SQLite events,
+/// returning only scheduled events sorted chronologically.
+///
+/// Skips building and sorting unused `undated_todos` and uses `HashMap` lookups for
+/// folders and spaces instead of per-meeting linear scans.
+pub fn collect_scheduled_home_items(
+    meetings: &[MeetingRecord],
+    standalone: &[StandaloneEventRecord],
+    spaces: &[SpaceRecord],
+    folders: &[FolderRecord],
+) -> Vec<HomeEventItem> {
+    let mut scheduled = Vec::new();
+
+    for ev in standalone {
+        if ev.checkable {
+            continue;
+        }
+        let Some(schedule) = EventSchedule::parse(&ev.schedule_tag) else {
+            continue;
+        };
+        scheduled.push(HomeEventItem {
+            source: EventSource::Standalone(ev.id),
+            title: ev.title.clone(),
+            schedule: Some(schedule),
+            checkable: false,
+            checked: ev.checked,
+            meeting_title: None,
+            container_name: Some("Reminders".to_string()),
+            container_color: None,
+        });
+    }
+
+    let folder_map: std::collections::HashMap<i64, (&str, u32)> = folders
+        .iter()
+        .map(|f| (f.id, (f.name.as_str(), f.color)))
+        .collect();
+    let space_map: std::collections::HashMap<i64, (&str, u32)> = spaces
+        .iter()
+        .map(|s| (s.id, (s.name.as_str(), s.color)))
+        .collect();
+
+    for m in meetings {
+        let mut m_title: Option<String> = None;
+        let mut container: Option<(Option<String>, Option<u32>)> = None;
+        let mut seen_in_meeting: Option<std::collections::HashSet<(String, String)>> = None;
+
+        for (is_enhanced, src) in [
+            (false, m.raw_notes.as_str()),
+            (true, m.enhanced_notes.as_str()),
+        ] {
+            if src.trim().is_empty() {
+                continue;
+            }
+            for (block_idx, line) in src.lines().enumerate() {
+                let trimmed = line.trim_start();
+                let Some(rest) = trimmed
+                    .strip_prefix("@event ")
+                    .or_else(|| trimmed.strip_prefix("- @event "))
+                else {
+                    continue;
+                };
+                let (ev_checked, title, schedule, _trailing) = parse_event_line(rest);
+                let clean_title = strip_markdown_bold(&title);
+                if clean_title.trim().is_empty() {
+                    continue;
+                }
+                let Some(sched) = schedule else {
+                    continue;
+                };
+                let key = (clean_title.to_ascii_lowercase(), sched.to_tag_string());
+                let seen = seen_in_meeting.get_or_insert_with(std::collections::HashSet::new);
+                if !seen.insert(key) {
+                    continue;
+                }
+                let resolved_title = m_title.get_or_insert_with(|| {
+                    if m.title.trim().is_empty() {
+                        "Untitled note".to_string()
+                    } else {
+                        m.title.clone()
+                    }
+                });
+                let (container_name, container_color) = container.get_or_insert_with(|| {
+                    if let Some(&(name, color)) =
+                        m.folder_id.and_then(|fid| folder_map.get(&fid))
+                    {
+                        (Some(name.to_string()), Some(color))
+                    } else if let Some(&(name, color)) = space_map.get(&m.space_id) {
+                        (Some(name.to_string()), Some(color))
+                    } else {
+                        (None, None)
+                    }
+                });
+                scheduled.push(HomeEventItem {
+                    source: EventSource::NoteBlock {
+                        meeting_id: m.id,
+                        is_enhanced,
+                        block_idx,
+                    },
+                    title: clean_title,
+                    schedule: Some(sched),
+                    checkable: ev_checked.is_some(),
+                    checked: ev_checked.unwrap_or(false),
+                    meeting_title: Some(resolved_title.clone()),
+                    container_name: container_name.clone(),
+                    container_color: *container_color,
+                });
+            }
+        }
+    }
+
+    sort_scheduled_items(&mut scheduled);
+    scheduled
+}
+
+fn sort_scheduled_items(scheduled: &mut [HomeEventItem]) {
+    scheduled.sort_by(|a, b| {
+        let ka = a
+            .schedule
+            .as_ref()
+            .map(|s| s.sort_key())
+            .unwrap_or((NaiveDate::MAX, u32::MAX));
+        let kb = b
+            .schedule
+            .as_ref()
+            .map(|s| s.sort_key())
+            .unwrap_or((NaiveDate::MAX, u32::MAX));
+        ka.cmp(&kb).then_with(|| a.title.cmp(&b.title))
+    });
+}
+
 /// Scan all meetings (preferring `enhanced_notes` when non-empty, otherwise `raw_notes`)
 /// plus standalone SQLite events, returning `(scheduled_events, undated_todos)`.
+#[allow(dead_code)]
 pub fn collect_home_items(
     meetings: &[MeetingRecord],
     standalone: &[StandaloneEventRecord],
@@ -577,22 +708,29 @@ pub fn collect_home_items(
         }
     }
 
+    let folder_map: std::collections::HashMap<i64, (&str, u32)> = folders
+        .iter()
+        .map(|f| (f.id, (f.name.as_str(), f.color)))
+        .collect();
+    let space_map: std::collections::HashMap<i64, (&str, u32)> = spaces
+        .iter()
+        .map(|s| (s.id, (s.name.as_str(), s.color)))
+        .collect();
+
     for m in meetings {
         let m_title = if m.title.trim().is_empty() {
             "Untitled note".to_string()
         } else {
             m.title.clone()
         };
-        let (container_name, container_color) = if let Some(fl) = m
-            .folder_id
-            .and_then(|fid| folders.iter().find(|f| f.id == fid))
-        {
-            (Some(fl.name.clone()), Some(fl.color))
-        } else if let Some(sp) = spaces.iter().find(|s| s.id == m.space_id) {
-            (Some(sp.name.clone()), Some(sp.color))
-        } else {
-            (None, None)
-        };
+        let (container_name, container_color) =
+            if let Some(&(name, color)) = m.folder_id.and_then(|fid| folder_map.get(&fid)) {
+                (Some(name.to_string()), Some(color))
+            } else if let Some(&(name, color)) = space_map.get(&m.space_id) {
+                (Some(name.to_string()), Some(color))
+            } else {
+                (None, None)
+            };
 
         // Scan both `raw_notes` and `enhanced_notes`, deduplicating per meeting by
         // `(lowercase_title, schedule_tag)` so user-created rough-note events always appear
@@ -962,4 +1100,219 @@ fn find_time_in_prose(tokens: &[&str]) -> (Option<NaiveTime>, Option<NaiveTime>)
         }
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_space(id: i64, name: &str, color: u32) -> SpaceRecord {
+        SpaceRecord {
+            id,
+            name: name.to_string(),
+            icon: "folder".to_string(),
+            color,
+            description: String::new(),
+            default_template: String::new(),
+        }
+    }
+
+    fn sample_folder(id: i64, space_id: i64, name: &str, color: u32) -> FolderRecord {
+        FolderRecord {
+            id,
+            space_id,
+            name: name.to_string(),
+            icon: "briefcase".to_string(),
+            color,
+            description: String::new(),
+            default_template: String::new(),
+        }
+    }
+
+    fn sample_meeting(
+        id: i64,
+        space_id: i64,
+        folder_id: Option<i64>,
+        title: &str,
+        raw_notes: &str,
+        enhanced_notes: &str,
+    ) -> MeetingRecord {
+        MeetingRecord {
+            id,
+            space_id,
+            folder_id,
+            title: title.to_string(),
+            created_at: 1_766_500_000,
+            participants: String::new(),
+            participant_count: 1,
+            raw_notes: raw_notes.to_string(),
+            enhanced_notes: enhanced_notes.to_string(),
+            template_id: String::new(),
+            restricted_speaker_ids: Vec::new(),
+            speaker_names: Vec::new(),
+            first_transcript_text: String::new(),
+        }
+    }
+
+    fn assert_items_equal(a: &[HomeEventItem], b: &[HomeEventItem]) {
+        assert_eq!(a.len(), b.len(), "scheduled event count mismatch");
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.source, y.source);
+            assert_eq!(x.title, y.title);
+            assert_eq!(x.schedule, y.schedule);
+            assert_eq!(x.checkable, y.checkable);
+            assert_eq!(x.checked, y.checked);
+            assert_eq!(x.meeting_title, y.meeting_title);
+            assert_eq!(x.container_name, y.container_name);
+            assert_eq!(x.container_color, y.container_color);
+        }
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_matches_collect_home_items() {
+        let spaces = vec![
+            sample_space(1, "Work", 2),
+            sample_space(2, "Personal", 4),
+        ];
+        let folders = vec![sample_folder(10, 1, "Q4 Planning", 6)];
+        let meetings = vec![
+            sample_meeting(
+                100,
+                1,
+                Some(10),
+                "Roadmap Sync",
+                "@event [2026-12-24 10:00-11:00] **Launch Review**\n- [ ] Follow up with design @{2026-12-25}\n- [x] Undated checklist item",
+                "- @event [2026-12-24 10:00-11:00] Launch Review\n@event [x] [2026-12-23 09:00] Kickoff",
+            ),
+            sample_meeting(
+                101,
+                2,
+                None,
+                "   ",
+                "@event [2026-12-24] Holiday Prep\n@event Missing schedule",
+                "- [ ] Buy groceries",
+            ),
+            sample_meeting(
+                102,
+                1,
+                Some(999), // missing folder falls back to space
+                "Fallback Space Note",
+                "@event [2026-12-26 14:30] Demo Day",
+                "",
+            ),
+        ];
+        let standalone = vec![
+            StandaloneEventRecord {
+                id: 1,
+                title: "Dentist".to_string(),
+                schedule_tag: "2026-12-24 08:30".to_string(),
+                checkable: false,
+                checked: false,
+                created_at: 1_766_500_000,
+            },
+            StandaloneEventRecord {
+                id: 2,
+                title: "Checkable reminder".to_string(),
+                schedule_tag: "2026-12-24 09:00".to_string(),
+                checkable: true,
+                checked: false,
+                created_at: 1_766_500_000,
+            },
+            StandaloneEventRecord {
+                id: 3,
+                title: "Unscheduled standalone".to_string(),
+                schedule_tag: String::new(),
+                checkable: false,
+                checked: false,
+                created_at: 1_766_500_000,
+            },
+        ];
+
+        let (expected_scheduled, expected_todos) =
+            collect_home_items(&meetings, &standalone, &spaces, &folders);
+        let actual_scheduled =
+            collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+
+        assert!(
+            !expected_todos.is_empty(),
+            "test fixture should include undated/checklist todos"
+        );
+        assert_items_equal(&actual_scheduled, &expected_scheduled);
+        assert_eq!(actual_scheduled.len(), 5);
+        assert_eq!(actual_scheduled[0].title, "Kickoff");
+        assert_eq!(
+            actual_scheduled[0].container_name.as_deref(),
+            Some("Q4 Planning")
+        );
+        assert_eq!(actual_scheduled[1].title, "Dentist");
+        assert_eq!(
+            actual_scheduled[1].container_name.as_deref(),
+            Some("Reminders")
+        );
+        assert_eq!(actual_scheduled[2].title, "Launch Review");
+        assert_eq!(actual_scheduled[3].title, "Holiday Prep");
+        assert_eq!(
+            actual_scheduled[3].meeting_title.as_deref(),
+            Some("Untitled note")
+        );
+        assert_eq!(actual_scheduled[4].title, "Demo Day");
+        assert_eq!(actual_scheduled[4].container_name.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_skips_checklist_only_meetings() {
+        let spaces = vec![sample_space(1, "Work", 1)];
+        let folders = Vec::new();
+        let meetings = vec![sample_meeting(
+            1,
+            1,
+            None,
+            "Checklist Note",
+            "- [ ] Task A @{2026-12-24}\n- [x] Task B\n[ ] Task C @{2026-12-25 10:00}",
+            "- [ ] Enhanced task @{2026-12-26}",
+        )];
+        let scheduled = collect_scheduled_home_items(&meetings, &[], &spaces, &folders);
+        assert!(scheduled.is_empty());
+    }
+
+    #[test]
+    fn collect_scheduled_home_items_reflects_edits_to_note_event_folder_and_space() {
+        let mut spaces = vec![sample_space(1, "Work", 1)];
+        let mut folders = vec![sample_folder(10, 1, "Initial Folder", 2)];
+        let mut meetings = vec![
+            sample_meeting(1, 1, Some(10), "Note A", "@event [2026-12-24] Original", ""),
+            sample_meeting(2, 1, None, "Note B", "@event [2026-12-25] Space Event", ""),
+        ];
+        let mut standalone = vec![StandaloneEventRecord {
+            id: 1,
+            title: "Standup".to_string(),
+            schedule_tag: "2026-12-24 09:00".to_string(),
+            checkable: false,
+            checked: false,
+            created_at: 1_766_500_000,
+        }];
+
+        meetings[0].raw_notes = "@event [2026-12-24] Updated Note Event".to_string();
+        standalone[0].title = "Updated Standup".to_string();
+        folders[0].name = "Renamed Folder".to_string();
+        folders[0].color = 5;
+        spaces[0].name = "Renamed Space".to_string();
+        spaces[0].color = 7;
+
+        let scheduled = collect_scheduled_home_items(&meetings, &standalone, &spaces, &folders);
+        assert_eq!(scheduled.len(), 3);
+        assert_eq!(scheduled[0].title, "Updated Standup");
+        assert_eq!(scheduled[1].title, "Updated Note Event");
+        assert_eq!(
+            scheduled[1].container_name.as_deref(),
+            Some("Renamed Folder")
+        );
+        assert_eq!(scheduled[1].container_color, Some(5));
+        assert_eq!(scheduled[2].title, "Space Event");
+        assert_eq!(
+            scheduled[2].container_name.as_deref(),
+            Some("Renamed Space")
+        );
+        assert_eq!(scheduled[2].container_color, Some(7));
+    }
 }

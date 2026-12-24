@@ -2,6 +2,7 @@
 //! Models live under `dirs::data_dir()/komma/models/<model_id>/` and are never
 //! loaded into RAM until recording or enhancement starts.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -16,6 +17,18 @@ pub const KOMMA_BRIEF_1_7B_ID: &str = "komma-brief-1.7b-q8";
 pub const QWEN3_0_6B_ID: &str = "qwen3-0.6b-q4";
 pub const QWEN3_1_7B_ID: &str = "qwen3-1.7b-q4";
 pub const QWEN3_4B_ID: &str = "qwen3-4b-q4";
+
+pub const ALL_MODEL_IDS: &[&str] = &[
+    PARAKEET_V3_ID,
+    COHERE_NANO_Q8_ID,
+    COHERE_NANO_Q4_ID,
+    WESPEAKER_RESNET34_ID,
+    KOMMA_JOT_0_6B_ID,
+    KOMMA_BRIEF_1_7B_ID,
+    QWEN3_0_6B_ID,
+    QWEN3_1_7B_ID,
+    QWEN3_4B_ID,
+];
 
 pub struct ModelFileSpec {
     pub filename: &'static str,
@@ -248,6 +261,14 @@ pub fn is_model_downloaded(model_id: &str) -> bool {
         let path = dir.join(f.filename);
         fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
     })
+}
+
+/// Probe readiness for all known local models off the UI thread.
+pub fn probe_all_models_readiness() -> HashMap<String, bool> {
+    ALL_MODEL_IDS
+        .iter()
+        .map(|&id| (id.to_string(), is_model_downloaded(id)))
+        .collect()
 }
 
 #[derive(Clone, Debug)]

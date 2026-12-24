@@ -8,7 +8,8 @@
 //! - The instant generation finishes or is cancelled, `komma-llm` exits so the OS reclaims
 //!   100% of GPU VRAM and CPU RAM immediately, with zero `ggml` symbol conflict with `transcribe-cpp`.
 
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -128,6 +129,22 @@ pub enum EnhanceEvent {
     Error(String),
 }
 
+fn push_enhance_event(queue: &mut VecDeque<EnhanceEvent>, ev: EnhanceEvent) {
+    match ev {
+        EnhanceEvent::Token(tok) => {
+            if tok.is_empty() {
+                return;
+            }
+            if let Some(EnhanceEvent::Token(prev)) = queue.back_mut() {
+                prev.push_str(&tok);
+            } else {
+                queue.push_back(EnhanceEvent::Token(tok));
+            }
+        }
+        other => queue.push_back(other),
+    }
+}
+
 pub struct EnhanceSession {
     pub meeting_id: i64,
     stop_flag: Arc<AtomicBool>,
@@ -157,7 +174,7 @@ impl EnhanceSession {
         std::thread::spawn(move || {
             let push = |ev: EnhanceEvent| {
                 if let Ok(mut q) = events_bg.lock() {
-                    q.push_back(ev);
+                    push_enhance_event(&mut q, ev);
                 }
             };
 
@@ -234,7 +251,7 @@ impl EnhanceSession {
                     for line in reader.lines().map_while(Result::ok) {
                         if let Some(st) = line.strip_prefix("@@STATUS:") {
                             if let Ok(mut q) = err_events.lock() {
-                                q.push_back(EnhanceEvent::Status(st.to_string()));
+                                push_enhance_event(&mut q, EnhanceEvent::Status(st.to_string()));
                             }
                         } else if let Some(er) = line.strip_prefix("@@ERROR:") {
                             if let Ok(mut slot) = last_err_bg.lock() {
@@ -510,9 +527,15 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
 
         // Preserve nested indentation for bullets/checklists (2 spaces per level, max 1 nested level)
         let indent_levels = (leading_spaces / 2).min(1);
-        let indent_prefix = "  ".repeat(indent_levels);
         let sanitized = sanitize_v3_punctuation_and_bold(trimmed);
-        normalized.push(format!("{indent_prefix}{sanitized}"));
+        if indent_levels == 0 {
+            normalized.push(sanitized.into_owned());
+        } else {
+            let mut indented = String::with_capacity(2 + sanitized.len());
+            indented.push_str("  ");
+            indented.push_str(&sanitized);
+            normalized.push(indented);
+        }
     }
     // Drop any trailing empty heading(s) at the very end of the document
     while normalized
@@ -564,7 +587,7 @@ pub fn normalize_enhanced_markdown(raw: &str, meeting_title: &str) -> String {
                 continue;
             }
         }
-        cleaned.push(normalized[i].clone());
+        cleaned.push(std::mem::take(&mut normalized[i]));
         i += 1;
     }
 
@@ -734,10 +757,25 @@ pub fn format_timestamp_ms(ms: i64) -> String {
 
 /// Replace stray em dashes / en dashes and accidental single-asterisk emphasis
 /// (`*word*` -> `**word**`) as a deterministic safety net for small local models.
-fn sanitize_v3_punctuation_and_bold(line: &str) -> String {
-    let mut s = line.replace(" \u{2014} ", ", ").replace('\u{2014}', ", ");
-    // En dash between digits/words -> ASCII hyphen, otherwise comma
-    s = s.replace(" \u{2013} ", ", ").replace('\u{2013}', "-");
+fn sanitize_v3_punctuation_and_bold(line: &str) -> Cow<'_, str> {
+    let has_em = line.contains('\u{2014}');
+    let has_en = line.contains('\u{2013}');
+    let has_star = line.as_bytes().contains(&b'*');
+    if !has_em && !has_en && !has_star {
+        return Cow::Borrowed(line);
+    }
+
+    let mut s: Cow<'_, str> = Cow::Borrowed(line);
+    if has_em {
+        s = Cow::Owned(s.replace(" \u{2014} ", ", ").replace('\u{2014}', ", "));
+    }
+    if has_en {
+        // En dash between digits/words -> ASCII hyphen, otherwise comma
+        s = Cow::Owned(s.replace(" \u{2013} ", ", ").replace('\u{2013}', "-"));
+    }
+    if !has_star {
+        return s;
+    }
     // Fix single-asterisk emphasis `*phrase*` (not `**bold**` and not leading `* `) -> `**phrase**`
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 8);
@@ -773,7 +811,7 @@ fn sanitize_v3_punctuation_and_bold(line: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Canonical komma v3 system prompt — kept 1:1 identical with the v3 training dataset
@@ -960,11 +998,94 @@ fn build_prompt_parts(
 
 // ---------- Pure-Rust Verbatim Quote Grounding ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroundedQuote {
     pub speaker: String,
     pub timestamp: String,
     pub quote: String,
+}
+
+fn grounded_quote_from_segment(seg: &TranscriptSegment) -> GroundedQuote {
+    let speaker = match seg.channel {
+        SpeakerChannel::Mic => "Me".to_string(),
+        SpeakerChannel::Desktop => {
+            if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
+                "Unknown speaker".to_string()
+            } else {
+                seg.speaker_label.clone()
+            }
+        }
+    };
+    GroundedQuote {
+        speaker,
+        timestamp: format_timestamp_ms(seg.start_ms),
+        quote: seg.text.trim().to_string(),
+    }
+}
+
+/// Precomputed inverted token index over `&[TranscriptSegment]` so grounding many bullets
+/// against the same transcript tokenizes each segment once instead of once per bullet.
+pub struct SegmentTokenIndex<'a> {
+    segments: &'a [TranscriptSegment],
+    postings: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> SegmentTokenIndex<'a> {
+    pub fn new(segments: &'a [TranscriptSegment]) -> Self {
+        let mut postings: HashMap<String, Vec<usize>> = HashMap::new();
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            for tok in content_tokens(&seg.text) {
+                postings.entry(tok).or_default().push(seg_idx);
+            }
+        }
+        Self { segments, postings }
+    }
+
+    pub fn ground_bullet(&self, bullet: &str) -> Option<GroundedQuote> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let bullet_tokens = content_tokens(bullet);
+        if bullet_tokens.len() < 2 {
+            return None;
+        }
+
+        let mut candidate_scores = vec![(0usize, 0.0_f32); self.segments.len()];
+        let mut any_match = false;
+        for tok in &bullet_tokens {
+            if let Some(seg_indices) = self.postings.get(tok) {
+                any_match = true;
+                // Longer content words carry stronger specificity
+                let weight = 1.0 + (tok.len().min(10) as f32 * 0.12);
+                for &seg_idx in seg_indices {
+                    let entry = &mut candidate_scores[seg_idx];
+                    entry.0 += 1;
+                    entry.1 += weight;
+                }
+            }
+        }
+        if !any_match {
+            return None;
+        }
+
+        let bullet_token_count = bullet_tokens.len() as f32;
+        let mut best_score = 0.0_f32;
+        let mut best_idx: Option<usize> = None;
+
+        for (seg_idx, &(shared_count, shared_weight)) in candidate_scores.iter().enumerate() {
+            if shared_count == 0 {
+                continue;
+            }
+            let coverage = shared_count as f32 / bullet_token_count;
+            let score = shared_weight * (0.5 + coverage);
+            if (shared_count >= 2 || coverage >= 0.45) && score > best_score {
+                best_score = score;
+                best_idx = Some(seg_idx);
+            }
+        }
+
+        best_idx.map(|idx| grounded_quote_from_segment(&self.segments[idx]))
+    }
 }
 
 /// Pure-Rust BM25-inspired token-overlap matcher that links an enhanced note bullet
@@ -1006,23 +1127,7 @@ pub fn ground_bullet(bullet: &str, segments: &[TranscriptSegment]) -> Option<Gro
         }
     }
 
-    best_seg.map(|seg| {
-        let speaker = match seg.channel {
-            SpeakerChannel::Mic => "Me".to_string(),
-            SpeakerChannel::Desktop => {
-                if seg.speaker_label.trim().is_empty() || seg.speaker_label.trim() == "Others" {
-                    "Unknown speaker".to_string()
-                } else {
-                    seg.speaker_label.clone()
-                }
-            }
-        };
-        GroundedQuote {
-            speaker,
-            timestamp: format_timestamp_ms(seg.start_ms),
-            quote: seg.text.trim().to_string(),
-        }
-    })
+    best_seg.map(grounded_quote_from_segment)
 }
 
 fn content_tokens(text: &str) -> HashSet<String> {
@@ -1042,4 +1147,377 @@ fn content_tokens(text: &str) -> HashSet<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_segment(
+        id: i64,
+        channel: SpeakerChannel,
+        speaker_label: &str,
+        start_ms: i64,
+        text: &str,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            id,
+            meeting_id: 1,
+            channel,
+            speaker_id: None,
+            speaker_label: speaker_label.to_string(),
+            speaker_color: None,
+            start_ms,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn segment_token_index_handles_empty_and_stopword_bullets() {
+        let empty: Vec<TranscriptSegment> = Vec::new();
+        let empty_idx = SegmentTokenIndex::new(&empty);
+        assert_eq!(empty_idx.ground_bullet("quarterly roadmap review"), None);
+        assert_eq!(ground_bullet("quarterly roadmap review", &empty), None);
+
+        let segments = vec![
+            make_segment(1, SpeakerChannel::Mic, "", 1_000, ""),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Alice",
+                5_000,
+                "The quarterly roadmap includes mobile sync",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+
+        // Empty and stop-word-only bullets
+        for bullet in [
+            "",
+            "   ",
+            "the and for with from",
+            "a to in of",
+            "roadmap",              // only 1 content token
+            "the roadmap is going", // only 1 content token after stop-word filtering
+        ] {
+            assert_eq!(idx.ground_bullet(bullet), None, "bullet: {bullet:?}");
+            assert_eq!(
+                ground_bullet(bullet, &segments),
+                None,
+                "direct bullet: {bullet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_token_index_preserves_earliest_segment_tie_breaking() {
+        let segments = vec![
+            make_segment(
+                1,
+                SpeakerChannel::Desktop,
+                "Alice",
+                12_000,
+                "We should prioritize database migration timeline",
+            ),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Bob",
+                24_000,
+                "We should prioritize database migration timeline",
+            ),
+            make_segment(
+                3,
+                SpeakerChannel::Mic,
+                "",
+                36_000,
+                "We should prioritize database migration timeline",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+        let bullet = "Prioritize database migration timeline";
+
+        let indexed = idx.ground_bullet(bullet);
+        let direct = ground_bullet(bullet, &segments);
+        assert_eq!(indexed, direct);
+        let q = indexed.expect("should match earliest segment");
+        assert_eq!(q.speaker, "Alice");
+        assert_eq!(q.timestamp, "00:12");
+    }
+
+    #[test]
+    fn segment_token_index_matches_direct_scoring_and_thresholds() {
+        let segments = vec![
+            make_segment(
+                1,
+                SpeakerChannel::Desktop,
+                "Others",
+                65_000,
+                "Deploying latency telemetry dashboards across regions",
+            ),
+            make_segment(
+                2,
+                SpeakerChannel::Desktop,
+                "Dana",
+                125_000,
+                "Telemetry dashboards show latency spikes during cache refresh",
+            ),
+            make_segment(
+                3,
+                SpeakerChannel::Mic,
+                "",
+                185_000,
+                "Budget approval waits for finance signoff",
+            ),
+        ];
+        let idx = SegmentTokenIndex::new(&segments);
+
+        let bullets = [
+            "Telemetry dashboards reveal latency spikes on cache refresh",
+            "Finance budget",     // 2 tokens, 1 shared -> coverage 0.5 >= 0.45
+            "Finance alpha beta", // 3 tokens, 1 shared -> coverage 0.333 < 0.45 -> None
+            "Deploying regions",  // 2 shared tokens with seg 0 -> Desktop "Others" -> "Unknown speaker"
+            "Unrelated topic completely absent",
+        ];
+
+        for bullet in bullets {
+            assert_eq!(
+                idx.ground_bullet(bullet),
+                ground_bullet(bullet, &segments),
+                "mismatch for bullet: {bullet:?}"
+            );
+        }
+
+        let q = idx
+            .ground_bullet("Deploying regions")
+            .expect("should match segment 1");
+        assert_eq!(q.speaker, "Unknown speaker");
+        assert_eq!(q.timestamp, "01:05");
+        assert_eq!(idx.ground_bullet("Finance alpha beta"), None);
+    }
+
+    #[test]
+    fn segment_token_index_matches_direct_across_80_by_800_workload() {
+        let topics = [
+            "kubernetes", "deployment", "telemetry", "postgres", "migration", "latency",
+            "dashboard", "roadmap", "authentication", "onboarding", "billing", "invoice",
+            "encryption", "compliance", "regression", "benchmark", "throughput", "caching",
+            "replication", "failover", "incident", "postmortem", "diarization", "transcript",
+        ];
+        let segments: Vec<TranscriptSegment> = (0..800)
+            .map(|i| {
+                let w1 = topics[i % topics.len()];
+                let w2 = topics[(i * 7 + 3) % topics.len()];
+                let w3 = topics[(i * 13 + 5) % topics.len()];
+                make_segment(
+                    i as i64,
+                    if i % 3 == 0 {
+                        SpeakerChannel::Mic
+                    } else {
+                        SpeakerChannel::Desktop
+                    },
+                    if i % 5 == 0 { "Others" } else { "Speaker" },
+                    (i as i64) * 3_500,
+                    &format!(
+                        "Segment {i} discussing {w1} improvements and {w2} rollout with {w3} metrics for milestone{}",
+                        i % 90
+                    ),
+                )
+            })
+            .collect();
+
+        let idx = SegmentTokenIndex::new(&segments);
+        for b in 0..80 {
+            let seg_i = (b * 9 + 4) % 800;
+            let w1 = topics[seg_i % topics.len()];
+            let w2 = topics[(seg_i * 7 + 3) % topics.len()];
+            let w3 = topics[(seg_i * 13 + 5) % topics.len()];
+            let bullet = format!(
+                "Action item for {w1} and {w2} rollout tracking {w3} metrics on milestone{}",
+                seg_i % 90
+            );
+            assert_eq!(
+                idx.ground_bullet(&bullet),
+                ground_bullet(&bullet, &segments),
+                "mismatch on bullet {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesces_adjacent_tokens_and_preserves_control_event_order() {
+        let mut queue = VecDeque::new();
+        push_enhance_event(&mut queue, EnhanceEvent::Status("Loading…".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("Hello".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token(" ".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("world".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token(String::new()));
+        push_enhance_event(&mut queue, EnhanceEvent::Status("Writing…".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("!".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Token("?".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Finished("done".into()));
+        push_enhance_event(&mut queue, EnhanceEvent::Error("err".into()));
+
+        let events: Vec<_> = queue.into_iter().collect();
+        assert_eq!(events.len(), 6);
+        assert!(matches!(&events[0], EnhanceEvent::Status(s) if s == "Loading…"));
+        assert!(matches!(&events[1], EnhanceEvent::Token(t) if t == "Hello world"));
+        assert!(matches!(&events[2], EnhanceEvent::Status(s) if s == "Writing…"));
+        assert!(matches!(&events[3], EnhanceEvent::Token(t) if t == "!?"));
+        assert!(matches!(&events[4], EnhanceEvent::Finished(f) if f == "done"));
+        assert!(matches!(&events[5], EnhanceEvent::Error(e) if e == "err"));
+    }
+
+    #[test]
+    fn sanitize_and_normalize_preserve_dashes_bold_and_subheading_collapse() {
+        let plain = "- Plain bullet without dashes or stars.";
+        assert!(matches!(
+            sanitize_v3_punctuation_and_bold(plain),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(sanitize_v3_punctuation_and_bold(plain), plain);
+
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("Alpha \u{2014} beta\u{2014}gamma"),
+            "Alpha, beta, gamma"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("2025\u{2013}2026 \u{2013} Q1"),
+            "2025-2026, Q1"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("- *Lead in:* keep **existing** and *single*"),
+            "- **Lead in:** keep **existing** and **single**"
+        );
+        assert_eq!(
+            sanitize_v3_punctuation_and_bold("* Leading bullet stays intact"),
+            "* Leading bullet stays intact"
+        );
+
+        let raw = "\
+## Meeting Title
+## Wrapper Section
+### Only Subheading
+- First bullet \u{2014} with *emphasis* and 10\u{2013}20 range.
+  - Nested detail without special punctuation.
+
+## Second Section
+### Sub A
+- Detail A.
+### Sub B
+- Detail B.
+";
+        let normalized = normalize_enhanced_markdown(raw, "Meeting Title");
+        let expected = "\
+## Only Subheading
+- First bullet, with **emphasis** and 10-20 range.
+  - Nested detail without special punctuation.
+
+## Second Section
+### Sub A
+- Detail A.
+
+### Sub B
+- Detail B.";
+        assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn benchmark_streamed_note_coalescing_and_throttling() {
+        // Build a ~8 KB realistic multi-section enhanced note.
+        let mut full_raw = String::new();
+        for sec in 1..=12 {
+            full_raw.push_str(&format!("## Section {sec}: Project Review\n"));
+            for b in 1..=10 {
+                if b % 4 == 0 {
+                    full_raw.push_str(&format!(
+                        "- *Milestone {sec}.{b}:* Reviewed architecture \u{2014} latency target 10\u{2013}20 ms with owner sign-off.\n"
+                    ));
+                } else {
+                    full_raw.push_str(&format!(
+                        "- Captured concrete decision {sec}.{b} covering rollout milestones, metrics, and follow-up actions.\n"
+                    ));
+                }
+            }
+            full_raw.push('\n');
+        }
+        assert!(full_raw.len() > 6_000);
+
+        // Split into ~24-byte UTF-8 chunks to simulate per-token stdout streaming.
+        let mut chunks: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in full_raw.char_indices() {
+            let end = idx + ch.len_utf8();
+            if end - start >= 24 {
+                chunks.push(&full_raw[start..end]);
+                start = end;
+            }
+        }
+        if start < full_raw.len() {
+            chunks.push(&full_raw[start..]);
+        }
+        assert!(chunks.len() > 250);
+
+        // Baseline: uncoalesced, unthrottled (re-normalize on every single chunk).
+        let t0 = Instant::now();
+        let mut baseline_acc = String::new();
+        let mut baseline_parses = 0usize;
+        let mut baseline_last = String::new();
+        for chunk in &chunks {
+            baseline_acc.push_str(chunk);
+            baseline_last = normalize_enhanced_markdown(&baseline_acc, "Project Review");
+            baseline_parses += 1;
+        }
+        let baseline_elapsed = t0.elapsed();
+
+        // Optimized: coalesce 4 chunks per 32 ms UI poll tick and throttle preview reparses to 120 ms.
+        let t1 = Instant::now();
+        let mut opt_acc = String::new();
+        let mut opt_parses = 0usize;
+        let mut opt_last = String::new();
+        let mut sim_time_ms: u64 = 0;
+        let mut last_preview_ms: Option<u64> = None;
+        let mut dirty = false;
+        for batch in chunks.chunks(4) {
+            let mut queue = VecDeque::new();
+            for chunk in batch {
+                push_enhance_event(&mut queue, EnhanceEvent::Token((*chunk).to_string()));
+            }
+            assert_eq!(queue.len(), 1);
+            for ev in queue.drain(..) {
+                if let EnhanceEvent::Token(tok) = ev {
+                    opt_acc.push_str(&tok);
+                    dirty = true;
+                }
+            }
+            sim_time_ms += 32;
+            let due = last_preview_ms.is_none_or(|prev| sim_time_ms - prev >= 120);
+            if dirty && due {
+                opt_last = normalize_enhanced_markdown(&opt_acc, "Project Review");
+                opt_parses += 1;
+                dirty = false;
+                last_preview_ms = Some(sim_time_ms);
+            }
+        }
+        // Finalize (equivalent to EnhanceEvent::Finished).
+        let opt_final = normalize_enhanced_markdown(&opt_acc, "Project Review");
+        let opt_elapsed = t1.elapsed();
+
+        assert_eq!(opt_final, baseline_last);
+        assert!(!opt_last.is_empty());
+        assert!(
+            opt_parses * 10 < baseline_parses,
+            "expected >10x fewer preview parses (baseline={baseline_parses}, opt={opt_parses})"
+        );
+        eprintln!(
+            "streamed_note_benchmark: len={}B chunks={} | baseline: {} parses in {:?} | optimized: {} parses in {:?}",
+            full_raw.len(),
+            chunks.len(),
+            baseline_parses,
+            baseline_elapsed,
+            opt_parses,
+            opt_elapsed
+        );
+    }
 }

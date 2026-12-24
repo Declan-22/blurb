@@ -20,8 +20,7 @@ use crate::icons::{
 };
 use crate::models::{
     COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, DownloadProgress, KOMMA_BRIEF_1_7B_ID,
-    KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID, WESPEAKER_RESNET34_ID, files_for_model, is_model_downloaded,
-    open_models_folder,
+    KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID, WESPEAKER_RESNET34_ID, files_for_model,
 };
 use crate::persist::{FolderRecord, MeetingRecord, SpaceRecord, TabTarget};
 use crate::theme::{
@@ -171,11 +170,41 @@ pub enum CollectionKind<'a> {
     Folder(&'a FolderRecord, &'a str),
 }
 
+pub(crate) fn build_home_badge_maps(
+    t: &Theme,
+    home_folders: &[FolderRecord],
+    home_spaces: &[SpaceRecord],
+) -> (
+    HashMap<i64, (&'static [u8], u32)>,
+    HashMap<i64, (&'static [u8], u32)>,
+) {
+    let folder_badges = home_folders
+        .iter()
+        .map(|f| (f.id, (icon_by_name(&f.icon), t.tag_color(f.color).fg)))
+        .collect();
+    let space_badges = home_spaces
+        .iter()
+        .map(|s| (s.id, (icon_by_name(&s.icon), t.tag_color(s.color).fg)))
+        .collect();
+    (folder_badges, space_badges)
+}
+
+pub(crate) fn resolve_home_note_badge(
+    meeting: &MeetingRecord,
+    folder_badges: &HashMap<i64, (&'static [u8], u32)>,
+    space_badges: &HashMap<i64, (&'static [u8], u32)>,
+) -> Option<(&'static [u8], u32)> {
+    meeting
+        .folder_id
+        .and_then(|fid| folder_badges.get(&fid).copied())
+        .or_else(|| space_badges.get(&meeting.space_id).copied())
+}
+
 pub fn render_collection_page(
     t: &Theme,
     root: WeakEntity<RootView>,
     kind: CollectionKind<'_>,
-    meetings: &[MeetingRecord],
+    meetings: &[&MeetingRecord],
     scroll_handle: &ScrollHandle,
     icon_picker_progress: f32,
     fades: &HashMap<String, f32>,
@@ -183,7 +212,7 @@ pub fn render_collection_page(
     let t_copy = *t;
 
     let mut groups: Vec<(String, Vec<&MeetingRecord>)> = Vec::new();
-    for m in meetings {
+    for &m in meetings {
         let label = date_bucket_label(m.created_at);
         if let Some(last) = groups.last_mut().filter(|(l, _)| *l == label) {
             last.1.push(m);
@@ -205,6 +234,11 @@ pub fn render_collection_page(
             spaces, folders, ..
         } => (spaces, folders),
         _ => (&[], &[]),
+    };
+    let (folder_badges, space_badges) = if is_home {
+        build_home_badge_maps(&t_copy, home_folders, home_spaces)
+    } else {
+        (HashMap::new(), HashMap::new())
     };
     match kind {
         CollectionKind::Home {
@@ -632,16 +666,7 @@ pub fn render_collection_page(
                         0.0
                     };
                     let note_badge: Option<(&'static [u8], u32)> = if is_home {
-                        if let Some(fl) = m
-                            .folder_id
-                            .and_then(|fid| home_folders.iter().find(|f| f.id == fid))
-                        {
-                            Some((icon_by_name(&fl.icon), t_copy.tag_color(fl.color).fg))
-                        } else if let Some(sp) = home_spaces.iter().find(|s| s.id == m.space_id) {
-                            Some((icon_by_name(&sp.icon), t_copy.tag_color(sp.color).fg))
-                        } else {
-                            None
-                        }
+                        resolve_home_note_badge(m, &folder_badges, &space_badges)
                     } else {
                         None
                     };
@@ -1073,6 +1098,7 @@ pub fn render_models_page(
     selected_asr: &str,
     selected_llm: &str,
     download: Option<&DownloadProgress>,
+    model_readiness: &HashMap<String, bool>,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -1236,8 +1262,8 @@ pub fn render_models_page(
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             let _ = root_mf_c.update(cx, |r, cx| {
                                                 r.dismiss_toolbar_tooltip("models-folder-btn", cx);
+                                                r.open_models_folder(cx);
                                             });
-                                            open_models_folder();
                                             cx.stop_propagation();
                                         })
                                         .child(
@@ -1275,6 +1301,7 @@ pub fn render_models_page(
                     &asr_options,
                     selected_asr,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1287,6 +1314,7 @@ pub fn render_models_page(
                     &diarize_options,
                     WESPEAKER_RESNET34_ID,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1299,6 +1327,7 @@ pub fn render_models_page(
                     &llm_options,
                     selected_llm,
                     download,
+                    model_readiness,
                     fades,
                     tooltip_display,
                     tooltip_progress,
@@ -1335,6 +1364,7 @@ fn render_model_section(
     options: &[ModelRowSpec],
     selected_id: &str,
     download: Option<&DownloadProgress>,
+    model_readiness: &HashMap<String, bool>,
     fades: &HashMap<String, f32>,
     tooltip_display: Option<&str>,
     tooltip_progress: f32,
@@ -1374,7 +1404,7 @@ fn render_model_section(
                     let root_act_h = root.clone();
                     let root_act_c = root.clone();
                     let is_downloadable = !files_for_model(id_str).is_empty();
-                    let downloaded = is_model_downloaded(id_str);
+                    let downloaded = model_readiness.get(id_str).copied().unwrap_or(false);
                     let dl_state = download.filter(|d| d.model_id == id_str);
                     let is_downloading = dl_state.is_some_and(|d| !d.done);
                     let dl_error = dl_state.and_then(|d| d.error.as_deref());
@@ -1660,4 +1690,119 @@ fn render_model_section(
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_badge_maps_match_linear_folder_and_space_lookup() {
+        let t = Theme::light();
+        let spaces = vec![
+            SpaceRecord {
+                id: 1,
+                name: "Work".to_string(),
+                icon: "briefcase".to_string(),
+                color: 1,
+                description: String::new(),
+                default_template: String::new(),
+            },
+            SpaceRecord {
+                id: 2,
+                name: "Personal".to_string(),
+                icon: "home".to_string(),
+                color: 3,
+                description: String::new(),
+                default_template: String::new(),
+            },
+        ];
+        let folders = vec![FolderRecord {
+            id: 10,
+            space_id: 1,
+            name: "Design".to_string(),
+            icon: "folder".to_string(),
+            color: 5,
+            description: String::new(),
+            default_template: String::new(),
+        }];
+        let meetings = vec![
+            MeetingRecord {
+                id: 1,
+                space_id: 1,
+                folder_id: Some(10),
+                title: "In folder".to_string(),
+                created_at: 0,
+                participants: String::new(),
+                participant_count: 1,
+                raw_notes: String::new(),
+                enhanced_notes: String::new(),
+                template_id: String::new(),
+                restricted_speaker_ids: Vec::new(),
+                speaker_names: Vec::new(),
+                first_transcript_text: String::new(),
+            },
+            MeetingRecord {
+                id: 2,
+                space_id: 2,
+                folder_id: None,
+                title: "In space".to_string(),
+                created_at: 0,
+                participants: String::new(),
+                participant_count: 1,
+                raw_notes: String::new(),
+                enhanced_notes: String::new(),
+                template_id: String::new(),
+                restricted_speaker_ids: Vec::new(),
+                speaker_names: Vec::new(),
+                first_transcript_text: String::new(),
+            },
+            MeetingRecord {
+                id: 3,
+                space_id: 1,
+                folder_id: Some(999),
+                title: "Missing folder falls back to space".to_string(),
+                created_at: 0,
+                participants: String::new(),
+                participant_count: 1,
+                raw_notes: String::new(),
+                enhanced_notes: String::new(),
+                template_id: String::new(),
+                restricted_speaker_ids: Vec::new(),
+                speaker_names: Vec::new(),
+                first_transcript_text: String::new(),
+            },
+            MeetingRecord {
+                id: 4,
+                space_id: 999,
+                folder_id: None,
+                title: "Missing space".to_string(),
+                created_at: 0,
+                participants: String::new(),
+                participant_count: 1,
+                raw_notes: String::new(),
+                enhanced_notes: String::new(),
+                template_id: String::new(),
+                restricted_speaker_ids: Vec::new(),
+                speaker_names: Vec::new(),
+                first_transcript_text: String::new(),
+            },
+        ];
+
+        let (folder_badges, space_badges) = build_home_badge_maps(&t, &folders, &spaces);
+        for m in &meetings {
+            let expected = if let Some(fl) = m
+                .folder_id
+                .and_then(|fid| folders.iter().find(|f| f.id == fid))
+            {
+                Some((icon_by_name(&fl.icon), t.tag_color(fl.color).fg))
+            } else if let Some(sp) = spaces.iter().find(|s| s.id == m.space_id) {
+                Some((icon_by_name(&sp.icon), t.tag_color(sp.color).fg))
+            } else {
+                None
+            };
+            let actual = resolve_home_note_badge(m, &folder_badges, &space_badges);
+            assert_eq!(actual, expected, "badge mismatch for meeting {}", m.id);
+        }
+    }
 }

@@ -1474,7 +1474,7 @@ fn cap_clip_samples(samples: &[f32]) -> Vec<f32> {
 
 // ---------- Local WAV Voice Sample Storage & Background Playback ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerSampleFile {
     pub path: PathBuf,
     pub filename: String,

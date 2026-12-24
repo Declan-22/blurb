@@ -18,7 +18,7 @@ use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session};
 
 static ASR_BACKENDS_INIT: OnceLock<()> = OnceLock::new();
 
-use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
+use crate::audio::{AUDIO_CHANNEL_CAPACITY, AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::diarize::{
     DiarizerSync, MeetingDiarizer, SAMPLE_RATE as DIARIZE_SR, SpeakerEmbedder, SpeakerSegmenter,
 };
@@ -205,10 +205,12 @@ impl RecordingSession {
                 None
             };
 
-            let (tx, rx) = mpsc::channel::<AudioUtterance>();
+            let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
+            let partial_in_flight = Arc::new(AtomicBool::new(false));
             let capture = match AudioCaptureHandle::start_with_diarize(
                 tx,
                 levels_bg,
+                partial_in_flight.clone(),
                 input_device.as_deref(),
                 output_device.as_deref(),
                 diarizer_pair.is_some(),
@@ -275,8 +277,12 @@ impl RecordingSession {
                 match rx.recv_timeout(Duration::from_millis(80)) {
                     Ok(mut utt) => {
                         // If newer chunks are already queued, coalesce stale partials so live UI never lags
+                        let mut saw_partial = !utt.is_final;
                         let mut pending: Vec<AudioUtterance> = Vec::new();
                         while let Ok(next) = rx.try_recv() {
+                            if !next.is_final {
+                                saw_partial = true;
+                            }
                             if !utt.is_final && next.channel == utt.channel {
                                 utt = next;
                             } else {
@@ -306,6 +312,9 @@ impl RecordingSession {
                                     &push,
                                 );
                             }
+                        }
+                        if saw_partial {
+                            partial_in_flight.store(false, Ordering::Release);
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

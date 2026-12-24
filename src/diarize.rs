@@ -39,7 +39,7 @@ fn ort_env() -> Result<&'static Environment, String> {
         .ok_or_else(|| "ORT environment not initialized".to_string())
 }
 
-use crate::audio::{AudioCaptureHandle, AudioLevels, AudioUtterance};
+use crate::audio::{AUDIO_CHANNEL_CAPACITY, AudioCaptureHandle, AudioLevels, AudioUtterance};
 use crate::persist::{SpeakerChannel, SpeakerProfileRecord};
 use crate::theme::SPEAKER_ACCENT_COUNT;
 
@@ -1276,7 +1276,7 @@ impl VoiceEnrollSession {
         let processing_bg = processing.clone();
 
         std::thread::spawn(move || {
-            let (tx, rx) = mpsc::channel::<AudioUtterance>();
+            let (tx, rx) = mpsc::sync_channel::<AudioUtterance>(AUDIO_CHANNEL_CAPACITY);
             let capture = match AudioCaptureHandle::start(
                 tx,
                 levels_bg,

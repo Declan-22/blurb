@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorRef, ValueType};
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -61,6 +61,9 @@ const MAX_EMBED_SAMPLES: usize = SAMPLE_RATE * 3;
 const MAX_CLIP_SAMPLES: usize = SAMPLE_RATE * 4;
 /// PyAnnote Segmentation 3.0 native 10-second window @ 16 kHz.
 const SEG_WINDOW_SAMPLES: usize = SAMPLE_RATE * 10;
+/// Minimum clip length (1.0 s) worth running a fixed 10 s zero-padded segmentation window on.
+/// Shorter clips cannot meaningfully contain multi-speaker switches.
+const MIN_FIXED_SEG_SAMPLES: usize = SAMPLE_RATE;
 
 /// Cosine similarity threshold for matching a 2s+ utterance to an existing in-meeting cluster.
 /// Expressive/interview speech for the same speaker can dip to ~0.36; different speakers are typically < 0.25.
@@ -84,10 +87,27 @@ pub struct SegmentedTurn {
     pub is_overlap: bool,
 }
 
-/// On-demand PyAnnote Segmentation 3.0 runner (`ort` ONNX Runtime, `[1, 1, 160000]` -> `[1, 589, 7]`).
+/// Inspect input 0 of a loaded segmentation ONNX session to determine whether its time
+/// dimension (axis 2 of `[N, 1, T]`) is fixed (`Some(T)`) or dynamic (`None`).
+fn detect_fixed_input_samples(session: &Session) -> Option<usize> {
+    let input = session.inputs().first()?;
+    if let ValueType::Tensor { shape, .. } = input.dtype() {
+        if shape.len() == 3 && shape[2] > 0 {
+            return Some(shape[2] as usize);
+        }
+    }
+    None
+}
+
+/// On-demand PyAnnote Segmentation 3.0 runner (`ort` ONNX Runtime, `[1, 1, T]` -> `[1, F, 7]`).
 /// Detects exact zero-silence speaker switches (~17 ms frame resolution) and flags overlapping speech.
 pub struct SpeakerSegmenter {
     session: Session,
+    /// `None` when the ONNX graph accepts dynamic time dimensions (unpadded inference);
+    /// `Some(n)` when the graph requires a fixed-length input window of `n` samples.
+    fixed_input_samples: Option<usize>,
+    /// Preallocated reusable buffer used only when `fixed_input_samples` is `Some(_)`.
+    fixed_buf: Vec<f32>,
 }
 
 impl SpeakerSegmenter {
@@ -95,10 +115,10 @@ impl SpeakerSegmenter {
         let env = ort_env()?;
         let session = Session::builder(env)
             .map_err(|e| format!("Failed to create ORT session builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("Failed to set ORT opt level: {e}"))?
-            .with_memory_pattern(false)
-            .map_err(|e| format!("Failed to disable ORT memory pattern: {e}"))?
+            .with_memory_pattern(true)
+            .map_err(|e| format!("Failed to enable ORT memory pattern: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| format!("Failed to set ORT threads: {e}"))?
             .with_inter_threads(1)
@@ -106,7 +126,16 @@ impl SpeakerSegmenter {
             .commit_from_file(path)
             .map_err(|e| format!("Failed to load pyannote segmentation ONNX: {e}"))?;
 
-        Ok(Self { session })
+        let fixed_input_samples = detect_fixed_input_samples(&session);
+        let fixed_buf = fixed_input_samples
+            .map(|n| vec![0.0_f32; n])
+            .unwrap_or_default();
+
+        Ok(Self {
+            session,
+            fixed_input_samples,
+            fixed_buf,
+        })
     }
 
     /// Segment a 16 kHz mono desktop audio chunk into clean single-speaker turns & overlap spans.
@@ -120,24 +149,60 @@ impl SpeakerSegmenter {
             }];
         }
 
-        let used_len = len.min(SEG_WINDOW_SAMPLES);
-        let mut buf = vec![0.0_f32; SEG_WINDOW_SAMPLES];
-        buf[..used_len].copy_from_slice(&samples[..used_len]);
+        let (window_samples, used_len, outputs) = if let Some(fixed_len) = self.fixed_input_samples
+        {
+            if len < MIN_FIXED_SEG_SAMPLES {
+                return vec![SegmentedTurn {
+                    start_sample: 0,
+                    end_sample: len,
+                    is_overlap: false,
+                }];
+            }
+            let used_len = len.min(fixed_len);
+            if self.fixed_buf.len() != fixed_len {
+                self.fixed_buf.resize(fixed_len, 0.0);
+            }
+            self.fixed_buf[..used_len].copy_from_slice(&samples[..used_len]);
+            self.fixed_buf[used_len..].fill(0.0);
 
-        let Ok(input_tensor) = Tensor::from_array(([1usize, 1, SEG_WINDOW_SAMPLES], buf)) else {
-            return vec![SegmentedTurn {
-                start_sample: 0,
-                end_sample: len,
-                is_overlap: false,
-            }];
-        };
+            let Ok(input_tensor) =
+                TensorRef::from_array_view(([1usize, 1, fixed_len], self.fixed_buf.as_slice()))
+            else {
+                return vec![SegmentedTurn {
+                    start_sample: 0,
+                    end_sample: len,
+                    is_overlap: false,
+                }];
+            };
 
-        let Ok(outputs) = self.session.run(ort::inputs![input_tensor]) else {
-            return vec![SegmentedTurn {
-                start_sample: 0,
-                end_sample: len,
-                is_overlap: false,
-            }];
+            let Ok(outputs) = self.session.run(ort::inputs![input_tensor]) else {
+                return vec![SegmentedTurn {
+                    start_sample: 0,
+                    end_sample: len,
+                    is_overlap: false,
+                }];
+            };
+            (fixed_len, used_len, outputs)
+        } else {
+            let used_len = len.min(SEG_WINDOW_SAMPLES);
+            let Ok(input_tensor) =
+                TensorRef::from_array_view(([1usize, 1, used_len], &samples[..used_len]))
+            else {
+                return vec![SegmentedTurn {
+                    start_sample: 0,
+                    end_sample: len,
+                    is_overlap: false,
+                }];
+            };
+
+            let Ok(outputs) = self.session.run(ort::inputs![input_tensor]) else {
+                return vec![SegmentedTurn {
+                    start_sample: 0,
+                    end_sample: len,
+                    is_overlap: false,
+                }];
+            };
+            (used_len, used_len, outputs)
         };
 
         let Ok((shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
@@ -148,7 +213,7 @@ impl SpeakerSegmenter {
             }];
         };
 
-        if shape.len() != 3 || shape[2] < 7 {
+        if shape.len() != 3 || shape[1] <= 0 || shape[2] < 7 {
             return vec![SegmentedTurn {
                 start_sample: 0,
                 end_sample: len,
@@ -157,8 +222,11 @@ impl SpeakerSegmenter {
         }
         let total_frames = shape[1] as usize;
         let num_classes = shape[2] as usize;
-        let active_frames = ((used_len as f64 * total_frames as f64) / SEG_WINDOW_SAMPLES as f64)
-            .ceil() as usize;
+        let active_frames = if window_samples == used_len {
+            total_frames
+        } else {
+            ((used_len as f64 * total_frames as f64) / window_samples as f64).ceil() as usize
+        };
         let active_frames = active_frames.clamp(1, total_frames);
 
         // Powerset classes: 0 = silence, 1..=3 = single speaker, 4..=6 = 2-speaker overlap.
@@ -249,7 +317,7 @@ impl SpeakerSegmenter {
 
         // Convert frame spans to sample spans with a 60 ms margin so Parakeet never clips consonants.
         let pad = (SAMPLE_RATE * 60) / 1000;
-        let samples_per_frame = SEG_WINDOW_SAMPLES as f64 / total_frames as f64;
+        let samples_per_frame = window_samples as f64 / total_frames as f64;
         merged
             .into_iter()
             .map(|(fs, fe, st)| {
@@ -279,10 +347,10 @@ impl SpeakerEmbedder {
         let env = ort_env()?;
         let session = Session::builder(env)
             .map_err(|e| format!("Failed to create ORT session builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| format!("Failed to set ORT opt level: {e}"))?
-            .with_memory_pattern(false)
-            .map_err(|e| format!("Failed to disable ORT memory pattern: {e}"))?
+            .with_memory_pattern(true)
+            .map_err(|e| format!("Failed to enable ORT memory pattern: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| format!("Failed to set ORT threads: {e}"))?
             .with_inter_threads(1)
@@ -1727,5 +1795,358 @@ impl SamplePlayer {
 impl Drop for SamplePlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal protobuf wire-format helpers to build valid synthetic ONNX graphs in tests
+    // without external dependencies.
+    fn pb_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_tag(buf: &mut Vec<u8>, field: u32, wire: u32) {
+        pb_varint(buf, ((field << 3) | wire) as u64);
+    }
+
+    fn pb_int64(buf: &mut Vec<u8>, field: u32, v: i64) {
+        pb_tag(buf, field, 0);
+        pb_varint(buf, v as u64);
+    }
+
+    fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_tag(buf, field, 2);
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn pb_str(buf: &mut Vec<u8>, field: u32, s: &str) {
+        pb_bytes(buf, field, s.as_bytes());
+    }
+
+    fn pb_dim(dim: Option<i64>, sym: Option<&str>) -> Vec<u8> {
+        let mut d = Vec::new();
+        if let Some(v) = dim {
+            pb_int64(&mut d, 1, v);
+        } else if let Some(s) = sym {
+            pb_str(&mut d, 2, s);
+        }
+        d
+    }
+
+    fn pb_value_info(name: &str, dims: &[Option<i64>]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for (idx, &d) in dims.iter().enumerate() {
+            let dim_msg = match d {
+                Some(v) => pb_dim(Some(v), None),
+                None => pb_dim(None, Some(if idx == 0 { "N" } else { "T" })),
+            };
+            pb_bytes(&mut shape, 1, &dim_msg);
+        }
+        let mut tensor_type = Vec::new();
+        pb_int64(&mut tensor_type, 1, 1); // FLOAT
+        pb_bytes(&mut tensor_type, 2, &shape);
+
+        let mut type_proto = Vec::new();
+        pb_bytes(&mut type_proto, 1, &tensor_type);
+
+        let mut vi = Vec::new();
+        pb_str(&mut vi, 1, name);
+        pb_bytes(&mut vi, 2, &type_proto);
+        vi
+    }
+
+    fn pb_float_tensor(name: &str, dims: &[i64], values: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_int64(&mut t, 1, d);
+        }
+        pb_int64(&mut t, 2, 1); // FLOAT
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        pb_bytes(&mut t, 9, &raw);
+        pb_str(&mut t, 8, name);
+        t
+    }
+
+    fn pb_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        pb_int64(&mut a, 20, 7); // INTS
+        for &v in vals {
+            pb_int64(&mut a, 8, v); // AttributeProto.ints = field 8
+        }
+        a
+    }
+
+    /// Build a minimal valid ONNX segmentation model:
+    /// Input `x`: `[1, 1, fixed_t]` (or `[1, 1, T]` if `fixed_t` is `None`)
+    /// Output `y`: `[1, F, 7]` via Conv1d(stride=270, 7 channels) + Transpose(0, 2, 1).
+    fn build_synthetic_seg_onnx(fixed_t: Option<i64>) -> Vec<u8> {
+        let mut conv = Vec::new();
+        pb_str(&mut conv, 1, "x");
+        pb_str(&mut conv, 1, "W");
+        pb_str(&mut conv, 1, "B");
+        pb_str(&mut conv, 2, "c");
+        pb_str(&mut conv, 4, "Conv");
+        pb_bytes(&mut conv, 5, &pb_attr_ints("strides", &[270]));
+
+        let mut tr = Vec::new();
+        pb_str(&mut tr, 1, "c");
+        pb_str(&mut tr, 2, "y");
+        pb_str(&mut tr, 4, "Transpose");
+        pb_bytes(&mut tr, 5, &pb_attr_ints("perm", &[0, 2, 1]));
+
+        let w = pb_float_tensor("W", &[7, 1, 1], &[0.0; 7]);
+        let b = pb_float_tensor("B", &[7], &[0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        let input_vi = pb_value_info("x", &[Some(1), Some(1), fixed_t]);
+        let output_vi = pb_value_info("y", &[Some(1), None, Some(7)]);
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &conv);
+        pb_bytes(&mut graph, 1, &tr);
+        pb_str(&mut graph, 2, "synthetic_seg");
+        pb_bytes(&mut graph, 5, &w);
+        pb_bytes(&mut graph, 5, &b);
+        pb_bytes(&mut graph, 11, &input_vi);
+        pb_bytes(&mut graph, 12, &output_vi);
+
+        let mut opset = Vec::new();
+        pb_str(&mut opset, 1, "");
+        pb_int64(&mut opset, 2, 13);
+
+        let mut model = Vec::new();
+        pb_int64(&mut model, 1, 7); // ir_version
+        pb_bytes(&mut model, 8, &opset);
+        pb_bytes(&mut model, 7, &graph);
+        model
+    }
+
+    #[test]
+    fn speaker_segmenter_uses_unpadded_dynamic_shape_when_supported() {
+        let tmp = std::env::temp_dir().join("komma_test_dynamic_seg.onnx");
+        std::fs::write(&tmp, build_synthetic_seg_onnx(None)).unwrap();
+
+        let mut seg = SpeakerSegmenter::load(&tmp).expect("load dynamic synthetic ONNX");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(seg.fixed_input_samples, None);
+        assert!(
+            seg.fixed_buf.is_empty(),
+            "dynamic model must not allocate a 10 s zero-padded buffer"
+        );
+
+        let clip_3s = vec![0.1_f32; SAMPLE_RATE * 3];
+        let turns = seg.segment(&clip_3s);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].start_sample, 0);
+        assert_eq!(turns[0].end_sample, clip_3s.len());
+        assert!(!turns[0].is_overlap);
+    }
+
+    #[test]
+    fn speaker_segmenter_reuses_fixed_buffer_and_bypasses_short_clips_when_fixed() {
+        let tmp = std::env::temp_dir().join("komma_test_fixed_seg.onnx");
+        std::fs::write(&tmp, build_synthetic_seg_onnx(Some(SEG_WINDOW_SAMPLES as i64))).unwrap();
+
+        let mut seg = SpeakerSegmenter::load(&tmp).expect("load fixed synthetic ONNX");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(seg.fixed_input_samples, Some(SEG_WINDOW_SAMPLES));
+        assert_eq!(seg.fixed_buf.len(), SEG_WINDOW_SAMPLES);
+        let buf_ptr_before = seg.fixed_buf.as_ptr();
+
+        // Short clip (< 1.0 s) is bypassed cleanly in fixed-window mode.
+        let short_clip = vec![0.1_f32; 12_000];
+        let short_turns = seg.segment(&short_clip);
+        assert_eq!(short_turns.len(), 1);
+        assert_eq!(short_turns[0].start_sample, 0);
+        assert_eq!(short_turns[0].end_sample, short_clip.len());
+
+        // 3 s clip runs through the fixed model reusing the same preallocated buffer.
+        let clip_3s = vec![0.1_f32; SAMPLE_RATE * 3];
+        let turns = seg.segment(&clip_3s);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(seg.fixed_buf.as_ptr(), buf_ptr_before);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_rss_mb() -> Option<f64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024.0);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn benchmark_and_verify_real_onnx_models_if_present() {
+        let seg_path = Path::new("/tmp/komma-bench-models/pyannote_segmentation_3_0.onnx");
+        let emb_path = Path::new("/tmp/komma-bench-models/voxceleb_resnet34_LM.onnx");
+        if !seg_path.exists() || !emb_path.exists() {
+            eprintln!("[bench] skipping real ONNX benchmark (models not present in /tmp/komma-bench-models)");
+            return;
+        }
+
+        // Generate synthetic speech-like clips (1 s, 3 s, 6 s) with formant harmonics.
+        let make_clip = |secs: usize| -> Vec<f32> {
+            let n = SAMPLE_RATE * secs;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE as f32;
+                    let env = 0.5 + 0.5 * (2.0 * PI * 3.0 * t).sin();
+                    env * (0.20 * (2.0 * PI * 180.0 * t).sin()
+                        + 0.12 * (2.0 * PI * 540.0 * t).sin()
+                        + 0.08 * (2.0 * PI * 1200.0 * t).sin())
+                })
+                .collect()
+        };
+
+        let clips = [(1, make_clip(1)), (3, make_clip(3)), (6, make_clip(6))];
+
+        // --- Baseline sessions (Level1, memory_pattern=false, 10 s zero-padded segmentation) ---
+        let env = ort_env().unwrap();
+        let base_seg_sess = Session::builder(env)
+            .unwrap()
+            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .unwrap()
+            .with_memory_pattern(false)
+            .unwrap()
+            .with_intra_threads(2)
+            .unwrap()
+            .with_inter_threads(1)
+            .unwrap()
+            .commit_from_file(seg_path)
+            .unwrap();
+        let mut base_seg = SpeakerSegmenter {
+            session: base_seg_sess,
+            fixed_input_samples: Some(SEG_WINDOW_SAMPLES),
+            fixed_buf: vec![0.0_f32; SEG_WINDOW_SAMPLES],
+        };
+
+        let base_emb_sess = Session::builder(env)
+            .unwrap()
+            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .unwrap()
+            .with_memory_pattern(false)
+            .unwrap()
+            .with_intra_threads(2)
+            .unwrap()
+            .with_inter_threads(1)
+            .unwrap()
+            .commit_from_file(emb_path)
+            .unwrap();
+        let mut base_emb = SpeakerEmbedder {
+            session: base_emb_sess,
+            mel_bank: build_kaldi_mel_filterbank(SAMPLE_RATE as f32, FFT_SIZE, NUM_MELS, 20.0, 7600.0),
+            hamming: (0..FRAME_LEN)
+                .map(|n| 0.54 - 0.46 * (2.0 * PI * n as f32 / (FRAME_LEN - 1) as f32).cos())
+                .collect(),
+        };
+
+        // --- Tuned sessions (Level3, memory_pattern=true, unpadded dynamic segmentation) ---
+        let mut tuned_seg = SpeakerSegmenter::load(seg_path).unwrap();
+        assert_eq!(
+            tuned_seg.fixed_input_samples, None,
+            "pyannote_segmentation_3_0.onnx should be detected as dynamic"
+        );
+        let mut tuned_emb = SpeakerEmbedder::load(emb_path).unwrap();
+
+        // Warmup
+        let _ = tuned_seg.segment(&clips[1].1);
+        let _ = tuned_emb.extract_embedding(&clips[1].1);
+        let _ = base_emb.extract_embedding(&clips[1].1);
+
+        let iters = 5;
+        for (secs, clip) in &clips {
+            // Baseline segmentation (10 s padded, Level1, mem_pattern=false)
+            let t0 = Instant::now();
+            let mut base_turns = Vec::new();
+            for _ in 0..iters {
+                base_turns = base_seg.segment(clip);
+            }
+            let base_seg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // Tuned segmentation (unpadded dynamic, Level3, mem_pattern=true)
+            let t1 = Instant::now();
+            let mut tuned_turns = Vec::new();
+            for _ in 0..iters {
+                tuned_turns = tuned_seg.segment(clip);
+            }
+            let tuned_seg_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // Baseline embedding (Level1, mem_pattern=false)
+            let t2 = Instant::now();
+            let mut base_vec = Vec::new();
+            for _ in 0..iters {
+                base_vec = base_emb.extract_embedding(clip).unwrap();
+            }
+            let base_emb_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // Tuned embedding (Level3, mem_pattern=true)
+            let t3 = Instant::now();
+            let mut tuned_vec = Vec::new();
+            for _ in 0..iters {
+                tuned_vec = tuned_emb.extract_embedding(clip).unwrap();
+            }
+            let tuned_emb_ms = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let cos = cosine_similarity(&base_vec, &tuned_vec);
+            eprintln!(
+                "[bench] {secs}s clip | seg: {base_seg_ms:.1} ms -> {tuned_seg_ms:.1} ms (base_turns={:?}, tuned_turns={:?}) | emb: {base_emb_ms:.1} ms -> {tuned_emb_ms:.1} ms (cos={cos:.6})",
+                base_turns, tuned_turns
+            );
+
+            assert_eq!(
+                base_turns.len(),
+                tuned_turns.len(),
+                "turn count mismatch on {secs}s clip"
+            );
+            for (bt, tt) in base_turns.iter().zip(tuned_turns.iter()) {
+                assert_eq!(bt.start_sample, tt.start_sample, "turn start mismatch on {secs}s clip");
+                assert_eq!(bt.end_sample, tt.end_sample, "turn end mismatch on {secs}s clip");
+                assert_eq!(bt.is_overlap, tt.is_overlap, "turn overlap mismatch on {secs}s clip");
+            }
+            assert!(
+                cos > 0.9999,
+                "tuned embedding diverged from baseline on {secs}s clip: cos={cos}"
+            );
+            assert!(
+                tuned_seg_ms < base_seg_ms,
+                "expected tuned segmentation ({tuned_seg_ms:.1} ms) to beat baseline ({base_seg_ms:.1} ms) on {secs}s clip"
+            );
+            assert!(
+                tuned_emb_ms < base_emb_ms,
+                "expected tuned embedding ({tuned_emb_ms:.1} ms) to beat baseline ({base_emb_ms:.1} ms) on {secs}s clip"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(rss_mb) = current_rss_mb() {
+            eprintln!("[bench] process VmRSS with both ONNX sessions loaded: {rss_mb:.1} MB");
+            assert!(
+                rss_mb < 250.0,
+                "process RSS ({rss_mb:.1} MB) exceeded 250 MB budget"
+            );
+        }
     }
 }

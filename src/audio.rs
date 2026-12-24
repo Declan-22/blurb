@@ -273,10 +273,12 @@ impl ChannelProcessor {
                 && self.active_buf.len() >= MIN_UTTERANCE_SAMPLES
             {
                 self.samples_since_partial = 0;
+                let partial_samples =
+                    crate::transcribe::bounded_partial_slice(&self.active_buf).to_vec();
                 let _ = self.tx.send(AudioUtterance {
                     channel: self.channel,
                     start_ms: self.utterance_start_ms,
-                    samples: self.active_buf.clone(),
+                    samples: partial_samples,
                     is_final: false,
                 });
             }
@@ -567,4 +569,80 @@ fn build_stream(
         ),
     };
     res.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+    use std::sync::mpsc;
+
+    #[test]
+    fn channel_processor_bounds_partials_linearly_and_preserves_full_16s_final() {
+        let (tx, rx) = mpsc::channel();
+        let levels = Arc::new(AudioLevels::default());
+        let mut proc = ChannelProcessor::new(
+            SpeakerChannel::Mic,
+            TARGET_SAMPLE_RATE,
+            1,
+            Instant::now(),
+            HANGOVER_SAMPLES,
+            MAX_UTTERANCE_SAMPLES,
+            tx,
+            levels,
+        );
+
+        // Feed 16 seconds of voiced 440 Hz tone in 100 ms chunks (1600 samples each).
+        let chunk_len = 1_600usize;
+        let total_samples = MAX_UTTERANCE_SAMPLES;
+        let mut t = 0usize;
+        while t < total_samples {
+            let chunk: Vec<f32> = (0..chunk_len)
+                .map(|i| 0.25 * (2.0 * PI * 440.0 * ((t + i) as f32) / 16_000.0).sin())
+                .collect();
+            proc.push_interleaved_f32(&chunk);
+            t += chunk_len;
+        }
+
+        let mut partials = Vec::new();
+        let mut finals = Vec::new();
+        while let Ok(utt) = rx.try_recv() {
+            if utt.is_final {
+                finals.push(utt);
+            } else {
+                partials.push(utt);
+            }
+        }
+
+        assert!(
+            partials.len() >= 6,
+            "expected multiple partial snapshots over 16 s, got {}",
+            partials.len()
+        );
+        let cumulative_partial_samples: usize = partials.iter().map(|p| p.samples.len()).sum();
+        for p in &partials {
+            assert!(
+                p.samples.len() <= crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES,
+                "partial length {} exceeded MAX_PARTIAL_WINDOW_SAMPLES ({})",
+                p.samples.len(),
+                crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES
+            );
+        }
+        assert!(
+            cumulative_partial_samples
+                <= partials.len() * crate::transcribe::MAX_PARTIAL_WINDOW_SAMPLES
+        );
+        // Quadratic baseline over 16 s is ~985,600 samples; bounded linear partials stay < 450,000.
+        assert!(
+            cumulative_partial_samples < 500_000,
+            "cumulative partial samples ({cumulative_partial_samples}) should not grow quadratically"
+        );
+
+        assert_eq!(finals.len(), 1, "expected exactly one 16 s finalized utterance");
+        assert_eq!(
+            finals[0].samples.len(),
+            MAX_UTTERANCE_SAMPLES,
+            "finalized utterance must preserve the complete 16 s audio"
+        );
+    }
 }

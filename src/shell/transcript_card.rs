@@ -80,6 +80,8 @@ pub fn render_transcript_rail(
     scrollbar_dragging: bool,
     audio_settings_open: bool,
     model_picker_open: bool,
+    audio_focused_idx: Option<usize>,
+    model_focused_idx: Option<usize>,
     popover_progress: f32,
     selected_asr: &str,
     model_readiness: &HashMap<String, bool>,
@@ -938,6 +940,7 @@ pub fn render_transcript_rail(
                                                             audio_outputs,
                                                             selected_input,
                                                             selected_output,
+                                                            audio_focused_idx,
                                                         ))
                                                     }),
                                             )
@@ -1053,6 +1056,7 @@ pub fn render_transcript_rail(
                                                             popover_progress,
                                                             selected_asr,
                                                             model_readiness,
+                                                            model_focused_idx,
                                                         ))
                                                     }),
                                             )
@@ -1156,6 +1160,7 @@ pub fn render_live_waveform(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_audio_settings_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
@@ -1164,9 +1169,11 @@ fn render_audio_settings_popover(
     outputs: &[String],
     selected_input: Option<&str>,
     selected_output: Option<&str>,
+    focused_index: Option<usize>,
 ) -> AnyElement {
     let t_copy = *t;
     let opacity = progress.clamp(0.0, 1.0);
+    let out_base = 1 + inputs.len();
 
     let mut panel = div()
         .id("audio-settings-popover")
@@ -1204,6 +1211,7 @@ fn render_audio_settings_popover(
             "audio-in-default",
             "System Default",
             selected_input.is_none(),
+            focused_index == Some(0),
             &t_copy,
             {
                 let root = root.clone();
@@ -1220,6 +1228,7 @@ fn render_audio_settings_popover(
                 &format!("audio-in-{i}"),
                 name,
                 is_sel,
+                focused_index == Some(1 + i),
                 &t_copy,
                 move |cx| {
                     let _ = root.update(cx, |r, cx| {
@@ -1244,6 +1253,7 @@ fn render_audio_settings_popover(
             "audio-out-default",
             "System Default",
             selected_output.is_none(),
+            focused_index == Some(out_base),
             &t_copy,
             {
                 let root = root.clone();
@@ -1260,6 +1270,7 @@ fn render_audio_settings_popover(
                 &format!("audio-out-{i}"),
                 name,
                 is_sel,
+                focused_index == Some(out_base + 1 + i),
                 &t_copy,
                 move |cx| {
                     let _ = root.update(cx, |r, cx| {
@@ -1290,6 +1301,7 @@ fn render_model_picker_popover(
     progress: f32,
     selected_asr: &str,
     model_readiness: &HashMap<String, bool>,
+    focused_index: Option<usize>,
 ) -> AnyElement {
     let t_copy = *t;
     let opacity = progress.clamp(0.0, 1.0);
@@ -1364,9 +1376,10 @@ fn render_model_picker_popover(
                 .text_color(rgba(t.text_muted))
                 .child("Transcription Model"),
         )
-        .children(options.iter().map(|(id, label, badge)| {
+        .children(options.iter().enumerate().map(|(idx, (id, label, badge))| {
             let id_str = *id;
             let is_sel = selected_asr == id_str;
+            let is_focused = focused_index == Some(idx);
             let root = root.clone();
             div()
                 .id(format!("tr-model-opt-{id_str}"))
@@ -1375,7 +1388,13 @@ fn render_model_picker_popover(
                 .rounded(rem(8.))
                 .cursor_pointer()
                 .when(is_sel, |el| el.bg(rgba(t_copy.popup_item_active())))
-                .when(!is_sel, |el| {
+                .when(!is_sel && is_focused, |el| {
+                    el.bg(rgba(t_copy.popup_item_hover()))
+                })
+                .when(is_focused, |el| {
+                    el.border_1().border_color(rgba(t_copy.accent))
+                })
+                .when(!is_sel && !is_focused, |el| {
                     el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
                 })
                 .flex()
@@ -1438,6 +1457,11 @@ fn render_model_picker_popover(
                 .px(rem(6.))
                 .rounded(rem(8.))
                 .cursor_pointer()
+                .when(focused_index == Some(options.len()), |el| {
+                    el.bg(rgba(t.bg_hover))
+                        .border_1()
+                        .border_color(rgba(t.accent))
+                })
                 .hover(|s| s.bg(rgba(t.bg_hover)))
                 .flex()
                 .items_center()
@@ -1465,6 +1489,7 @@ fn render_device_row(
     id: &str,
     label: &str,
     selected: bool,
+    focused: bool,
     t: &Theme,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> AnyElement {
@@ -1476,7 +1501,13 @@ fn render_device_row(
         .rounded(rem(8.))
         .cursor_pointer()
         .when(selected, |el| el.bg(rgba(t_copy.popup_item_active())))
-        .when(!selected, |el| {
+        .when(!selected && focused, |el| {
+            el.bg(rgba(t_copy.popup_item_hover()))
+        })
+        .when(focused, |el| {
+            el.border_1().border_color(rgba(t_copy.accent))
+        })
+        .when(!selected && !focused, |el| {
             el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
         })
         .flex()
@@ -1526,10 +1557,13 @@ pub fn render_recording_settings_modal(
     selected_output: Option<&str>,
     selected_asr: &str,
     model_readiness: &HashMap<String, bool>,
+    focused_index: Option<usize>,
     progress: f32,
 ) -> AnyElement {
     let t_copy = *t;
     let p = progress.clamp(0.0, 1.0);
+    let out_base = 1 + inputs.len();
+    let model_base = out_base + 1 + outputs.len();
     let parakeet_ready = model_readiness.get(PARAKEET_V3_ID).copied().unwrap_or(false);
     let cohere_q8_ready = model_readiness
         .get(COHERE_NANO_Q8_ID)
@@ -1597,6 +1631,7 @@ pub fn render_recording_settings_modal(
             "rec-in-default",
             "System Default",
             selected_input.is_none(),
+            focused_index == Some(0),
             t,
             {
                 let root = root.clone();
@@ -1609,11 +1644,18 @@ pub fn render_recording_settings_modal(
             let name_owned = name.clone();
             let sel = selected_input == Some(name.as_str());
             let root = root.clone();
-            render_device_row(&format!("rec-in-{i}"), name, sel, &t_copy, move |cx| {
-                let _ = root.update(cx, |r, cx| {
-                    r.set_input_device(Some(name_owned.clone()), cx);
-                });
-            })
+            render_device_row(
+                &format!("rec-in-{i}"),
+                name,
+                sel,
+                focused_index == Some(1 + i),
+                &t_copy,
+                move |cx| {
+                    let _ = root.update(cx, |r, cx| {
+                        r.set_input_device(Some(name_owned.clone()), cx);
+                    });
+                },
+            )
         }))
         .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         // Section 2: Desktop Audio
@@ -1632,6 +1674,7 @@ pub fn render_recording_settings_modal(
             "rec-out-default",
             "System Default",
             selected_output.is_none(),
+            focused_index == Some(out_base),
             t,
             {
                 let root = root.clone();
@@ -1644,11 +1687,18 @@ pub fn render_recording_settings_modal(
             let name_owned = name.clone();
             let sel = selected_output == Some(name.as_str());
             let root = root.clone();
-            render_device_row(&format!("rec-out-{i}"), name, sel, &t_copy, move |cx| {
-                let _ = root.update(cx, |r, cx| {
-                    r.set_output_device(Some(name_owned.clone()), cx);
-                });
-            })
+            render_device_row(
+                &format!("rec-out-{i}"),
+                name,
+                sel,
+                focused_index == Some(out_base + 1 + i),
+                &t_copy,
+                move |cx| {
+                    let _ = root.update(cx, |r, cx| {
+                        r.set_output_device(Some(name_owned.clone()), cx);
+                    });
+                },
+            )
         }))
         .child(super::render_dashed_divider(t.border_color, 4.0, 4.0))
         // Section 3: Models
@@ -1663,9 +1713,10 @@ pub fn render_recording_settings_modal(
                 .text_color(rgba(t.text_muted))
                 .child("Models"),
         )
-        .children(models.iter().map(|(id, label, badge)| {
+        .children(models.iter().enumerate().map(|(mi, (id, label, badge))| {
             let id_str = *id;
             let is_sel = selected_asr == id_str;
+            let is_focused = focused_index == Some(model_base + mi);
             let root = root.clone();
             div()
                 .id(format!("rec-model-opt-{id_str}"))
@@ -1674,7 +1725,13 @@ pub fn render_recording_settings_modal(
                 .rounded(rem(8.))
                 .cursor_pointer()
                 .when(is_sel, |el| el.bg(rgba(t_copy.popup_item_active())))
-                .when(!is_sel, |el| {
+                .when(!is_sel && is_focused, |el| {
+                    el.bg(rgba(t_copy.popup_item_hover()))
+                })
+                .when(is_focused, |el| {
+                    el.border_1().border_color(rgba(t_copy.accent))
+                })
+                .when(!is_sel && !is_focused, |el| {
                     el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
                 })
                 .flex()

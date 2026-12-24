@@ -8,6 +8,7 @@ pub mod math_render;
 pub mod menu;
 pub mod modals;
 pub mod note_editor;
+pub mod overlay_manager;
 pub mod pages;
 pub mod root;
 pub mod settings_modal;

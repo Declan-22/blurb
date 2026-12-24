@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Datelike, Local};
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, MouseMoveEvent, Point, Render, ScrollHandle, Window, canvas, deferred, div, fill,
@@ -23,10 +23,16 @@ use super::chrome::{TOP_BAR_CONTROL_CLUSTER_WIDTH, TopBar};
 use super::context_menu::{ContextMenuEntry, ContextMenuItem, render_context_menu};
 use super::dropdown::{AppMenu, ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::event_popover::render_event_popover;
+use super::menu::{MenuItem, default_menus};
 use super::modals::{
     CreateModalField, CreateModalKind, CreateModalState, DeleteConfirmModalState, DeleteTarget,
     SpeakerMergeModalState, SpeakerMergeScope, SpeakerMergeTarget, render_create_modal,
     render_delete_confirm_modal, render_speaker_merge_modal,
+};
+use super::overlay_manager::{
+    CreateModalControl, DELETE_MODAL_RING, DeleteModalControl, EventPopoverControl, OverlayEntry,
+    OverlayKind, OverlayManager, SettingsModalControl, SpeakerMergeControl,
+    create_modal_focus_ring, event_popover_focus_ring, settings_modal_focus_ring,
 };
 use super::note_editor::{
     ENHANCE_BANNER_EXIT_TOTAL_SECS, NoteDoc, SlashCommand, SlashMenuState, SpeakerPickerState,
@@ -59,12 +65,12 @@ use crate::events::{
     update_note_markdown_block,
 };
 use crate::icons::{
-    ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY, ICON_REGENERATE,
-    ICON_STOP, ICON_TRANSCRIPT, icon_by_name,
+    FILLED_ICONS, ICON_CHEVRON_DOWN, ICON_ENHANCE_STOP, ICON_FOLDER, ICON_LINES, ICON_PLAY,
+    ICON_REGENERATE, ICON_STOP, ICON_TRANSCRIPT, SPEAKER_ICONS, icon_by_name,
 };
 use crate::models::{
-    self, DownloadProgress, KOMMA_BRIEF_1_7B_ID, KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID,
-    WESPEAKER_RESNET34_ID,
+    self, COHERE_NANO_Q4_ID, COHERE_NANO_Q8_ID, DownloadProgress, KOMMA_BRIEF_1_7B_ID,
+    KOMMA_JOT_0_6B_ID, PARAKEET_V3_ID, WESPEAKER_RESNET34_ID,
 };
 use crate::persist::{
     DictionaryEntry, FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel,
@@ -292,6 +298,9 @@ pub struct RootView {
     tab_slide_animating: bool,
     pub tab_widths: Rc<RefCell<HashMap<i64, f32>>>,
     pub tab_viewport_width: Rc<Cell<f32>>,
+
+    // Unified overlay stack & focus-trap manager
+    pub overlays: OverlayManager,
 
     // Peeklet-identical AppMenu (`dropdown.rs`) & ContextMenu (`context_menu.rs`) state
     pub menu_open: bool,
@@ -580,6 +589,7 @@ impl RootView {
             tab_slide_animating: false,
             tab_widths: Rc::new(RefCell::new(HashMap::new())),
             tab_viewport_width: Rc::new(Cell::new(0.0)),
+            overlays: OverlayManager::new(),
             menu_open: false,
             active_menu: None,
             hovered_entry: None,
@@ -873,6 +883,7 @@ impl RootView {
                 self.transcript_search_open = false;
                 self.transcript_search_query.clear();
                 self.folder_picker_open = false;
+                self.remove_overlay(OverlayKind::FolderPicker);
             }
         } else {
             self.commit_placeholder_title_if_empty();
@@ -882,6 +893,7 @@ impl RootView {
             self.clear_fades_with_prefix("tr-bub-");
             self.clear_fades_with_prefix("tr-chk-");
             self.folder_picker_open = false;
+            self.remove_overlay(OverlayKind::FolderPicker);
         }
     }
 
@@ -1017,18 +1029,244 @@ impl RootView {
         self.fade_targets.retain(|k, _| !k.starts_with(prefix));
     }
 
+    // ---------- Unified Overlay Stack & Focus-Trap Coordinator ----------
+
+    fn push_overlay(&mut self, kind: OverlayKind, initial_focus: usize) {
+        self.overlays.push(kind, initial_focus, self.focus_target);
+    }
+
+    fn remove_overlay(&mut self, kind: OverlayKind) {
+        if let Some(saved) = self.overlays.remove(kind) {
+            self.focus_target = saved;
+            self.reset_caret_blink();
+        }
+    }
+
+    fn remove_overlays_matching(&mut self, predicate: impl FnMut(OverlayKind) -> bool) {
+        if let Some(saved) = self.overlays.remove_matching(predicate) {
+            self.focus_target = saved;
+            self.reset_caret_blink();
+        }
+    }
+
+    pub fn close_folder_picker(&mut self, cx: &mut Context<Self>) {
+        if self.folder_picker_open {
+            self.folder_picker_open = false;
+            self.remove_overlay(OverlayKind::FolderPicker);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_folder_picker(&mut self, cx: &mut Context<Self>) {
+        if self.folder_picker_open {
+            self.close_folder_picker(cx);
+        } else {
+            self.close_enhanced_menu(cx);
+            self.folder_picker_open = true;
+            let initial_idx = self.current_folder_picker_index();
+            self.push_overlay(OverlayKind::FolderPicker, initial_idx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_enhanced_menu(&mut self, cx: &mut Context<Self>) {
+        if self.enhanced_menu_open {
+            self.enhanced_menu_open = false;
+            self.remove_overlay(OverlayKind::EnhancedMenu);
+            self.animate_fade("enh-menu-fade", 0.0, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_enhanced_menu(&mut self, cx: &mut Context<Self>) {
+        if self.enhanced_menu_open {
+            self.close_enhanced_menu(cx);
+        } else {
+            self.close_folder_picker(cx);
+            self.enhanced_menu_open = true;
+            self.clear_fades_with_prefix("enh-tpl-hov-");
+            self.clear_fades_with_prefix("enh-menu-regen");
+            let initial_idx = self
+                .active_meeting_id
+                .and_then(|mid| self.meetings.iter().find(|m| m.id == mid))
+                .and_then(|m| NOTE_TEMPLATES.iter().position(|t| t.id == m.template_id))
+                .unwrap_or(0);
+            self.push_overlay(OverlayKind::EnhancedMenu, initial_idx);
+            self.animate_fade("enh-menu-fade", 1.0, cx);
+            cx.notify();
+        }
+    }
+
+    fn folder_picker_targets(&self) -> Vec<(i64, Option<i64>)> {
+        let mut items = Vec::new();
+        for sp in &self.spaces {
+            items.push((sp.id, None));
+            for f in self.folders.iter().filter(|f| f.space_id == sp.id) {
+                items.push((sp.id, Some(f.id)));
+            }
+        }
+        items
+    }
+
+    fn current_folder_picker_index(&self) -> usize {
+        let Some(mid) = self.active_meeting_id else {
+            return 0;
+        };
+        let Some(m) = self.meetings.iter().find(|m| m.id == mid) else {
+            return 0;
+        };
+        self.folder_picker_targets()
+            .iter()
+            .position(|&(sid, fid)| sid == m.space_id && fid == m.folder_id)
+            .unwrap_or(0)
+    }
+
+    fn speaker_merge_focus_ring(&self) -> Vec<SpeakerMergeControl> {
+        let Some(modal) = self.speaker_merge_modal.as_ref() else {
+            return Vec::new();
+        };
+        let mut ring = vec![
+            SpeakerMergeControl::Target(SpeakerMergeTarget::NewSpeaker),
+            SpeakerMergeControl::Target(SpeakerMergeTarget::Unknown),
+        ];
+        for sp in &self.speakers {
+            ring.push(SpeakerMergeControl::Target(SpeakerMergeTarget::SavedSpeaker(
+                sp.id,
+            )));
+        }
+        for g in modal
+            .groups
+            .iter()
+            .filter(|g| g.speaker_id.is_none() && !g.is_unknown)
+        {
+            ring.push(SpeakerMergeControl::Target(
+                SpeakerMergeTarget::TranscriptSpeaker {
+                    label: g.label.clone(),
+                    color_idx: g.color_idx.unwrap_or(0),
+                },
+            ));
+        }
+        if matches!(modal.target, SpeakerMergeTarget::NewSpeaker) {
+            ring.push(SpeakerMergeControl::NewSpeakerNameInput);
+        }
+        ring.push(SpeakerMergeControl::Scope(SpeakerMergeScope::SelectedOnly));
+        if modal.can_expand_to_note() {
+            ring.push(SpeakerMergeControl::Scope(
+                SpeakerMergeScope::AllMatchingInNote,
+            ));
+        }
+        if modal.can_merge_profiles_everywhere() {
+            ring.push(SpeakerMergeControl::Scope(
+                SpeakerMergeScope::MergeProfilesEverywhere,
+            ));
+        }
+        ring.push(SpeakerMergeControl::CancelButton);
+        ring.push(SpeakerMergeControl::ApplyButton);
+        ring.push(SpeakerMergeControl::CloseButton);
+        ring
+    }
+
+    fn current_create_modal_control(&self) -> Option<CreateModalControl> {
+        let modal = self.create_modal.as_ref()?;
+        let ring = create_modal_focus_ring(modal.kind);
+        let idx = self.overlays.focus_index_of(OverlayKind::CreateModal)?;
+        ring.get(idx % ring.len()).copied()
+    }
+
+    fn current_delete_modal_control(&self) -> Option<DeleteModalControl> {
+        let idx = self.overlays.focus_index_of(OverlayKind::DeleteModal)?;
+        DELETE_MODAL_RING.get(idx % DELETE_MODAL_RING.len()).copied()
+    }
+
+    fn current_speaker_merge_control(&self) -> Option<SpeakerMergeControl> {
+        let ring = self.speaker_merge_focus_ring();
+        if ring.is_empty() {
+            return None;
+        }
+        let idx = self.overlays.focus_index_of(OverlayKind::SpeakerMergeModal)?;
+        ring.get(idx % ring.len()).cloned()
+    }
+
+    fn current_settings_modal_control(&self) -> Option<SettingsModalControl> {
+        let dict_ids: Vec<i64> = self.dictionary.iter().map(|e| e.id).collect();
+        let is_default = (self.ui_scale - 1.0).abs() < 0.01;
+        let ring = settings_modal_focus_ring(self.settings_tab, is_default, &dict_ids);
+        let idx = self.overlays.focus_index_of(OverlayKind::SettingsModal)?;
+        ring.get(idx % ring.len()).copied()
+    }
+
+    fn current_event_popover_control(&self) -> Option<EventPopoverControl> {
+        let modal = self.event_modal.as_ref()?;
+        let ring = event_popover_focus_ring(modal.has_time, modal.has_end_time, modal.range_mode);
+        let idx = self.overlays.focus_index_of(OverlayKind::EventPopover)?;
+        ring.get(idx % ring.len()).copied()
+    }
+
+    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) {
+        let Some(top) = self.overlays.top().copied() else {
+            return;
+        };
+        match top.kind {
+            OverlayKind::CreateModalIconPicker => {
+                if let Some(modal) = self.create_modal.as_mut() {
+                    modal.picker_open = false;
+                }
+                self.remove_overlay(OverlayKind::CreateModalIconPicker);
+                cx.notify();
+            }
+            OverlayKind::CreateModalSpaceDropdown => {
+                if let Some(modal) = self.create_modal.as_mut() {
+                    modal.space_dropdown_open = false;
+                }
+                self.remove_overlay(OverlayKind::CreateModalSpaceDropdown);
+                cx.notify();
+            }
+            OverlayKind::CreateModalTemplateDropdown => {
+                if let Some(modal) = self.create_modal.as_mut() {
+                    modal.template_dropdown_open = false;
+                }
+                self.remove_overlay(OverlayKind::CreateModalTemplateDropdown);
+                cx.notify();
+            }
+            OverlayKind::CreateModal => self.close_create_modal(cx),
+            OverlayKind::AppMenuSubmenu { .. } => {
+                self.active_menu = None;
+                self.clear_fades_with_prefix("submenu-");
+                self.remove_overlays_matching(|k| matches!(k, OverlayKind::AppMenuSubmenu { .. }));
+                cx.notify();
+            }
+            OverlayKind::AppMenu => self.close_menu(cx),
+            OverlayKind::TabContextMenu => self.close_tab_context_menu(cx),
+            OverlayKind::SidebarItemMenu => self.close_sidebar_item_menu(cx),
+            OverlayKind::EnhancedMenu => self.close_enhanced_menu(cx),
+            OverlayKind::FolderPicker => self.close_folder_picker(cx),
+            OverlayKind::AudioSettings | OverlayKind::ModelPicker => {
+                self.close_transcript_popovers(cx);
+            }
+            OverlayKind::EventPopover => {
+                self.event_edit_stage = 0;
+                self.event_edit_block = None;
+                self.close_event_modal(cx);
+            }
+            OverlayKind::DeleteModal => self.close_delete_modal(cx),
+            OverlayKind::SpeakerMergeModal => self.close_speaker_merge_modal(cx),
+            OverlayKind::SettingsModal => self.close_settings(cx),
+        }
+    }
+
     // ---------- Peeklet AppMenu (`dropdown.rs`) ----------
 
     pub fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         if self.menu_open {
             self.close_menu(cx);
         } else {
-            self.tab_context_menu = None;
-            self.folder_picker_open = false;
+            self.close_tab_context_menu(cx);
+            self.close_folder_picker(cx);
             self.menu_open = true;
             self.active_menu = None;
             self.hovered_entry = None;
             self.menu_animation = 0.0;
+            self.push_overlay(OverlayKind::AppMenu, 0);
             cx.notify();
             cx.spawn(async move |this, cx| {
                 loop {
@@ -1065,6 +1303,7 @@ impl RootView {
         if self.menu_open {
             self.menu_open = false;
             self.hovered_entry = None;
+            self.remove_overlays_matching(OverlayKind::is_app_menu);
             self.clear_fades_with_prefix("menu-entry-");
             self.clear_fades_with_prefix("submenu-");
             cx.notify();
@@ -1103,6 +1342,13 @@ impl RootView {
         if self.active_menu != idx {
             self.active_menu = idx;
             self.clear_fades_with_prefix("submenu-");
+            self.remove_overlays_matching(|k| matches!(k, OverlayKind::AppMenuSubmenu { .. }));
+            if let Some(menu_index) = idx {
+                if self.menu_open {
+                    self.overlays.set_focus_index(OverlayKind::AppMenu, menu_index);
+                    self.push_overlay(OverlayKind::AppMenuSubmenu { menu_index }, 0);
+                }
+            }
             cx.notify();
         }
     }
@@ -1543,6 +1789,7 @@ impl RootView {
         self.clear_fades_with_prefix("ctx-item-");
         self.tab_context_menu = Some((tab_id, x, y));
         self.tab_context_menu_progress = 0.0;
+        self.push_overlay(OverlayKind::TabContextMenu, 0);
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
@@ -1577,6 +1824,7 @@ impl RootView {
     pub fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.tab_context_menu.is_some() {
             self.tab_context_menu = None;
+            self.remove_overlay(OverlayKind::TabContextMenu);
             self.clear_fades_with_prefix("ctx-item-");
             cx.notify();
         }
@@ -1790,15 +2038,24 @@ impl RootView {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_modal_open = !self.settings_modal_open;
-        self.menu_open = false;
-        self.active_menu = None;
-        cx.notify();
+        if self.settings_modal_open {
+            self.close_settings(cx);
+        } else {
+            self.close_menu(cx);
+            self.settings_modal_open = true;
+            let initial_focus = match self.settings_tab {
+                SettingsTab::Appearance => 0,
+                SettingsTab::Dictionary => 2, // DictTermInput
+            };
+            self.push_overlay(OverlayKind::SettingsModal, initial_focus);
+            cx.notify();
+        }
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_modal_open {
             self.settings_modal_open = false;
+            self.remove_overlay(OverlayKind::SettingsModal);
             cx.notify();
         }
     }
@@ -1807,13 +2064,22 @@ impl RootView {
         self.settings_tab = tab;
         if tab == SettingsTab::Dictionary {
             self.dict_focus_field = DictField::Term;
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 2);
             self.reset_caret_blink();
+        } else {
+            self.overlays.set_focus_index(OverlayKind::SettingsModal, 0);
         }
         cx.notify();
     }
 
     pub fn set_dict_field(&mut self, field: DictField, cx: &mut Context<Self>) {
         self.dict_focus_field = field;
+        let idx = match field {
+            DictField::Term => 2,
+            DictField::Hint => 4,
+            DictField::Aliases => 5,
+        };
+        self.overlays.set_focus_index(OverlayKind::SettingsModal, idx);
         self.reset_caret_blink();
         cx.notify();
     }
@@ -1828,6 +2094,12 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.dict_focus_field = field;
+        let idx = match field {
+            DictField::Term => 2,
+            DictField::Hint => 4,
+            DictField::Aliases => 5,
+        };
+        self.overlays.set_focus_index(OverlayKind::SettingsModal, idx);
         let state = match field {
             DictField::Term => &mut self.dict_term_input,
             DictField::Hint => &mut self.dict_hint_input,
@@ -2276,9 +2548,10 @@ impl RootView {
     pub fn open_create_space_modal(&mut self, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         self.create_modal = Some(CreateModalState::new_space());
+        self.push_overlay(OverlayKind::CreateModal, 0);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2287,13 +2560,14 @@ impl RootView {
     pub fn open_create_speaker_modal(&mut self, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         let used: Vec<u32> = self.speakers.iter().map(|s| s.color_idx).collect();
         let default_color = (0..(theme::SPEAKER_ACCENT_COUNT as u32))
             .find(|c| !used.contains(c))
             .unwrap_or((self.speakers.len() % theme::SPEAKER_ACCENT_COUNT) as u32);
         self.create_modal = Some(CreateModalState::new_speaker(default_color));
+        self.push_overlay(OverlayKind::CreateModal, 0);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2305,9 +2579,10 @@ impl RootView {
         };
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         self.create_modal = Some(CreateModalState::edit_speaker(&sp));
+        self.push_overlay(OverlayKind::CreateModal, 0);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2316,9 +2591,10 @@ impl RootView {
     pub fn open_create_folder_modal(&mut self, space_id: i64, cx: &mut Context<Self>) {
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         self.create_modal = Some(CreateModalState::new_folder(space_id));
+        self.push_overlay(OverlayKind::CreateModal, 0);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2330,9 +2606,10 @@ impl RootView {
         };
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         self.create_modal = Some(CreateModalState::edit_space(&space));
+        self.push_overlay(OverlayKind::CreateModal, 0);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2361,11 +2638,16 @@ impl RootView {
         };
         self.close_menu(cx);
         self.close_sidebar_item_menu(cx);
-        self.folder_picker_open = false;
+        self.close_folder_picker(cx);
         self.icon_picker_open = false;
         let mut state = CreateModalState::edit_folder(&folder);
         state.focused_field = field;
+        let initial_idx = match field {
+            CreateModalField::Name => 0,
+            CreateModalField::Description => 2,
+        };
         self.create_modal = Some(state);
+        self.push_overlay(OverlayKind::CreateModal, initial_idx);
         self.reset_caret_blink();
         self.start_create_modal_fade(cx);
         cx.notify();
@@ -2383,9 +2665,10 @@ impl RootView {
             return;
         }
         self.close_menu(cx);
-        self.tab_context_menu = None;
+        self.close_tab_context_menu(cx);
         self.sidebar_item_menu = Some(SidebarItemMenu { target, x, y });
         self.sidebar_item_menu_progress = 0.0;
+        self.push_overlay(OverlayKind::SidebarItemMenu, 0);
         // Reset item hover fades for a clean opening state
         for key in ["sb-menu-create-folder", "sb-menu-rename", "sb-menu-delete"] {
             self.fades.insert(key.to_string(), 0.0);
@@ -2424,6 +2707,7 @@ impl RootView {
     pub fn close_sidebar_item_menu(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_item_menu.take().is_some() {
             self.sidebar_item_menu_progress = 0.0;
+            self.remove_overlay(OverlayKind::SidebarItemMenu);
             cx.notify();
         }
     }
@@ -2509,6 +2793,10 @@ impl RootView {
             modal.closing = true;
             modal.picker_open = false;
             modal.space_dropdown_open = false;
+            modal.template_dropdown_open = false;
+            self.remove_overlays_matching(|k| {
+                k == OverlayKind::CreateModal || k.is_create_modal_popover()
+            });
             self.start_create_modal_fade(cx);
             cx.notify();
         }
@@ -2520,6 +2808,7 @@ impl RootView {
                 modal.picker_open = false;
                 modal.space_dropdown_open = false;
                 modal.template_dropdown_open = false;
+                self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
                 cx.notify();
             }
         }
@@ -2527,17 +2816,27 @@ impl RootView {
 
     pub fn set_modal_field(&mut self, field: CreateModalField, cx: &mut Context<Self>) {
         if let Some(modal) = self.create_modal.as_mut() {
+            let kind = modal.kind;
             modal.focused_field = field;
             modal.picker_open = false;
             modal.space_dropdown_open = false;
             modal.template_dropdown_open = false;
+            self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+            let ring = create_modal_focus_ring(kind);
+            let target_ctrl = match field {
+                CreateModalField::Name => CreateModalControl::NameInput,
+                CreateModalField::Description => CreateModalControl::DescriptionInput,
+            };
+            if let Some(idx) = ring.iter().position(|&c| c == target_ctrl) {
+                self.overlays.set_focus_index(OverlayKind::CreateModal, idx);
+            }
             self.reset_caret_blink();
             cx.notify();
         }
     }
 
     pub fn toggle_modal_icon_picker(&mut self, cx: &mut Context<Self>) {
-        let should_fade = if let Some(modal) = self.create_modal.as_mut() {
+        let opened = if let Some(modal) = self.create_modal.as_mut() {
             modal.picker_open = !modal.picker_open;
             modal.space_dropdown_open = false;
             modal.template_dropdown_open = false;
@@ -2550,27 +2849,39 @@ impl RootView {
         } else {
             false
         };
-        if should_fade {
+        self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        if opened {
+            self.push_overlay(OverlayKind::CreateModalIconPicker, 0);
             self.start_modal_popover_fade(cx);
         }
         cx.notify();
     }
 
     pub fn toggle_modal_space_dropdown(&mut self, cx: &mut Context<Self>) {
-        let should_fade = if let Some(modal) = self.create_modal.as_mut() {
+        let (opened, initial_idx) = if let Some(modal) = self.create_modal.as_mut() {
             modal.space_dropdown_open = !modal.space_dropdown_open;
             modal.picker_open = false;
             modal.template_dropdown_open = false;
             if modal.space_dropdown_open {
                 modal.popover_progress = 0.0;
-                true
+                let idx = match modal.kind {
+                    CreateModalKind::Folder { space_id } => self
+                        .spaces
+                        .iter()
+                        .position(|s| s.id == space_id)
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                (true, idx)
             } else {
-                false
+                (false, 0)
             }
         } else {
-            false
+            (false, 0)
         };
-        if should_fade {
+        self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        if opened {
+            self.push_overlay(OverlayKind::CreateModalSpaceDropdown, initial_idx);
             self.clear_fades_with_prefix("modal-sp-opt-");
             self.start_modal_popover_fade(cx);
         }
@@ -2578,20 +2889,26 @@ impl RootView {
     }
 
     pub fn toggle_modal_template_dropdown(&mut self, cx: &mut Context<Self>) {
-        let should_fade = if let Some(modal) = self.create_modal.as_mut() {
+        let (opened, initial_idx) = if let Some(modal) = self.create_modal.as_mut() {
             modal.template_dropdown_open = !modal.template_dropdown_open;
             modal.picker_open = false;
             modal.space_dropdown_open = false;
             if modal.template_dropdown_open {
                 modal.popover_progress = 0.0;
-                true
+                let idx = NOTE_TEMPLATES
+                    .iter()
+                    .position(|t| t.id == modal.default_template)
+                    .unwrap_or(0);
+                (true, idx)
             } else {
-                false
+                (false, 0)
             }
         } else {
-            false
+            (false, 0)
         };
-        if should_fade {
+        self.remove_overlays_matching(OverlayKind::is_create_modal_popover);
+        if opened {
+            self.push_overlay(OverlayKind::CreateModalTemplateDropdown, initial_idx);
             self.clear_fades_with_prefix("modal-tpl-opt-");
             self.start_modal_popover_fade(cx);
         }
@@ -2644,6 +2961,7 @@ impl RootView {
         if let Some(modal) = self.create_modal.as_mut() {
             modal.icon = icon.to_string();
             modal.picker_open = false;
+            self.remove_overlay(OverlayKind::CreateModalIconPicker);
             cx.notify();
         }
     }
@@ -2652,6 +2970,7 @@ impl RootView {
         if let Some(modal) = self.create_modal.as_mut() {
             modal.kind = CreateModalKind::Folder { space_id };
             modal.space_dropdown_open = false;
+            self.remove_overlay(OverlayKind::CreateModalSpaceDropdown);
             cx.notify();
         }
     }
@@ -2660,6 +2979,7 @@ impl RootView {
         if let Some(modal) = self.create_modal.as_mut() {
             modal.default_template = template_id.to_string();
             modal.template_dropdown_open = false;
+            self.remove_overlay(OverlayKind::CreateModalTemplateDropdown);
             cx.notify();
         }
     }
@@ -2936,11 +3256,12 @@ impl RootView {
         // Clicking the event title before `@[date]` exits trailing-text mode
         self.event_edit_stage = 0;
         self.event_edit_block = None;
-        self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
+        self.remove_overlay(OverlayKind::FolderPicker);
         self.slash_menu = None;
         self.speaker_picker = None;
         self.close_menu(cx);
+        self.focus_target = FocusTarget::Notes;
         if double_click {
             self.note_doc.select_block(idx);
             self.note_selecting = false;
@@ -3093,6 +3414,9 @@ impl RootView {
             return self.settings_tab == SettingsTab::Dictionary;
         }
         if self.delete_modal.is_some() || self.event_modal.is_some() {
+            return false;
+        }
+        if !self.overlays.is_empty() {
             return false;
         }
         if !matches!(self.current_target(), Some(TabTarget::Meeting(_)))
@@ -3260,8 +3584,7 @@ impl RootView {
             self.meeting_scroll.set_offset(point(px(0.), px(0.)));
         }
         if mode != NoteViewMode::Enhanced {
-            self.enhanced_menu_open = false;
-            self.animate_fade("enh-menu-fade", 0.0, cx);
+            self.close_enhanced_menu(cx);
         }
         if self.copy_menu_open {
             self.close_copy_menu(cx);
@@ -3419,6 +3742,7 @@ impl RootView {
         let mut st = EventModalState::from_item(source, title, schedule, checkable, checked);
         st.progress = 1.0;
         self.event_modal = Some(st);
+        self.push_overlay(OverlayKind::EventPopover, 0);
         cx.notify();
     }
 
@@ -3484,18 +3808,22 @@ impl RootView {
         st.anchor = anchor;
         st.progress = 1.0;
         self.event_modal = Some(st);
+        self.push_overlay(OverlayKind::EventPopover, 0);
         cx.notify();
     }
 
     pub fn close_event_modal(&mut self, cx: &mut Context<Self>) {
-        self.event_modal = None;
-        cx.notify();
+        if self.event_modal.take().is_some() {
+            self.remove_overlay(OverlayKind::EventPopover);
+            cx.notify();
+        }
     }
 
     pub fn save_event_modal(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.event_modal.take() else {
             return;
         };
+        self.remove_overlay(OverlayKind::EventPopover);
         let title = modal.title.as_str().trim().to_string();
         let sched = modal.to_schedule();
         let tag_str = sched.as_ref().map(|s| s.to_tag_string()).unwrap_or_default();
@@ -3858,6 +4186,7 @@ impl RootView {
             .map(|m| m.title.clone())
             .unwrap_or_default();
         self.delete_modal = Some(DeleteConfirmModalState::new(meeting_id, title));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
         self.start_delete_modal_fade(cx);
         cx.notify();
     }
@@ -3870,6 +4199,7 @@ impl RootView {
             .map(|s| s.name.clone())
             .unwrap_or_default();
         self.delete_modal = Some(DeleteConfirmModalState::new_speaker(speaker_id, name));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
         self.start_delete_modal_fade(cx);
         cx.notify();
     }
@@ -3914,6 +4244,7 @@ impl RootView {
                 return;
             }
             modal.closing = true;
+            self.remove_overlay(OverlayKind::DeleteModal);
             self.start_delete_modal_fade(cx);
             cx.notify();
         }
@@ -3935,7 +4266,19 @@ impl RootView {
             &self.selected_segments,
             &self.speakers,
         ) {
+            let initial_target = modal.target.clone();
             self.speaker_merge_modal = Some(modal);
+            let ring = self.speaker_merge_focus_ring();
+            let initial_idx = if matches!(initial_target, SpeakerMergeTarget::NewSpeaker) {
+                ring.iter()
+                    .position(|c| matches!(c, SpeakerMergeControl::NewSpeakerNameInput))
+                    .unwrap_or(0)
+            } else {
+                ring.iter()
+                    .position(|c| matches!(c, SpeakerMergeControl::Target(t) if t == &initial_target))
+                    .unwrap_or(0)
+            };
+            self.push_overlay(OverlayKind::SpeakerMergeModal, initial_idx);
             self.start_speaker_merge_modal_fade(cx);
             self.reset_caret_blink();
             cx.notify();
@@ -3982,6 +4325,7 @@ impl RootView {
                 return;
             }
             modal.closing = true;
+            self.remove_overlay(OverlayKind::SpeakerMergeModal);
             self.start_speaker_merge_modal_fade(cx);
             cx.notify();
         }
@@ -4220,11 +4564,15 @@ impl RootView {
         self.audio_settings_open = !self.audio_settings_open;
         if self.audio_settings_open {
             self.model_picker_open = false;
+            self.remove_overlay(OverlayKind::ModelPicker);
             let (ins, outs) = crate::audio::list_audio_devices();
             self.audio_inputs = ins;
             self.audio_outputs = outs;
             self.refresh_model_readiness(cx);
+            self.push_overlay(OverlayKind::AudioSettings, 0);
             self.start_transcript_popover_fade(cx);
+        } else {
+            self.remove_overlay(OverlayKind::AudioSettings);
         }
         cx.notify();
     }
@@ -4233,8 +4581,12 @@ impl RootView {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.audio_settings_open = false;
+            self.remove_overlay(OverlayKind::AudioSettings);
             self.refresh_model_readiness(cx);
+            self.push_overlay(OverlayKind::ModelPicker, 0);
             self.start_transcript_popover_fade(cx);
+        } else {
+            self.remove_overlay(OverlayKind::ModelPicker);
         }
         cx.notify();
     }
@@ -4271,9 +4623,16 @@ impl RootView {
     }
 
     pub fn close_transcript_popovers(&mut self, cx: &mut Context<Self>) {
-        if self.audio_settings_open || self.model_picker_open {
+        if self.audio_settings_open
+            || self.model_picker_open
+            || self.overlays.contains(OverlayKind::AudioSettings)
+            || self.overlays.contains(OverlayKind::ModelPicker)
+        {
             self.audio_settings_open = false;
             self.model_picker_open = false;
+            self.remove_overlays_matching(|k| {
+                matches!(k, OverlayKind::AudioSettings | OverlayKind::ModelPicker)
+            });
             cx.notify();
         }
     }
@@ -4406,6 +4765,7 @@ impl RootView {
             .set("audio.input_device", name.as_deref().unwrap_or(""));
         self.selected_input_device = name;
         self.audio_settings_open = false;
+        self.remove_overlay(OverlayKind::AudioSettings);
         cx.notify();
     }
 
@@ -4414,6 +4774,7 @@ impl RootView {
             .set("audio.output_device", name.as_deref().unwrap_or(""));
         self.selected_output_device = name;
         self.audio_settings_open = false;
+        self.remove_overlay(OverlayKind::AudioSettings);
         cx.notify();
     }
 
@@ -4443,9 +4804,8 @@ impl RootView {
         if self.diarize_menu_open {
             self.clear_fades_with_prefix("tr-dz-");
             self.close_copy_menu(cx);
-            self.enhanced_menu_open = false;
-            self.animate_fade("enh-menu-fade", 0.0, cx);
-            self.folder_picker_open = false;
+            self.close_enhanced_menu(cx);
+            self.close_folder_picker(cx);
             self.animate_fade("tr-diarize-exp", 1.0, cx);
             self.animate_fade("tr-diarize-menu-fade", 1.0, cx);
         } else {
@@ -4542,9 +4902,8 @@ impl RootView {
             self.clear_fades_with_prefix("tr-copy-opt-");
             self.clear_fades_with_prefix("tr-copy-star-");
             self.close_diarize_menu(cx);
-            self.enhanced_menu_open = false;
-            self.animate_fade("enh-menu-fade", 0.0, cx);
-            self.folder_picker_open = false;
+            self.close_enhanced_menu(cx);
+            self.close_folder_picker(cx);
             self.animate_fade("tr-copy-exp", 1.0, cx);
             self.animate_fade("tr-copy-menu-fade", 1.0, cx);
         } else {
@@ -4761,9 +5120,10 @@ impl RootView {
         // Clicking the event title before `@[date]` exits trailing-text mode
         self.event_edit_stage = 0;
         self.event_edit_block = None;
-        self.focus_target = FocusTarget::Notes;
         self.folder_picker_open = false;
+        self.remove_overlay(OverlayKind::FolderPicker);
         self.close_menu(cx);
+        self.focus_target = FocusTarget::Notes;
         if double_click {
             self.enhanced_doc.select_block(idx);
             self.enhanced_selecting = false;
@@ -5505,6 +5865,7 @@ impl RootView {
                             root.recording_partial = None;
                             root.audio_level = 0.0;
                             root.audio_settings_open = false;
+                            root.remove_overlay(OverlayKind::AudioSettings);
                             root.animate_fade("rec-pill-exp", 0.0, cx);
                             // Keep error text visible if one occurred, otherwise clear status
                             if root
@@ -6153,27 +6514,330 @@ impl RootView {
         .detach();
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Dispatch a keydown event to the topmost overlay on `self.overlays`.
+    /// All keystrokes are consumed here so nothing leaks to obscured editors/titles.
+    fn handle_overlay_key_down(
+        &mut self,
+        top: OverlayEntry,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mods = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
         let key_char = ev.keystroke.key_char.as_deref();
 
-        if self.autoscroll.is_some() && key == "escape" {
-            self.stop_autoscroll(cx);
+        if key == "escape" {
+            self.dismiss_top_overlay(cx);
             return;
         }
 
-        // Modal keyboard capture (full cursor, selection, word-jump, copy/cut/paste)
-        if self.speaker_merge_modal.is_some() {
-            match key {
-                "escape" => self.close_speaker_merge_modal(cx),
-                "enter" => self.confirm_speaker_merge_modal(cx),
-                _ => {
-                    let is_new = self
-                        .speaker_merge_modal
-                        .as_ref()
-                        .is_some_and(|m| m.target == SpeakerMergeTarget::NewSpeaker);
-                    if is_new {
+        match top.kind {
+            OverlayKind::CreateModalIconPicker => {
+                let Some(is_speaker) = self
+                    .create_modal
+                    .as_ref()
+                    .map(|m| matches!(m.kind, CreateModalKind::Speaker))
+                else {
+                    self.remove_overlay(OverlayKind::CreateModalIconPicker);
+                    return;
+                };
+                let speaker_color_order: [usize; 11] = [5, 2, 7, 4, 0, 10, 6, 8, 3, 1, 9];
+                let color_count = if is_speaker {
+                    speaker_color_order.len()
+                } else {
+                    crate::theme::TAG_COLOR_COUNT
+                };
+                let icons = if is_speaker {
+                    SPEAKER_ICONS
+                } else {
+                    FILLED_ICONS
+                };
+                let total = color_count + icons.len();
+                let cols = if is_speaker { 8isize } else { 10isize };
+                let cur = top.focus_index % total.max(1);
+                match key {
+                    "left" => {
+                        let next = OverlayManager::step_index(cur, total, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalIconPicker, next);
+                        cx.notify();
+                    }
+                    "right" => {
+                        let next = OverlayManager::step_index(cur, total, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalIconPicker, next);
+                        cx.notify();
+                    }
+                    "up" => {
+                        let step = if cur < color_count { 10isize } else { cols };
+                        let next = OverlayManager::step_index(cur, total, -step);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalIconPicker, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let step = if cur < color_count { 10isize } else { cols };
+                        let next = OverlayManager::step_index(cur, total, step);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalIconPicker, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalIconPicker, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays.set_focus_index(
+                            OverlayKind::CreateModalIconPicker,
+                            total.saturating_sub(1),
+                        );
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if cur < color_count {
+                            let color_idx = if is_speaker {
+                                speaker_color_order[cur]
+                            } else {
+                                cur
+                            };
+                            self.set_modal_color(color_idx, cx);
+                        } else if let Some((icon_name, _)) = icons.get(cur - color_count) {
+                            self.set_modal_icon(icon_name, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::CreateModalSpaceDropdown => {
+                let len = self.spaces.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalSpaceDropdown, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalSpaceDropdown, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalSpaceDropdown, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalSpaceDropdown, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let Some(sp) = self.spaces.get(cur) {
+                            let sid = sp.id;
+                            self.set_modal_space(sid, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::CreateModalTemplateDropdown => {
+                let len = NOTE_TEMPLATES.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalTemplateDropdown, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalTemplateDropdown, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalTemplateDropdown, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::CreateModalTemplateDropdown, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let Some(tpl) = NOTE_TEMPLATES.get(cur) {
+                            let tid = tpl.id;
+                            self.set_modal_template(tid, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::CreateModal => {
+                let Some(kind) = self.create_modal.as_ref().map(|m| m.kind) else {
+                    self.remove_overlay(OverlayKind::CreateModal);
+                    return;
+                };
+                let ring = create_modal_focus_ring(kind);
+                let cur_idx = top.focus_index % ring.len();
+                let active_ctrl = ring[cur_idx];
+
+                if key == "tab" {
+                    let next_idx = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
+                    self.overlays
+                        .set_focus_index(OverlayKind::CreateModal, next_idx);
+                    if let Some(modal) = self.create_modal.as_mut() {
+                        match ring[next_idx] {
+                            CreateModalControl::NameInput => {
+                                modal.focused_field = CreateModalField::Name;
+                            }
+                            CreateModalControl::DescriptionInput => {
+                                modal.focused_field = CreateModalField::Description;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+
+                match active_ctrl {
+                    CreateModalControl::NameInput | CreateModalControl::DescriptionInput => {
+                        if key == "enter" {
+                            let can_submit = self
+                                .create_modal
+                                .as_ref()
+                                .is_some_and(|m| !m.name.as_str().trim().is_empty());
+                            if can_submit {
+                                self.submit_create_modal(cx);
+                            }
+                            return;
+                        }
+                        let mut to_copy: Option<String> = None;
+                        let clip_read = || {
+                            cx.read_from_clipboard()
+                                .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
+                        };
+                        let handled = if let Some(modal) = self.create_modal.as_mut() {
+                            let target = match active_ctrl {
+                                CreateModalControl::NameInput => &mut modal.name,
+                                _ => &mut modal.description,
+                            };
+                            target.handle_key(key, key_char, &mods, 160, clip_read, |s| {
+                                to_copy = Some(s)
+                            })
+                        } else {
+                            false
+                        };
+                        if let Some(s) = to_copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(s));
+                        }
+                        if handled {
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                    CreateModalControl::IconTrigger => {
+                        if matches!(key, "enter" | "space") {
+                            self.toggle_modal_icon_picker(cx);
+                        }
+                    }
+                    CreateModalControl::SpaceSelect => {
+                        if matches!(key, "enter" | "space" | "down") {
+                            self.toggle_modal_space_dropdown(cx);
+                        }
+                    }
+                    CreateModalControl::TemplateSelect => {
+                        if matches!(key, "enter" | "space" | "down") {
+                            self.toggle_modal_template_dropdown(cx);
+                        }
+                    }
+                    CreateModalControl::CancelButton | CreateModalControl::CloseButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.close_create_modal(cx);
+                        }
+                    }
+                    CreateModalControl::SubmitButton => {
+                        if matches!(key, "enter" | "space") {
+                            let can_submit = self
+                                .create_modal
+                                .as_ref()
+                                .is_some_and(|m| !m.name.as_str().trim().is_empty());
+                            if can_submit {
+                                self.submit_create_modal(cx);
+                            }
+                        }
+                    }
+                }
+            }
+            OverlayKind::DeleteModal => {
+                let len = DELETE_MODAL_RING.len();
+                let cur_idx = top.focus_index % len;
+                match key {
+                    "tab" => {
+                        let next = OverlayManager::cycle_index(cur_idx, len, mods.shift);
+                        self.overlays.set_focus_index(OverlayKind::DeleteModal, next);
+                        cx.notify();
+                    }
+                    "left" => {
+                        let next = OverlayManager::step_index(cur_idx, len, -1);
+                        self.overlays.set_focus_index(OverlayKind::DeleteModal, next);
+                        cx.notify();
+                    }
+                    "right" => {
+                        let next = OverlayManager::step_index(cur_idx, len, 1);
+                        self.overlays.set_focus_index(OverlayKind::DeleteModal, next);
+                        cx.notify();
+                    }
+                    "enter" | "space" => match DELETE_MODAL_RING[cur_idx] {
+                        DeleteModalControl::CancelButton | DeleteModalControl::CloseButton => {
+                            self.close_delete_modal(cx);
+                        }
+                        DeleteModalControl::ConfirmButton => {
+                            self.confirm_delete_modal(cx);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            OverlayKind::SpeakerMergeModal => {
+                let ring = self.speaker_merge_focus_ring();
+                if ring.is_empty() {
+                    self.remove_overlay(OverlayKind::SpeakerMergeModal);
+                    return;
+                }
+                let cur_idx = top.focus_index % ring.len();
+                let active_ctrl = ring[cur_idx].clone();
+
+                if key == "tab" {
+                    let next = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
+                    self.overlays
+                        .set_focus_index(OverlayKind::SpeakerMergeModal, next);
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+
+                match active_ctrl {
+                    SpeakerMergeControl::NewSpeakerNameInput => {
+                        if key == "enter" {
+                            self.confirm_speaker_merge_modal(cx);
+                            return;
+                        }
                         let mut to_copy: Option<String> = None;
                         let clip_read = || {
                             cx.read_from_clipboard()
@@ -6199,40 +6863,184 @@ impl RootView {
                             cx.notify();
                         }
                     }
+                    SpeakerMergeControl::Target(target) => match key {
+                        "up" => {
+                            let next = OverlayManager::step_index(cur_idx, ring.len(), -1);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SpeakerMergeModal, next);
+                            cx.notify();
+                        }
+                        "down" => {
+                            let next = OverlayManager::step_index(cur_idx, ring.len(), 1);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SpeakerMergeModal, next);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_speaker_merge_target(target, cx);
+                        }
+                        _ => {}
+                    },
+                    SpeakerMergeControl::Scope(scope) => match key {
+                        "up" | "left" => {
+                            let next = OverlayManager::step_index(cur_idx, ring.len(), -1);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SpeakerMergeModal, next);
+                            cx.notify();
+                        }
+                        "down" | "right" => {
+                            let next = OverlayManager::step_index(cur_idx, ring.len(), 1);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SpeakerMergeModal, next);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_speaker_merge_scope(scope, cx);
+                        }
+                        _ => {}
+                    },
+                    SpeakerMergeControl::CancelButton | SpeakerMergeControl::CloseButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.close_speaker_merge_modal(cx);
+                        }
+                    }
+                    SpeakerMergeControl::ApplyButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.confirm_speaker_merge_modal(cx);
+                        }
+                    }
                 }
             }
-            return;
-        }
+            OverlayKind::SettingsModal => {
+                let dict_ids: Vec<i64> = self.dictionary.iter().map(|e| e.id).collect();
+                let is_default = (self.ui_scale - 1.0).abs() < 0.01;
+                let ring = settings_modal_focus_ring(self.settings_tab, is_default, &dict_ids);
+                let cur_idx = top.focus_index % ring.len();
+                let active_ctrl = ring[cur_idx];
 
-        if self.settings_modal_open {
-            if key == "escape" {
-                self.close_settings(cx);
-                return;
-            }
-            if self.settings_tab == SettingsTab::Dictionary {
-                match key {
-                    "tab" => {
-                        self.dict_focus_field = match self.dict_focus_field {
-                            DictField::Term => DictField::Hint,
-                            DictField::Hint => DictField::Aliases,
-                            DictField::Aliases => DictField::Term,
-                        };
-                        self.reset_caret_blink();
-                        cx.notify();
+                if key == "tab" {
+                    let next = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
+                    self.overlays
+                        .set_focus_index(OverlayKind::SettingsModal, next);
+                    match ring[next] {
+                        SettingsModalControl::DictTermInput => {
+                            self.dict_focus_field = DictField::Term;
+                        }
+                        SettingsModalControl::DictHintInput => {
+                            self.dict_focus_field = DictField::Hint;
+                        }
+                        SettingsModalControl::DictAliasesInput => {
+                            self.dict_focus_field = DictField::Aliases;
+                        }
+                        _ => {}
                     }
-                    "enter" => {
-                        self.submit_dictionary_entry(cx);
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+
+                match active_ctrl {
+                    SettingsModalControl::NavAppearance => match key {
+                        "down" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 1);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::Appearance, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::NavDictionary => match key {
+                        "up" => {
+                            self.overlays.set_focus_index(OverlayKind::SettingsModal, 0);
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            self.set_settings_tab(SettingsTab::Dictionary, cx);
+                        }
+                        _ => {}
+                    },
+                    SettingsModalControl::ThemeLight => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_theme_mode(ThemeMode::Light, cx);
+                        } else if key == "right" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), false);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
                     }
-                    _ => {
+                    SettingsModalControl::ThemeDark => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_theme_mode(ThemeMode::Dark, cx);
+                        } else if key == "left" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), true);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
+                    }
+                    SettingsModalControl::ScaleReset => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_ui_scale(1.0, cx);
+                        }
+                    }
+                    SettingsModalControl::ScaleDec => {
+                        if matches!(key, "enter" | "space" | "left") {
+                            self.step_ui_scale(-1, cx);
+                        } else if key == "right" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), false);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
+                    }
+                    SettingsModalControl::ScaleInc => {
+                        if matches!(key, "enter" | "space" | "right") {
+                            self.step_ui_scale(1, cx);
+                        } else if key == "left" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), true);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
+                    }
+                    SettingsModalControl::HideTabBarToggle => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_hide_tab_bar(!self.hide_tab_bar, cx);
+                        }
+                    }
+                    SettingsModalControl::CloseToTrayToggle => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_close_to_tray(!self.close_to_tray, cx);
+                        }
+                    }
+                    SettingsModalControl::DictAddButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.submit_dictionary_entry(cx);
+                        }
+                    }
+                    SettingsModalControl::DictDeleteEntry(eid) => {
+                        if matches!(key, "enter" | "space" | "backspace" | "delete") {
+                            self.delete_dictionary_entry(eid, cx);
+                        }
+                    }
+                    SettingsModalControl::DictTermInput
+                    | SettingsModalControl::DictHintInput
+                    | SettingsModalControl::DictAliasesInput => {
+                        if key == "enter" {
+                            self.submit_dictionary_entry(cx);
+                            return;
+                        }
                         let mut to_copy: Option<String> = None;
                         let clip_read = || {
                             cx.read_from_clipboard()
                                 .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
                         };
-                        let target = match self.dict_focus_field {
-                            DictField::Term => &mut self.dict_term_input,
-                            DictField::Hint => &mut self.dict_hint_input,
-                            DictField::Aliases => &mut self.dict_aliases_input,
+                        let target = match active_ctrl {
+                            SettingsModalControl::DictTermInput => &mut self.dict_term_input,
+                            SettingsModalControl::DictHintInput => &mut self.dict_hint_input,
+                            _ => &mut self.dict_aliases_input,
                         };
                         let handled = target.handle_key(
                             key,
@@ -6252,127 +7060,585 @@ impl RootView {
                     }
                 }
             }
-            return;
-        }
-
-        if self.event_modal.is_some() {
-            match key {
-                "escape" => {
-                    self.event_edit_stage = 0;
-                    self.event_edit_block = None;
-                    self.close_event_modal(cx);
-                }
-                "enter" | "tab" => self.save_event_modal(cx),
-                _ => {
-                    let mut to_copy: Option<String> = None;
-                    let clip_read = || {
-                        cx.read_from_clipboard()
-                            .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
-                    };
-                    let handled = if let Some(m) = self.event_modal.as_mut() {
-                        m.title.handle_key(
-                            key,
-                            key_char,
-                            &mods,
-                            120,
-                            clip_read,
-                            |s| to_copy = Some(s),
-                        )
-                    } else {
-                        false
-                    };
-                    if let Some(s) = to_copy {
-                        cx.write_to_clipboard(ClipboardItem::new_string(s));
-                    }
-                    if handled {
-                        self.reset_caret_blink();
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-
-        if self.delete_modal.is_some() {
-            match key {
-                "escape" => self.close_delete_modal(cx),
-                "enter" => self.confirm_delete_modal(cx),
-                _ => {}
-            }
-            return;
-        }
-
-        if self.create_modal.is_some() {
-            if key == "escape" {
-                let had_popover = self.create_modal.as_ref().is_some_and(|m| {
-                    m.picker_open || m.space_dropdown_open || m.template_dropdown_open
-                });
-                if had_popover {
-                    self.close_modal_popovers(cx);
-                } else {
-                    self.close_create_modal(cx);
-                }
-                return;
-            }
-            if key == "tab" {
-                if let Some(modal) = self.create_modal.as_mut() {
-                    if !matches!(modal.kind, CreateModalKind::Speaker) {
-                        modal.focused_field = match modal.focused_field {
-                            CreateModalField::Name => CreateModalField::Description,
-                            CreateModalField::Description => CreateModalField::Name,
-                        };
-                        modal.picker_open = false;
-                        modal.space_dropdown_open = false;
-                        modal.template_dropdown_open = false;
-                        self.reset_caret_blink();
-                        cx.notify();
-                    }
-                }
-                return;
-            }
-            if key == "enter" {
-                let can_submit = self
-                    .create_modal
+            OverlayKind::EventPopover => {
+                let Some((has_time, has_end_time, range_mode)) = self
+                    .event_modal
                     .as_ref()
-                    .is_some_and(|m| !m.name.as_str().trim().is_empty());
-                if can_submit {
-                    self.submit_create_modal(cx);
-                }
-                return;
-            }
-            let mut to_copy: Option<String> = None;
-            let clip_read = || {
-                cx.read_from_clipboard()
-                    .and_then(|item| item.text().map(|s| s.replace(['\r', '\n'], " ")))
-            };
-            let handled = if let Some(modal) = self.create_modal.as_mut() {
-                let target = match modal.focused_field {
-                    CreateModalField::Name => &mut modal.name,
-                    CreateModalField::Description => &mut modal.description,
+                    .map(|m| (m.has_time, m.has_end_time, m.range_mode))
+                else {
+                    self.remove_overlay(OverlayKind::EventPopover);
+                    return;
                 };
-                target.handle_key(key, key_char, &mods, 160, clip_read, |s| {
-                    to_copy = Some(s)
-                })
-            } else {
-                false
-            };
-            if let Some(s) = to_copy {
-                cx.write_to_clipboard(ClipboardItem::new_string(s));
+                let ring = event_popover_focus_ring(has_time, has_end_time, range_mode);
+                let cur_idx = top.focus_index % ring.len();
+                let active_ctrl = ring[cur_idx];
+
+                if key == "tab" {
+                    let next = OverlayManager::cycle_index(cur_idx, ring.len(), mods.shift);
+                    self.overlays
+                        .set_focus_index(OverlayKind::EventPopover, next);
+                    cx.notify();
+                    return;
+                }
+
+                match active_ctrl {
+                    EventPopoverControl::StartDatePill => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.view_year = m.start_date.year();
+                                m.view_month = m.start_date.month();
+                                m.focused_date = m.start_date;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::StartTimeDec => {
+                        if matches!(key, "enter" | "space" | "left" | "down") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.step_start_time(-15);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::StartTimeInc => {
+                        if matches!(key, "enter" | "space" | "right" | "up") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.step_start_time(15);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::EndDatePill => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                let d = m.end_date.unwrap_or(m.start_date);
+                                m.view_year = d.year();
+                                m.view_month = d.month();
+                                m.focused_date = d;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::EndTimeDec => {
+                        if matches!(key, "enter" | "space" | "left" | "down") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.step_end_time(-15);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::EndTimeInc => {
+                        if matches!(key, "enter" | "space" | "right" | "up") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.step_end_time(15);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::NowButton => {
+                        if matches!(key, "enter" | "space") {
+                            let today = Local::now().date_naive();
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.pick_date(today);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::PrevMonthButton => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.shift_month(-1);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::NextMonthButton => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.shift_month(1);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::CalendarGrid => match key {
+                        "left" => {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.move_focused_date(-1);
+                            }
+                            cx.notify();
+                        }
+                        "right" => {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.move_focused_date(1);
+                            }
+                            cx.notify();
+                        }
+                        "up" => {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.move_focused_date(-7);
+                            }
+                            cx.notify();
+                        }
+                        "down" => {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.move_focused_date(7);
+                            }
+                            cx.notify();
+                        }
+                        "enter" | "space" => {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                let d = m.focused_date;
+                                m.pick_date(d);
+                            }
+                            cx.notify();
+                        }
+                        _ => {}
+                    },
+                    EventPopoverControl::ToggleEndDate => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.range_mode = !m.range_mode;
+                                if m.range_mode {
+                                    if m.end_date.is_none() {
+                                        m.end_date = Some(m.start_date);
+                                    }
+                                } else {
+                                    m.end_date = None;
+                                    m.has_end_time = false;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::ToggleIncludeTime => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.has_time = !m.has_time;
+                                if !m.has_time {
+                                    m.has_end_time = false;
+                                } else if m.range_mode {
+                                    m.has_end_time = true;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::ToggleCheckbox => {
+                        if matches!(key, "enter" | "space") {
+                            if let Some(m) = self.event_modal.as_mut() {
+                                m.checkable = !m.checkable;
+                                if !m.checkable {
+                                    m.checked = false;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    EventPopoverControl::ClearButton => {
+                        if matches!(key, "enter" | "space") {
+                            self.event_edit_stage = 0;
+                            self.event_edit_block = None;
+                            self.close_event_modal(cx);
+                        }
+                    }
+                }
             }
-            if handled {
-                self.reset_caret_blink();
-                cx.notify();
+            OverlayKind::AppMenu => {
+                let menus = default_menus();
+                let len = menus.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" | "left" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays.set_focus_index(OverlayKind::AppMenu, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays.set_focus_index(OverlayKind::AppMenu, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(OverlayKind::AppMenu, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays.set_focus_index(OverlayKind::AppMenu, len - 1);
+                        cx.notify();
+                    }
+                    "right" | "enter" | "space" => {
+                        self.set_active_menu(Some(cur), cx);
+                    }
+                    _ => {}
+                }
             }
+            OverlayKind::AppMenuSubmenu { menu_index } => {
+                let menus = default_menus();
+                let Some(menu) = menus.get(menu_index) else {
+                    self.dismiss_top_overlay(cx);
+                    return;
+                };
+                let entries: Vec<_> = menu
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MenuItem::Entry(e) => Some(e),
+                        MenuItem::Separator => None,
+                    })
+                    .collect();
+                let len = entries.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays.set_focus_index(top.kind, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays.set_focus_index(top.kind, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(top.kind, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays.set_focus_index(top.kind, len - 1);
+                        cx.notify();
+                    }
+                    "left" => {
+                        self.dismiss_top_overlay(cx);
+                    }
+                    "right" => {
+                        let next_menu = OverlayManager::step_index(menu_index, menus.len(), 1);
+                        self.set_active_menu(Some(next_menu), cx);
+                    }
+                    "enter" | "space" => {
+                        let action = entries[cur].action.boxed_clone();
+                        self.close_menu(cx);
+                        window.dispatch_action(action, cx);
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::TabContextMenu => {
+                let Some((tab_id, _, _)) = self.tab_context_menu else {
+                    self.remove_overlay(OverlayKind::TabContextMenu);
+                    return;
+                };
+                let other_closable = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.meeting_id != tab_id && !tab.pinned);
+                let len = if other_closable { 4 } else { 3 };
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::TabContextMenu, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::TabContextMenu, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::TabContextMenu, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::TabContextMenu, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        self.close_tab_context_menu(cx);
+                        match cur {
+                            0 => self.toggle_pin_tab(tab_id, cx),
+                            1 => self.create_and_open_meeting(cx),
+                            2 => self.close_tab_by_id(tab_id, cx),
+                            3 if other_closable => self.close_other_tabs(tab_id, cx),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::SidebarItemMenu => {
+                let Some(menu) = self.sidebar_item_menu else {
+                    self.remove_overlay(OverlayKind::SidebarItemMenu);
+                    return;
+                };
+                let len = match menu.target {
+                    SidebarMenuTarget::Space(_) => 3,
+                    SidebarMenuTarget::Folder(_) => 2,
+                };
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::SidebarItemMenu, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::SidebarItemMenu, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::SidebarItemMenu, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::SidebarItemMenu, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        self.close_sidebar_item_menu(cx);
+                        match menu.target {
+                            SidebarMenuTarget::Space(sid) => match cur {
+                                0 => self.open_create_folder_modal(sid, cx),
+                                1 => self.open_rename_space_modal(sid, cx),
+                                2 => self.delete_space(sid, cx),
+                                _ => {}
+                            },
+                            SidebarMenuTarget::Folder(fid) => match cur {
+                                0 => self.open_rename_folder_modal(fid, cx),
+                                1 => self.delete_folder(fid, cx),
+                                _ => {}
+                            },
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::EnhancedMenu => {
+                let len = NOTE_TEMPLATES.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::EnhancedMenu, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::EnhancedMenu, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(OverlayKind::EnhancedMenu, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::EnhancedMenu, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let (Some(mid), Some(tpl)) =
+                            (self.active_meeting_id, NOTE_TEMPLATES.get(cur))
+                        {
+                            let is_active = self
+                                .meetings
+                                .iter()
+                                .find(|m| m.id == mid)
+                                .is_some_and(|m| m.template_id == tpl.id);
+                            if is_active {
+                                self.close_enhanced_menu(cx);
+                            } else {
+                                self.select_meeting_template(mid, tpl.id, cx);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::FolderPicker => {
+                let targets = self.folder_picker_targets();
+                let len = targets.len();
+                if len == 0 {
+                    return;
+                }
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::FolderPicker, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::FolderPicker, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(OverlayKind::FolderPicker, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::FolderPicker, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if let (Some(mid), Some(&(sid, fid))) =
+                            (self.active_meeting_id, targets.get(cur))
+                        {
+                            self.store.update_meeting_folder(mid, sid, fid);
+                            self.meetings = self.store.meetings();
+                            self.mark_home_events_dirty();
+                            self.close_folder_picker(cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::AudioSettings => {
+                let out_base = 1 + self.audio_inputs.len();
+                let model_base = out_base + 1 + self.audio_outputs.len();
+                let models = [
+                    PARAKEET_V3_ID,
+                    COHERE_NANO_Q8_ID,
+                    COHERE_NANO_Q4_ID,
+                    "moonshine-base",
+                    "whisper-base-en",
+                ];
+                let len = model_base + models.len();
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::AudioSettings, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::AudioSettings, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(OverlayKind::AudioSettings, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::AudioSettings, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if cur == 0 {
+                            self.set_input_device(None, cx);
+                        } else if cur < out_base {
+                            if let Some(name) = self.audio_inputs.get(cur - 1).cloned() {
+                                self.set_input_device(Some(name), cx);
+                            }
+                        } else if cur == out_base {
+                            self.set_output_device(None, cx);
+                        } else if cur < model_base {
+                            if let Some(name) = self.audio_outputs.get(cur - out_base - 1).cloned()
+                            {
+                                self.set_output_device(Some(name), cx);
+                            }
+                        } else if let Some(&model_id) = models.get(cur - model_base) {
+                            self.set_selected_asr(model_id, cx);
+                            self.close_transcript_popovers(cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayKind::ModelPicker => {
+                let models = [
+                    PARAKEET_V3_ID,
+                    COHERE_NANO_Q8_ID,
+                    COHERE_NANO_Q4_ID,
+                    "moonshine-base",
+                    "whisper-base-en",
+                ];
+                let len = models.len() + 1; // + "Manage models…"
+                let cur = top.focus_index % len;
+                match key {
+                    "up" => {
+                        let next = OverlayManager::step_index(cur, len, -1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::ModelPicker, next);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let next = OverlayManager::step_index(cur, len, 1);
+                        self.overlays
+                            .set_focus_index(OverlayKind::ModelPicker, next);
+                        cx.notify();
+                    }
+                    "home" => {
+                        self.overlays.set_focus_index(OverlayKind::ModelPicker, 0);
+                        cx.notify();
+                    }
+                    "end" => {
+                        self.overlays
+                            .set_focus_index(OverlayKind::ModelPicker, len - 1);
+                        cx.notify();
+                    }
+                    "enter" | "space" => {
+                        if cur < models.len() {
+                            self.set_selected_asr(models[cur], cx);
+                            self.close_transcript_popovers(cx);
+                        } else {
+                            self.close_transcript_popovers(cx);
+                            self.open_or_focus(TabTarget::Models, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        let key_char = ev.keystroke.key_char.as_deref();
+
+        // Allow global Quit shortcuts to bypass overlay capture.
+        if ((mods.platform || mods.control) && !mods.alt && key == "q")
+            || (mods.alt && key == "f4")
+        {
             return;
         }
 
-        // Dismiss transcript popovers or sidebar item dropdown on Escape
-        if (self.audio_settings_open || self.model_picker_open) && key == "escape" {
-            self.close_transcript_popovers(cx);
+        if self.autoscroll.is_some() && key == "escape" {
+            self.stop_autoscroll(cx);
             return;
         }
-        if self.sidebar_item_menu.is_some() && key == "escape" {
-            self.close_sidebar_item_menu(cx);
+
+        // Unified overlay stack dispatch: route to topmost overlay and swallow all unhandled keys.
+        if let Some(top) = self.overlays.top().copied() {
+            self.handle_overlay_key_down(top, ev, window, cx);
             return;
         }
 
@@ -7231,23 +8497,7 @@ impl RootView {
                                                         cx,
                                                     );
                                                     if this.view_mode == NoteViewMode::Enhanced {
-                                                        this.enhanced_menu_open =
-                                                            !this.enhanced_menu_open;
-                                                        if this.enhanced_menu_open {
-                                                            this.clear_fades_with_prefix("enh-tpl-hov-");
-                                                            this.clear_fades_with_prefix("enh-menu-regen");
-                                                        }
-                                                        this.animate_fade(
-                                                            "enh-menu-fade",
-                                                            if this.enhanced_menu_open {
-                                                                1.0
-                                                            } else {
-                                                                0.0
-                                                            },
-                                                            cx,
-                                                        );
-                                                        this.folder_picker_open = false;
-                                                        cx.notify();
+                                                        this.toggle_enhanced_menu(cx);
                                                     } else {
                                                         this.set_view_mode(
                                                             NoteViewMode::Enhanced,
@@ -7465,10 +8715,7 @@ impl RootView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this.folder_picker_open = !this.folder_picker_open;
-                                            this.enhanced_menu_open = false;
-                                            this.animate_fade("enh-menu-fade", 0.0, cx);
-                                            cx.notify();
+                                            this.toggle_folder_picker(cx);
                                             cx.stop_propagation();
                                         }),
                                     )
@@ -7865,6 +9112,7 @@ impl RootView {
                                         self.selected_output_device.as_deref(),
                                         &self.selected_asr,
                                         &self.model_readiness,
+                                        self.overlays.focus_index_of(OverlayKind::AudioSettings),
                                         self.fade("rec-modal-fade"),
                                     ))
                                 },
@@ -7939,9 +9187,10 @@ impl RootView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                            this.focus_target = FocusTarget::Title;
                                             this.folder_picker_open = false;
+                                            this.remove_overlay(OverlayKind::FolderPicker);
                                             this.close_menu(cx);
+                                            this.focus_target = FocusTarget::Title;
                                             if ev.click_count >= 2 {
                                                 this.title_anchor = Some(0);
                                                 this.title_cursor = title_for_down.chars().count();
@@ -8525,6 +9774,8 @@ impl RootView {
         let show_regen_tt = self.toolbar_tooltip_display.as_deref() == Some("enh-regen")
             && self.toolbar_tooltip_progress > 0.005;
 
+        let focused_idx = self.overlays.focus_index_of(OverlayKind::EnhancedMenu);
+
         deferred(
             div()
                 .id("enhanced-template-menu")
@@ -8545,9 +9796,10 @@ impl RootView {
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(NOTE_TEMPLATES.iter().map(|tpl| {
+                .children(NOTE_TEMPLATES.iter().enumerate().map(|(ti, tpl)| {
                     let tid = tpl.id;
                     let is_active = tid == active_template_id;
+                    let is_focused = focused_idx == Some(ti);
                     let hov_key = format!("enh-tpl-hov-{tid}");
                     let hov_fade = self.fade(&hov_key);
                     div()
@@ -8556,8 +9808,16 @@ impl RootView {
                         .pl(rem(7.))
                         .pr(rem(if is_active { 3. } else { 7. }))
                         .rounded(rem(8.))
+                        .border_1()
+                        .border_color(rgba(if is_focused {
+                            t_copy.accent
+                        } else {
+                            0x00000000
+                        }))
                         .bg(rgba(if is_active {
                             t_copy.popup_item_active()
+                        } else if is_focused {
+                            t_copy.popup_item_hover()
                         } else {
                             with_alpha(t_copy.popup_item_hover(), hov_fade)
                         }))
@@ -8574,9 +9834,7 @@ impl RootView {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 if is_active {
-                                    this.enhanced_menu_open = false;
-                                    this.animate_fade("enh-menu-fade", 0.0, cx);
-                                    cx.notify();
+                                    this.close_enhanced_menu(cx);
                                 } else {
                                     this.select_meeting_template(meeting_id, tid, cx);
                                 }
@@ -8645,8 +9903,7 @@ impl RootView {
                                         cx.listener(|this, _, _, cx| {
                                             this.dismiss_toolbar_tooltip("enh-regen", cx);
                                             this.clear_fades_with_prefix("enh-menu-regen");
-                                            this.enhanced_menu_open = false;
-                                            this.animate_fade("enh-menu-fade", 0.0, cx);
+                                            this.close_enhanced_menu(cx);
                                             this.start_enhancement(cx);
                                             cx.stop_propagation();
                                         }),
@@ -8691,20 +9948,31 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t_copy = *t;
+        let focused_idx = self.overlays.focus_index_of(OverlayKind::FolderPicker);
         let mut rows: Vec<AnyElement> = Vec::new();
         for sp in &self.spaces {
             let sid = sp.id;
             let sp_col = t_copy.tag_color(sp.color).fg;
             let is_space_active = current_folder_id.is_none() && current_space_id == sid;
+            let is_space_focused = focused_idx == Some(rows.len());
             rows.push(
                 div()
                     .id(format!("fp-space-{sid}"))
                     .h(rem(ENTRY_HEIGHT))
                     .px(rem(6.))
                     .rounded(rem(8.))
+                    .border_1()
+                    .border_color(rgba(if is_space_focused {
+                        t_copy.accent
+                    } else {
+                        0x00000000
+                    }))
                     .cursor_pointer()
                     .when(is_space_active, |el| el.bg(rgba(t_copy.popup_item_active())))
-                    .when(!is_space_active, |el| {
+                    .when(!is_space_active && is_space_focused, |el| {
+                        el.bg(rgba(t_copy.popup_item_hover()))
+                    })
+                    .when(!is_space_active && !is_space_focused, |el| {
                         el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
                     })
                     .flex()
@@ -8717,8 +9985,7 @@ impl RootView {
                             this.store.update_meeting_folder(meeting_id, sid, None);
                             this.meetings = this.store.meetings();
                             this.mark_home_events_dirty();
-                            this.folder_picker_open = false;
-                            cx.notify();
+                            this.close_folder_picker(cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -8744,6 +10011,7 @@ impl RootView {
                 let fid = f.id;
                 let col = t_copy.tag_color(f.color).fg;
                 let is_folder_active = current_folder_id == Some(fid);
+                let is_folder_focused = focused_idx == Some(rows.len());
                 rows.push(
                     div()
                         .id(format!("fp-folder-{fid}"))
@@ -8751,9 +10019,18 @@ impl RootView {
                         .pl(rem(20.))
                         .pr(rem(6.))
                         .rounded(rem(8.))
+                        .border_1()
+                        .border_color(rgba(if is_folder_focused {
+                            t_copy.accent
+                        } else {
+                            0x00000000
+                        }))
                         .cursor_pointer()
                         .when(is_folder_active, |el| el.bg(rgba(t_copy.popup_item_active())))
-                        .when(!is_folder_active, |el| {
+                        .when(!is_folder_active && is_folder_focused, |el| {
+                            el.bg(rgba(t_copy.popup_item_hover()))
+                        })
+                        .when(!is_folder_active && !is_folder_focused, |el| {
                             el.hover(|s| s.bg(rgba(t_copy.popup_item_hover())))
                         })
                         .flex()
@@ -8766,8 +10043,7 @@ impl RootView {
                                 this.store.update_meeting_folder(meeting_id, sid, Some(fid));
                                 this.meetings = this.store.meetings();
                                 this.mark_home_events_dirty();
-                                this.folder_picker_open = false;
-                                cx.notify();
+                                this.close_folder_picker(cx);
                                 cx.stop_propagation();
                             }),
                         )
@@ -9315,6 +10591,7 @@ impl Render for RootView {
                 176.0,
                 self.tab_context_menu_progress,
                 entries,
+                self.overlays.focus_index_of(OverlayKind::TabContextMenu),
                 move |_, cx| {
                     let _ = r_dismiss.update(cx, |root, cx| root.close_tab_context_menu(cx));
                 },
@@ -9456,14 +10733,12 @@ impl Render for RootView {
                         || this.slash_menu.is_some()
                     {
                         this.close_menu(cx);
-                        this.folder_picker_open = false;
-                        this.enhanced_menu_open = false;
-                        this.animate_fade("enh-menu-fade", 0.0, cx);
+                        this.close_folder_picker(cx);
+                        this.close_enhanced_menu(cx);
                         this.close_copy_menu(cx);
                         this.close_diarize_menu(cx);
                         this.icon_picker_open = false;
-                        this.audio_settings_open = false;
-                        this.model_picker_open = false;
+                        this.close_transcript_popovers(cx);
                         this.slash_menu = None;
                         cx.notify();
                     }
@@ -9560,11 +10835,17 @@ impl Render for RootView {
             )
             // Peeklet's `dropdown.rs` AppMenu overlay
             .when(self.menu_open || self.menu_animation > 0.01, |el| {
+                let focused_submenu_item = self.active_menu.and_then(|mi| {
+                    self.overlays
+                        .focus_index_of(OverlayKind::AppMenuSubmenu { menu_index: mi })
+                });
                 el.child(
                     deferred(AppMenu {
                         root: root.clone(),
                         active: self.active_menu,
                         animation: self.menu_animation,
+                        focused_menu: self.overlays.focus_index_of(OverlayKind::AppMenu),
+                        focused_submenu_item,
                     })
                     .with_priority(1000),
                 )
@@ -9578,18 +10859,33 @@ impl Render for RootView {
                     root.clone(),
                     menu,
                     self.sidebar_item_menu_progress,
+                    self.overlays.focus_index_of(OverlayKind::SidebarItemMenu),
                     &self.fades,
                     window,
                 ))
             })
             // Centered fade-in Create / Rename Space & Folder modal
             .when_some(self.create_modal.as_ref(), |el, modal| {
+                let sub_popover_focus = if modal.picker_open {
+                    self.overlays
+                        .focus_index_of(OverlayKind::CreateModalIconPicker)
+                } else if modal.space_dropdown_open {
+                    self.overlays
+                        .focus_index_of(OverlayKind::CreateModalSpaceDropdown)
+                } else if modal.template_dropdown_open {
+                    self.overlays
+                        .focus_index_of(OverlayKind::CreateModalTemplateDropdown)
+                } else {
+                    None
+                };
                 el.child(render_create_modal(
                     &t,
                     root.clone(),
                     modal,
                     &self.spaces,
                     self.caret_visible(),
+                    self.current_create_modal_control(),
+                    sub_popover_focus,
                     &self.fades,
                 ))
             })
@@ -9598,6 +10894,7 @@ impl Render for RootView {
                     &t,
                     root.clone(),
                     modal,
+                    self.current_delete_modal_control(),
                     &self.fades,
                 ))
             })
@@ -9606,6 +10903,7 @@ impl Render for RootView {
                     &t,
                     root.clone(),
                     modal,
+                    self.current_event_popover_control(),
                     window,
                 ))
             })
@@ -9624,11 +10922,13 @@ impl Render for RootView {
                     &self.dict_aliases_input,
                     self.dict_focus_field,
                     self.caret_visible(),
+                    self.current_settings_modal_control(),
                     settings_modal_progress,
                     &self.fades,
                 ))
             })
             .when_some(self.speaker_merge_modal.as_ref(), |el, modal| {
+                let sm_ctrl = self.current_speaker_merge_control();
                 el.child(render_speaker_merge_modal(
                     &t,
                     root.clone(),
@@ -9636,6 +10936,7 @@ impl Render for RootView {
                     &self.speakers,
                     self.caret_visible(),
                     self.speaker_merge_scrollbar_drag.is_some(),
+                    sm_ctrl.as_ref(),
                     &self.fades,
                 ))
             })
@@ -11449,6 +12750,510 @@ mod tests {
         assert_eq!(idle_total, 0);
         assert!((120..=170).contains(&rec_total));
         assert!((260..=360).contains(&sample_total));
+    }
+
+    fn key_down_event(key: &str, key_char: Option<&str>, shift: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                key: key.to_string(),
+                key_char: key_char.map(|s| s.to_string()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    fn setup_meeting_in_window(
+        cx: &mut gpui::App,
+    ) -> (gpui::WindowHandle<RootView>, i64, i64, i64) {
+        theme::init(cx, Some(ThemeMode::Light));
+        let store = Store::open_in_memory();
+        let space_id = store.spaces()[0].id;
+        let folder_id = store.create_folder(space_id, "Engineering", "folder", 1, "", "enhanced");
+        let meeting_id = store.create_meeting(
+            space_id,
+            Some(folder_id),
+            "Standup",
+            0,
+            "",
+            0,
+            "Initial note",
+            "",
+        );
+        let win = cx
+            .open_window(gpui::WindowOptions::default(), |_window, cx| {
+                cx.new(|cx| {
+                    let mut root = RootView::new(cx, store);
+                    root.open_or_focus(TabTarget::Meeting(meeting_id), cx);
+                    root.focus_target = FocusTarget::Notes;
+                    root
+                })
+            })
+            .expect("open headless window");
+        (win, space_id, folder_id, meeting_id)
+    }
+
+    #[test]
+    fn overlay_stack_traps_keys_without_leaking_to_editor_or_title() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                assert_eq!(root.note_doc.to_markdown(), "Initial note");
+                assert_eq!(
+                    root.meetings
+                        .iter()
+                        .find(|m| m.id == meeting_id)
+                        .unwrap()
+                        .title,
+                    "Standup"
+                );
+
+                // Exercise every top-level overlay: printable keys, backspace, tab must not leak.
+                let overlay_openers: Vec<(&str, Box<dyn Fn(&mut RootView, &mut Context<RootView>)>)> =
+                    vec![
+                        ("AppMenu", Box::new(|r, cx| r.toggle_menu(cx))),
+                        (
+                            "TabContextMenu",
+                            Box::new(move |r, cx| r.open_tab_context_menu(meeting_id, 10.0, 10.0, cx)),
+                        ),
+                        (
+                            "SidebarItemMenu",
+                            Box::new(move |r, cx| {
+                                r.toggle_sidebar_item_menu(
+                                    SidebarMenuTarget::Space(space_id),
+                                    10.0,
+                                    10.0,
+                                    cx,
+                                )
+                            }),
+                        ),
+                        ("EnhancedMenu", Box::new(|r, cx| r.toggle_enhanced_menu(cx))),
+                        ("FolderPicker", Box::new(|r, cx| r.toggle_folder_picker(cx))),
+                        ("AudioSettings", Box::new(|r, cx| r.toggle_audio_settings(cx))),
+                        ("ModelPicker", Box::new(|r, cx| r.toggle_model_picker(cx))),
+                        (
+                            "EventPopover",
+                            Box::new(move |r, cx| {
+                                r.open_event_modal(
+                                    EventSource::NoteBlock {
+                                        meeting_id,
+                                        is_enhanced: false,
+                                        block_idx: 0,
+                                    },
+                                    "Sync".into(),
+                                    None,
+                                    false,
+                                    false,
+                                    cx,
+                                )
+                            }),
+                        ),
+                        (
+                            "DeleteModal",
+                            Box::new(move |r, cx| r.open_delete_meeting_modal(meeting_id, cx)),
+                        ),
+                        (
+                            "CreateModal",
+                            Box::new(|r, cx| r.open_create_space_modal(cx)),
+                        ),
+                        ("SettingsModal", Box::new(|r, cx| r.toggle_settings(cx))),
+                    ];
+
+                for (name, opener) in overlay_openers {
+                    root.focus_target = FocusTarget::Title;
+                    opener(root, cx);
+                    assert!(
+                        !root.overlays.is_empty(),
+                        "{name} must push onto OverlayManager"
+                    );
+                    root.handle_key_down(&key_down_event("a", Some("a"), false), window, cx);
+                    root.handle_key_down(&key_down_event("backspace", None, false), window, cx);
+                    root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+
+                    // Dismiss via Escape and verify FocusTarget::Title is restored immediately
+                    // (even if fade-out animation sets `closing = true`).
+                    root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                    assert!(
+                        root.overlays.is_empty(),
+                        "{name} must release overlay stack immediately on Escape"
+                    );
+                    assert_eq!(
+                        root.focus_target,
+                        FocusTarget::Title,
+                        "{name} must restore saved FocusTarget on close"
+                    );
+                    assert_eq!(
+                        root.note_doc.to_markdown(),
+                        "Initial note",
+                        "{name} leaked keystrokes to note_doc"
+                    );
+                    assert_eq!(
+                        root.meetings
+                            .iter()
+                            .find(|m| m.id == meeting_id)
+                            .unwrap()
+                            .title,
+                        "Standup",
+                        "{name} leaked keystrokes to meeting title"
+                    );
+                }
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn nested_escape_pops_only_topmost_overlay_and_restores_focus_on_last() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                // 1) CreateModal + nested IconPicker / SpaceDropdown / TemplateDropdown
+                root.focus_target = FocusTarget::Title;
+                root.open_create_folder_modal(space_id, cx);
+                assert_eq!(root.overlays.len(), 1);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::CreateModal);
+
+                root.toggle_modal_icon_picker(cx);
+                assert_eq!(root.overlays.len(), 2);
+                assert_eq!(
+                    root.overlays.top().unwrap().kind,
+                    OverlayKind::CreateModalIconPicker
+                );
+
+                // First Escape pops ONLY the icon picker; create_modal remains open.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(root.overlays.len(), 1);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::CreateModal);
+                assert!(!root.create_modal.as_ref().unwrap().picker_open);
+                assert!(!root.create_modal.as_ref().unwrap().closing);
+
+                // Nested space dropdown
+                root.toggle_modal_space_dropdown(cx);
+                assert_eq!(
+                    root.overlays.top().unwrap().kind,
+                    OverlayKind::CreateModalSpaceDropdown
+                );
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::CreateModal);
+                assert!(!root.create_modal.as_ref().unwrap().space_dropdown_open);
+
+                // Nested template dropdown
+                root.toggle_modal_template_dropdown(cx);
+                assert_eq!(
+                    root.overlays.top().unwrap().kind,
+                    OverlayKind::CreateModalTemplateDropdown
+                );
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::CreateModal);
+                assert!(!root.create_modal.as_ref().unwrap().template_dropdown_open);
+
+                // Final Escape closes CreateModal and restores FocusTarget::Title immediately
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+                assert!(root.create_modal.as_ref().unwrap().closing);
+                assert_eq!(root.focus_target, FocusTarget::Title);
+
+                // 2) AppMenu + AppMenuSubmenu nested Escape
+                root.focus_target = FocusTarget::Notes;
+                root.toggle_menu(cx);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::AppMenu);
+                root.handle_key_down(&key_down_event("right", None, false), window, cx);
+                assert_eq!(root.overlays.len(), 2);
+                assert_eq!(
+                    root.overlays.top().unwrap().kind,
+                    OverlayKind::AppMenuSubmenu { menu_index: 0 }
+                );
+                // First Escape pops submenu only
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(root.menu_open);
+                assert!(root.active_menu.is_none());
+                assert_eq!(root.overlays.len(), 1);
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::AppMenu);
+                // Second Escape closes AppMenu and restores FocusTarget::Notes
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(!root.menu_open);
+                assert!(root.overlays.is_empty());
+                assert_eq!(root.focus_target, FocusTarget::Notes);
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn modal_focus_rings_cycle_with_tab_and_shift_tab() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                // CreateModal (Folder) ring wrap-around
+                root.open_create_folder_modal(space_id, cx);
+                let expected = create_modal_focus_ring(CreateModalKind::Folder { space_id });
+                for ctrl in &expected {
+                    assert_eq!(root.current_create_modal_control(), Some(*ctrl));
+                    root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                }
+                // Wrapped back to NameInput
+                assert_eq!(
+                    root.current_create_modal_control(),
+                    Some(CreateModalControl::NameInput)
+                );
+                // Shift+Tab wraps to CloseButton
+                root.handle_key_down(&key_down_event("tab", None, true), window, cx);
+                assert_eq!(
+                    root.current_create_modal_control(),
+                    Some(CreateModalControl::CloseButton)
+                );
+                // Enter on CloseButton closes the modal
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+
+                // DeleteModal ring wrap-around
+                root.open_delete_meeting_modal(meeting_id, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::CancelButton)
+                );
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::ConfirmButton)
+                );
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::CloseButton)
+                );
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::CancelButton)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+
+                // SettingsModal ring + switching to Dictionary via keyboard
+                root.toggle_settings(cx);
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::NavAppearance)
+                );
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::NavDictionary)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(root.settings_tab, SettingsTab::Dictionary);
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::DictTermInput)
+                );
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn event_popover_tab_focus_ring_no_save_on_tab_and_calendar_arrows() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                root.open_event_modal(
+                    EventSource::NoteBlock {
+                        meeting_id,
+                        is_enhanced: false,
+                        block_idx: 0,
+                    },
+                    "Sprint Review".into(),
+                    None,
+                    false,
+                    false,
+                    cx,
+                );
+                let initial_date = root.event_modal.as_ref().unwrap().start_date;
+
+                // Printable keys must NOT mutate unrendered m.title or background notes.
+                root.handle_key_down(&key_down_event("z", Some("z"), false), window, cx);
+                root.handle_key_down(&key_down_event("q", Some("q"), false), window, cx);
+                assert_eq!(
+                    root.event_modal.as_ref().unwrap().title.as_str(),
+                    "Sprint Review"
+                );
+                assert_eq!(root.note_doc.to_markdown(), "Initial note");
+
+                // Tab must cycle focus ring and NOT save/close the popover.
+                assert_eq!(
+                    root.current_event_popover_control(),
+                    Some(EventPopoverControl::StartDatePill)
+                );
+                while root.current_event_popover_control() != Some(EventPopoverControl::CalendarGrid)
+                {
+                    root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                    assert!(
+                        root.event_modal.is_some(),
+                        "Tab must not save/dismiss event_popover"
+                    );
+                }
+
+                // Arrow keys + Enter on CalendarGrid move focused_date and pick the date.
+                root.handle_key_down(&key_down_event("right", None, false), window, cx);
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(
+                    root.event_modal.as_ref().unwrap().start_date,
+                    initial_date + chrono::Duration::days(8)
+                );
+
+                // Tab to ToggleEndDate and press Space to enable range_mode
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_event_popover_control(),
+                    Some(EventPopoverControl::ToggleEndDate)
+                );
+                root.handle_key_down(&key_down_event("space", Some(" "), false), window, cx);
+                assert!(root.event_modal.as_ref().unwrap().range_mode);
+
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(root.event_modal.is_none());
+                assert!(root.overlays.is_empty());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn menu_and_picker_arrow_home_end_enter_space_navigation() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, _folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                // 1) FolderPicker: Home -> index 0 (space root), Enter assigns meeting to space root
+                root.toggle_folder_picker(cx);
+                root.handle_key_down(&key_down_event("home", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::FolderPicker),
+                    Some(0)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(!root.folder_picker_open);
+                assert!(root.overlays.is_empty());
+                assert_eq!(
+                    root.meetings
+                        .iter()
+                        .find(|m| m.id == meeting_id)
+                        .unwrap()
+                        .folder_id,
+                    None
+                );
+
+                // 2) EnhancedMenu: End/Home/Down + Enter selects template
+                root.toggle_enhanced_menu(cx);
+                root.handle_key_down(&key_down_event("end", None, false), window, cx);
+                let last_tpl_idx = NOTE_TEMPLATES.len() - 1;
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::EnhancedMenu),
+                    Some(last_tpl_idx)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(
+                    root.meetings
+                        .iter()
+                        .find(|m| m.id == meeting_id)
+                        .unwrap()
+                        .template_id,
+                    NOTE_TEMPLATES[last_tpl_idx].id
+                );
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(!root.enhanced_menu_open);
+
+                // 3) TabContextMenu: Home + Enter toggles pin
+                root.open_tab_context_menu(meeting_id, 12.0, 12.0, cx);
+                assert!(!root.tabs.iter().find(|t| t.meeting_id == meeting_id).unwrap().pinned);
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::TabContextMenu),
+                    Some(1)
+                );
+                root.handle_key_down(&key_down_event("home", None, false), window, cx);
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(root.tabs.iter().find(|t| t.meeting_id == meeting_id).unwrap().pinned);
+                assert!(root.tab_context_menu.is_none());
+
+                // 4) SidebarItemMenu: Down to Rename (idx 1) + Space opens CreateModal
+                root.toggle_sidebar_item_menu(SidebarMenuTarget::Space(space_id), 10.0, 10.0, cx);
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::SidebarItemMenu),
+                    Some(1)
+                );
+                root.handle_key_down(&key_down_event("space", Some(" "), false), window, cx);
+                assert!(root.sidebar_item_menu.is_none());
+                assert!(root.create_modal.is_some());
+                assert_eq!(root.overlays.top().unwrap().kind, OverlayKind::CreateModal);
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+
+                // 5) ModelPicker: Down/End focuses "Manage models…" (idx 5) + Enter opens Models page & closes
+                root.toggle_model_picker(cx);
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::ModelPicker),
+                    Some(1)
+                );
+                root.handle_key_down(&key_down_event("end", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::ModelPicker),
+                    Some(5)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(root.active_page, Some(TabTarget::Models));
+                assert!(!root.model_picker_open);
+                assert!(root.overlays.is_empty());
+
+                // 6) AudioSettings: Down/Home + Enter selects System Default input without leaking
+                root.toggle_audio_settings(cx);
+                root.audio_inputs = vec!["USB Mic".to_string()];
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.focus_index_of(OverlayKind::AudioSettings),
+                    Some(1)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(root.selected_input_device.as_deref(), Some("USB Mic"));
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(!root.audio_settings_open);
+                assert!(root.overlays.is_empty());
+            })
+            .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
 

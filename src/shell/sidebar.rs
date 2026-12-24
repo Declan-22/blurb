@@ -787,6 +787,7 @@ pub fn render_sidebar_item_menu(
     root: WeakEntity<RootView>,
     menu: SidebarItemMenu,
     progress: f32,
+    focused_index: Option<usize>,
     fades: &HashMap<String, f32>,
     window: &Window,
 ) -> AnyElement {
@@ -831,15 +832,23 @@ pub fn render_sidebar_item_menu(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
+    let mut item_idx = 0usize;
     if let SidebarMenuTarget::Space(space_id) = menu.target {
+        let is_focused = focused_index == Some(item_idx);
+        item_idx += 1;
         panel = panel.child(
             div()
                 .id("sb-menu-create-folder")
                 .h(rem(ENTRY_HEIGHT))
                 .px(rem(6.))
                 .rounded(rem(8.))
+                .border_1()
+                .border_color(rgba(if is_focused { t_copy.accent } else { 0x00000000 }))
                 .cursor_pointer()
-                .bg(rgba(with_alpha(t_copy.bg_hover, create_fade)))
+                .bg(rgba(with_alpha(
+                    t_copy.bg_hover,
+                    if is_focused { 1.0 } else { create_fade },
+                )))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -890,6 +899,10 @@ pub fn render_sidebar_item_menu(
         SidebarMenuTarget::Folder(_) => "Delete folder",
     };
 
+    let rename_focused = focused_index == Some(item_idx);
+    item_idx += 1;
+    let delete_focused = focused_index == Some(item_idx);
+
     panel = panel
         .child(
             div()
@@ -897,8 +910,13 @@ pub fn render_sidebar_item_menu(
                 .h(rem(ENTRY_HEIGHT))
                 .px(rem(6.))
                 .rounded(rem(8.))
+                .border_1()
+                .border_color(rgba(if rename_focused { t_copy.accent } else { 0x00000000 }))
                 .cursor_pointer()
-                .bg(rgba(with_alpha(t_copy.bg_hover, rename_fade)))
+                .bg(rgba(with_alpha(
+                    t_copy.bg_hover,
+                    if rename_focused { 1.0 } else { rename_fade },
+                )))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -950,8 +968,13 @@ pub fn render_sidebar_item_menu(
                 .h(rem(ENTRY_HEIGHT))
                 .px(rem(6.))
                 .rounded(rem(8.))
+                .border_1()
+                .border_color(rgba(if delete_focused { delete_red } else { 0x00000000 }))
                 .cursor_pointer()
-                .bg(rgba(with_alpha(delete_hover_bg, delete_fade)))
+                .bg(rgba(with_alpha(
+                    delete_hover_bg,
+                    if delete_focused { 1.0 } else { delete_fade },
+                )))
                 .flex()
                 .flex_row()
                 .items_center()

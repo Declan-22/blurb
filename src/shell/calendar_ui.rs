@@ -54,6 +54,7 @@ pub struct EventModalState {
     pub end_min: u32,
     pub view_year: i32,
     pub view_month: u32,
+    pub focused_date: NaiveDate,
     pub anchor: Option<(f32, f32)>,
     pub progress: f32,
     pub closing: bool,
@@ -80,6 +81,7 @@ impl EventModalState {
             end_min: 0,
             view_year: default_date.year(),
             view_month: default_date.month(),
+            focused_date: default_date,
             anchor: None,
             progress: 0.0,
             closing: false,
@@ -136,6 +138,7 @@ impl EventModalState {
             end_min,
             view_year: start_date.year(),
             view_month: start_date.month(),
+            focused_date: start_date,
             anchor: None,
             progress: 0.0,
             closing: false,
@@ -184,6 +187,14 @@ impl EventModalState {
         }
         self.view_year = date.year();
         self.view_month = date.month();
+        self.focused_date = date;
+    }
+
+    pub fn move_focused_date(&mut self, delta_days: i64) {
+        let next = self.focused_date + Duration::days(delta_days);
+        self.focused_date = next;
+        self.view_year = next.year();
+        self.view_month = next.month();
     }
 
     pub fn step_start_time(&mut self, delta_mins: i32) {

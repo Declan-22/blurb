@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::calendar_ui::EventModalState;
+use super::overlay_manager::EventPopoverControl;
 use super::root::RootView;
 use crate::events::format_12h;
 use crate::theme::{FONT_MONO, FONT_UI, Theme, rem, with_alpha};
@@ -25,6 +26,7 @@ pub fn render_event_popover(
     t: &Theme,
     root: WeakEntity<RootView>,
     state: &EventModalState,
+    focused_control: Option<EventPopoverControl>,
     window: &Window,
 ) -> AnyElement {
     let today = Local::now().date_naive();
@@ -127,7 +129,9 @@ pub fn render_event_popover(
                         "ep-start",
                         &start_date_str,
                         state.has_time.then_some(start_time_str.as_str()),
-                        true,
+                        focused_control == Some(EventPopoverControl::StartDatePill),
+                        focused_control == Some(EventPopoverControl::StartTimeDec),
+                        focused_control == Some(EventPopoverControl::StartTimeInc),
                         root_st_dec,
                         root_st_inc,
                         true,
@@ -140,7 +144,9 @@ pub fn render_event_popover(
                             &end_date_str,
                             (state.has_time && state.has_end_time)
                                 .then_some(end_time_str.as_str()),
-                            false,
+                            focused_control == Some(EventPopoverControl::EndDatePill),
+                            focused_control == Some(EventPopoverControl::EndTimeDec),
+                            focused_control == Some(EventPopoverControl::EndTimeInc),
                             root_et_dec,
                             root_et_inc,
                             false,
@@ -177,6 +183,15 @@ pub fn render_event_popover(
                                             .py(rem(2.))
                                             .rounded(rem(5.))
                                             .cursor_pointer()
+                                            .when(
+                                                focused_control
+                                                    == Some(EventPopoverControl::NowButton),
+                                                |el| {
+                                                    el.bg(rgba(t.accent_bg))
+                                                        .border_1()
+                                                        .border_color(rgba(t.accent))
+                                                },
+                                            )
                                             .hover(|s| s.bg(rgba(t.bg_hover)))
                                             .font_family(FONT_UI)
                                             .text_size(rem(12.))
@@ -203,6 +218,15 @@ pub fn render_event_popover(
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
+                                            .when(
+                                                focused_control
+                                                    == Some(EventPopoverControl::PrevMonthButton),
+                                                |el| {
+                                                    el.bg(rgba(t.accent_bg))
+                                                        .border_1()
+                                                        .border_color(rgba(t.accent))
+                                                },
+                                            )
                                             .hover(|s| s.bg(rgba(t.bg_hover)))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 let _ = root_prev.update(cx, |r, cx| {
@@ -231,6 +255,15 @@ pub fn render_event_popover(
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
+                                            .when(
+                                                focused_control
+                                                    == Some(EventPopoverControl::NextMonthButton),
+                                                |el| {
+                                                    el.bg(rgba(t.accent_bg))
+                                                        .border_1()
+                                                        .border_color(rgba(t.accent))
+                                                },
+                                            )
                                             .hover(|s| s.bg(rgba(t.bg_hover)))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 let _ = root_next.update(cx, |r, cx| {
@@ -292,10 +325,15 @@ pub fn render_event_popover(
                                                 cell_date > state.start_date && cell_date < ed
                                             });
                                         let is_cell_today = cell_date == today;
+                                        let is_cell_focused = focused_control
+                                            == Some(EventPopoverControl::CalendarGrid)
+                                            && cell_date == state.focused_date;
                                         let root_d = root_w.clone();
 
                                         let bg = if is_start || is_end {
                                             t.accent
+                                        } else if is_cell_focused {
+                                            t.accent_bg
                                         } else if in_range {
                                             t.accent_bg
                                         } else {
@@ -317,9 +355,24 @@ pub fn render_event_popover(
                                             .h(rem(27.))
                                             .rounded(rem(6.))
                                             .bg(rgba(bg))
-                                            .when(is_cell_today && !is_start && !is_end, |el| {
-                                                el.border_1().border_color(rgba(t.accent_border))
+                                            .when(is_cell_focused, |el| {
+                                                el.border(px(1.5)).border_color(rgba(
+                                                    if is_start || is_end {
+                                                        t.text_primary
+                                                    } else {
+                                                        t.accent
+                                                    },
+                                                ))
                                             })
+                                            .when(
+                                                !is_cell_focused
+                                                    && is_cell_today
+                                                    && !is_start
+                                                    && !is_end,
+                                                |el| {
+                                                    el.border_1().border_color(rgba(t.accent_border))
+                                                },
+                                            )
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -367,6 +420,7 @@ pub fn render_event_popover(
                                 "ep-tog-end",
                                 "End date",
                                 state.range_mode,
+                                focused_control == Some(EventPopoverControl::ToggleEndDate),
                                 move |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         m.range_mode = !m.range_mode;
@@ -385,6 +439,7 @@ pub fn render_event_popover(
                                 "ep-tog-time",
                                 "Include time",
                                 state.has_time,
+                                focused_control == Some(EventPopoverControl::ToggleIncludeTime),
                                 move |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         m.has_time = !m.has_time;
@@ -402,6 +457,7 @@ pub fn render_event_popover(
                                 "ep-tog-chk",
                                 "Checkbox",
                                 state.checkable,
+                                focused_control == Some(EventPopoverControl::ToggleCheckbox),
                                 move |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         m.checkable = !m.checkable;
@@ -423,6 +479,14 @@ pub fn render_event_popover(
                             .flex()
                             .items_center()
                             .cursor_pointer()
+                            .when(
+                                focused_control == Some(EventPopoverControl::ClearButton),
+                                |el| {
+                                    el.bg(rgba(t.accent_bg))
+                                        .border_1()
+                                        .border_color(rgba(t.accent))
+                                },
+                            )
                             .hover(|s| s.bg(rgba(t.bg_hover)))
                             .font_family(FONT_UI)
                             .text_size(rem(12.5))
@@ -454,6 +518,8 @@ fn render_date_time_pill(
     date_label: &str,
     time_label: Option<&str>,
     focused: bool,
+    dec_focused: bool,
+    inc_focused: bool,
     root_dec: WeakEntity<RootView>,
     root_inc: WeakEntity<RootView>,
     is_start: bool,
@@ -496,6 +562,11 @@ fn render_date_time_pill(
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .when(dec_focused, |el| {
+                                el.bg(rgba(t.accent_bg))
+                                    .border_1()
+                                    .border_color(rgba(t.accent))
+                            })
                             .hover(|s| s.bg(rgba(t.bg_hover)))
                             .font_family(FONT_MONO)
                             .text_size(rem(11.))
@@ -532,6 +603,11 @@ fn render_date_time_pill(
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .when(inc_focused, |el| {
+                                el.bg(rgba(t.accent_bg))
+                                    .border_1()
+                                    .border_color(rgba(t.accent))
+                            })
                             .hover(|s| s.bg(rgba(t.bg_hover)))
                             .font_family(FONT_MONO)
                             .text_size(rem(11.))
@@ -561,6 +637,7 @@ fn render_toggle_row(
     id: &'static str,
     label: &'static str,
     on: bool,
+    focused: bool,
     on_toggle: impl Fn(&mut RootView, &mut gpui::Context<RootView>) + 'static,
     root: WeakEntity<RootView>,
 ) -> AnyElement {
@@ -571,6 +648,11 @@ fn render_toggle_row(
         .px(rem(6.))
         .rounded(rem(6.))
         .cursor_pointer()
+        .when(focused, |el| {
+            el.bg(rgba(t.accent_bg))
+                .border_1()
+                .border_color(rgba(t.accent))
+        })
         .hover(|s| s.bg(rgba(t.bg_hover)))
         .flex()
         .flex_row()

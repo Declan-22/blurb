@@ -2889,7 +2889,7 @@ pub fn render_enhanced_view(
     let total_list_h = (cum_y_rem - row_gap_rem).max(0.0);
     let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale).max(700.0);
     let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
-    let overscan_rem = 450.0_f32;
+    let overscan_rem = 200.0_f32;
     let min_vis_y = (scroll_y_rem - overscan_rem).max(0.0);
     let max_vis_y = scroll_y_rem + vp_h_rem + overscan_rem;
 
@@ -3155,6 +3155,7 @@ pub fn render_enhanced_view(
                     match b.kind {
                         BlockKind::Heading => div()
                             .id(format!("enh-hdg-{idx}"))
+                            .w_full()
                             .when(vis_idx > 0, |el| el.mt(rem(14.)))
                             .mb(rem(2.))
                             .cursor_text()
@@ -3166,6 +3167,7 @@ pub fn render_enhanced_view(
                             .into_any_element(),
                         BlockKind::Heading2 => div()
                             .id(format!("enh-hdg2-{idx}"))
+                            .w_full()
                             .when(vis_idx > 0, |el| el.mt(rem(9.)))
                             .mb(rem(1.))
                             .cursor_text()
@@ -3185,6 +3187,7 @@ pub fn render_enhanced_view(
                             let root_h = root.clone();
                             div()
                                 .id(format!("enh-chk-{idx}"))
+                                .w_full()
                                 .relative()
                                 .pl(rem(4.0 + b.indent as f32 * 20.0))
                                 .py(rem(1.5))
@@ -3287,6 +3290,7 @@ pub fn render_enhanced_view(
                             let root_h = root.clone();
                             let mut row = div()
                                 .id(format!("enh-evt-{idx}"))
+                                .w_full()
                                 .relative()
                                 .pl(rem(if checked.is_some() {
                                     4.0 + b.indent as f32 * 20.0
@@ -3416,6 +3420,7 @@ pub fn render_enhanced_view(
                             let root_h = root.clone();
                             div()
                                 .id(format!("enh-bul-{idx}"))
+                                .w_full()
                                 .relative()
                                 .pl(rem(4.0 + b.indent as f32 * 20.0))
                                 .py(rem(1.5))
@@ -3479,6 +3484,7 @@ pub fn render_enhanced_view(
                             let root_h = root.clone();
                             div()
                                 .id(format!("enh-par-{idx}"))
+                                .w_full()
                                 .relative()
                                 .px(rem(4.))
                                 .py(rem(1.5))

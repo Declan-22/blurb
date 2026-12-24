@@ -7,7 +7,10 @@
 //! - Live icon badge: clean Komma mark when idle; adds a crisp red recording dot when capturing.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -26,8 +29,90 @@ struct TrayStatus {
     title: String,
 }
 
+#[derive(Default)]
+struct CommandQueueState {
+    pending: VecDeque<TrayCommand>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct TrayCommandQueue {
+    state: Mutex<CommandQueueState>,
+}
+
+impl TrayCommandQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CommandQueueState::default()),
+        }
+    }
+
+    fn push(&self, cmd: TrayCommand) {
+        let waker = if let Ok(mut state) = self.state.lock() {
+            if state.closed {
+                return;
+            }
+            state.pending.push_back(cmd);
+            state.waker.take()
+        } else {
+            None
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn drain(&self) -> Vec<TrayCommand> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state.pending.drain(..).collect()
+    }
+
+    fn close(&self) {
+        let waker = if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.waker.take()
+        } else {
+            None
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn next_batch(self: &Arc<Self>) -> NextCommandsFuture {
+        NextCommandsFuture {
+            queue: Arc::clone(self),
+        }
+    }
+}
+
+pub struct NextCommandsFuture {
+    queue: Arc<TrayCommandQueue>,
+}
+
+impl Future for NextCommandsFuture {
+    type Output = Option<Vec<TrayCommand>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Ok(mut state) = self.queue.state.lock() else {
+            return Poll::Ready(None);
+        };
+        if !state.pending.is_empty() {
+            let batch: Vec<TrayCommand> = state.pending.drain(..).collect();
+            return Poll::Ready(Some(batch));
+        }
+        if state.closed {
+            return Poll::Ready(None);
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 struct SharedTray {
-    commands: Mutex<VecDeque<TrayCommand>>,
+    commands: Arc<TrayCommandQueue>,
     status: Mutex<TrayStatus>,
     #[cfg(target_os = "windows")]
     tray_hwnd: std::sync::atomic::AtomicIsize,
@@ -40,7 +125,7 @@ static TRAY_GLOBAL: OnceLock<Arc<SharedTray>> = OnceLock::new();
 fn shared() -> &'static Arc<SharedTray> {
     TRAY_GLOBAL.get_or_init(|| {
         Arc::new(SharedTray {
-            commands: Mutex::new(VecDeque::new()),
+            commands: Arc::new(TrayCommandQueue::new()),
             status: Mutex::new(TrayStatus::default()),
             #[cfg(target_os = "windows")]
             tray_hwnd: std::sync::atomic::AtomicIsize::new(0),
@@ -77,13 +162,12 @@ pub fn show_main_window() {
 /// Update the tray icon (red recording dot) and hover tooltip when recording state changes.
 pub fn set_recording_state(recording: bool, title: &str) {
     let sh = shared();
+    let trimmed = title.trim();
     let changed = if let Ok(mut st) = sh.status.lock() {
-        let next = TrayStatus {
-            recording,
-            title: title.trim().to_string(),
-        };
-        if *st != next {
-            *st = next;
+        if st.recording != recording || st.title != trimmed {
+            st.recording = recording;
+            st.title.clear();
+            st.title.push_str(trimmed);
             true
         } else {
             false
@@ -97,16 +181,26 @@ pub fn set_recording_state(recording: bool, title: &str) {
     }
 }
 
+/// Push a command into the tray wake queue (waking any awaiting receiver).
+#[allow(dead_code)]
+pub(crate) fn push_command(cmd: TrayCommand) {
+    shared().commands.push(cmd);
+}
+
+/// Asynchronously wait for the next batch of tray commands, returning `None` after `shutdown()`.
+pub fn next_commands() -> NextCommandsFuture {
+    shared().commands.next_batch()
+}
+
 /// Drain pending tray commands on the GPUI UI thread.
+#[allow(dead_code)]
 pub fn drain_commands() -> Vec<TrayCommand> {
-    let Ok(mut q) = shared().commands.lock() else {
-        return Vec::new();
-    };
-    q.drain(..).collect()
+    shared().commands.drain()
 }
 
 /// Remove the system tray icon cleanly before exiting.
 pub fn shutdown() {
+    shared().commands.close();
     #[cfg(target_os = "windows")]
     win::shutdown_tray();
 }
@@ -114,6 +208,7 @@ pub fn shutdown() {
 /// Returns true if the left or right mouse button is currently pressed while the cursor
 /// is outside the given logical screen rectangle `(x, y, w, h)` (used to dismiss the custom
 /// tray popup immediately on any outside click — even on the Windows taskbar or desktop).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn is_mouse_down_outside_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -526,9 +621,7 @@ mod win {
     }
 
     fn push_command(cmd: TrayCommand) {
-        if let Ok(mut q) = shared().commands.lock() {
-            q.push_back(cmd);
-        }
+        super::push_command(cmd);
     }
 
     unsafe fn apply_tray_status(hwnd: HWND) {
@@ -776,5 +869,99 @@ mod win {
             let cy = pt.y as f32 / scale;
             cx < rx || cx > rx + rw || cy < ry || cy > ry + rh
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn counting_waker(counter: Arc<AtomicUsize>) -> Waker {
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+            let cloned = Arc::clone(&arc);
+            let _ = Arc::into_raw(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake_fn(ptr: *const ()) {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+            arc.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn wake_by_ref_fn(ptr: *const ()) {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+            arc.fetch_add(1, Ordering::SeqCst);
+            let _ = Arc::into_raw(arc);
+        }
+        unsafe fn drop_fn(ptr: *const ()) {
+            let _ = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+        }
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(counter) as *const (), &VTABLE)) }
+    }
+
+    #[test]
+    fn tray_command_queue_wakes_preserves_fifo_and_closes_cleanly() {
+        let queue = Arc::new(TrayCommandQueue::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Empty queue returns Pending and registers waker.
+        let mut fut = queue.next_batch();
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // 2. Pushing commands wakes the awaiting future once and preserves FIFO order.
+        queue.push(TrayCommand::ShowWindow);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        queue.push(TrayCommand::OpenContextMenu { x: 100, y: 200 });
+        queue.push(TrayCommand::NewNote);
+        // Waker was already taken on first push; subsequent pushes before poll don't double-wake.
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Some(vec![
+                TrayCommand::ShowWindow,
+                TrayCommand::OpenContextMenu { x: 100, y: 200 },
+                TrayCommand::NewNote,
+            ]))
+        );
+
+        // 3. Subsequent poll on empty queue returns Pending again, and close() wakes with None.
+        let mut fut2 = queue.next_batch();
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending);
+        queue.close();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(None));
+
+        // 4. Pushes after close are ignored.
+        queue.push(TrayCommand::Quit);
+        let mut fut3 = queue.next_batch();
+        assert_eq!(Pin::new(&mut fut3).poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn tray_command_queue_drains_remaining_commands_before_returning_none_on_close() {
+        let queue = Arc::new(TrayCommandQueue::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+
+        queue.push(TrayCommand::OpenSettings);
+        queue.push(TrayCommand::Quit);
+        queue.close();
+
+        let mut fut1 = queue.next_batch();
+        assert_eq!(
+            Pin::new(&mut fut1).poll(&mut cx),
+            Poll::Ready(Some(vec![TrayCommand::OpenSettings, TrayCommand::Quit]))
+        );
+
+        let mut fut2 = queue.next_batch();
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(None));
     }
 }

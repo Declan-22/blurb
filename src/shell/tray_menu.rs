@@ -2,6 +2,7 @@
 //! Styled cleanly with Komma's active Light/Dark theme, crisp custom SVGs, exact
 //! pixel-tight vertical padding, and instant click-anywhere-outside dismissal.
 
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -62,6 +63,8 @@ pub struct TrayMenuView {
     is_recording: bool,
     recording_title: String,
     hovered_idx: Option<usize>,
+    #[cfg(target_os = "windows")]
+    _outside_click_task: Option<gpui::Task<()>>,
 }
 
 impl TrayMenuView {
@@ -134,26 +137,33 @@ impl TrayMenuView {
                             }
                         })
                         .detach();
-                        // 2. Global outside left/right click watcher (catches taskbar & desktop clicks immediately)
-                        let opened_at = Instant::now();
-                        cx.spawn_in(window, async move |_this, cx| {
-                            loop {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(25))
-                                    .await;
-                                if opened_at.elapsed() < Duration::from_millis(140) {
-                                    continue;
+                        // 2. Global outside left/right click watcher (catches taskbar & desktop clicks immediately).
+                        // Owned by `TrayMenuView` so closing or replacing the popup cancels the timer automatically.
+                        #[cfg(target_os = "windows")]
+                        let _outside_click_task = {
+                            let opened_at = Instant::now();
+                            Some(cx.spawn_in(window, async move |_this, cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(25))
+                                        .await;
+                                    if opened_at.elapsed() < Duration::from_millis(140) {
+                                        continue;
+                                    }
+                                    if crate::tray::is_mouse_down_outside_rect(
+                                        x,
+                                        y,
+                                        TRAY_MENU_W,
+                                        menu_h,
+                                    ) {
+                                        let _ = cx.update(|window, _| {
+                                            window.remove_window();
+                                        });
+                                        break;
+                                    }
                                 }
-                                if crate::tray::is_mouse_down_outside_rect(x, y, TRAY_MENU_W, menu_h)
-                                {
-                                    let _ = cx.update(|window, _| {
-                                        window.remove_window();
-                                    });
-                                    break;
-                                }
-                            }
-                        })
-                        .detach();
+                            }))
+                        };
 
                         Self {
                             focus,
@@ -161,6 +171,8 @@ impl TrayMenuView {
                             is_recording,
                             recording_title: recording_title.clone(),
                             hovered_idx: None,
+                            #[cfg(target_os = "windows")]
+                            _outside_click_task,
                         }
                     })
                 },

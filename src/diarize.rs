@@ -1975,19 +1975,28 @@ pub struct SamplePlayer {
 
 impl SamplePlayer {
     pub fn play(path: PathBuf) -> Option<Self> {
-        let samples = read_wav_f32(&path)?;
-        if samples.is_empty() {
-            return None;
-        }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let progress_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
         let stop_bg = stop_flag.clone();
         let fin_bg = finished.clone();
         let prog_bg = progress_bits.clone();
+        let path_bg = path.clone();
 
         std::thread::spawn(move || {
             use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+            if stop_bg.load(Ordering::Relaxed) {
+                fin_bg.store(true, Ordering::Relaxed);
+                return;
+            }
+            let Some(samples) = read_wav_f32(&path_bg) else {
+                fin_bg.store(true, Ordering::Relaxed);
+                return;
+            };
+            if samples.is_empty() || stop_bg.load(Ordering::Relaxed) {
+                fin_bg.store(true, Ordering::Relaxed);
+                return;
+            }
             let host = cpal::default_host();
             let Some(dev) = host.default_output_device() else {
                 fin_bg.store(true, Ordering::Relaxed);
@@ -2014,6 +2023,11 @@ impl SamplePlayer {
                 let s1 = samples.get(i + 1).copied().unwrap_or(s0);
                 resampled.push(s0 + (s1 - s0) * frac);
                 p += step;
+            }
+
+            if stop_bg.load(Ordering::Relaxed) {
+                fin_bg.store(true, Ordering::Relaxed);
+                return;
             }
 
             let total_len = resampled.len().max(1);
@@ -2481,5 +2495,40 @@ mod tests {
                 "process RSS ({rss_mb:.1} MB) exceeded 250 MB budget"
             );
         }
+    }
+
+    #[test]
+    fn sample_player_play_returns_immediately_and_marks_finished_on_missing_or_invalid_wav() {
+        let missing = PathBuf::from("/tmp/komma-nonexistent-sample-player-test.wav");
+        let player = SamplePlayer::play(missing.clone())
+            .expect("SamplePlayer::play should return immediately without blocking on WAV decode");
+        assert_eq!(player.playing_path, missing);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !player.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            player.is_finished(),
+            "background thread should mark missing WAV playback as finished"
+        );
+
+        // Also verify an invalid/empty file marks finished asynchronously.
+        let invalid = std::env::temp_dir().join(format!(
+            "komma-invalid-sample-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&invalid, b"not a wav").expect("write invalid wav");
+        let player2 = SamplePlayer::play(invalid.clone())
+            .expect("SamplePlayer::play should return immediately on invalid WAV");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !player2.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&invalid);
+        assert!(
+            player2.is_finished(),
+            "background thread should mark invalid WAV playback as finished"
+        );
     }
 }

@@ -361,6 +361,35 @@ impl RecordingSession {
             _ => self.levels.speaking(),
         }
     }
+
+    #[cfg(test)]
+    pub fn new_for_test(meeting_id: i64) -> Self {
+        Self {
+            meeting_id,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            sync_queue: Arc::new(Mutex::new(Vec::new())),
+            levels: Arc::new(AudioLevels::default()),
+            transcribing_ch: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push_event_for_test(&self, ev: TranscriptEvent) {
+        if let Ok(mut q) = self.events.lock() {
+            q.push_back(ev);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_level_for_test(&self, channel: SpeakerChannel, rms: f32) {
+        self.levels.set(channel, rms);
+    }
+
+    #[cfg(test)]
+    pub fn is_stopped_for_test(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for RecordingSession {

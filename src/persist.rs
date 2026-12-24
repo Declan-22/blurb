@@ -187,6 +187,16 @@ impl Store {
             let _ = std::fs::rename(&old_db, &db_path);
         }
         let conn = rusqlite::Connection::open(&db_path).expect("open komma db");
+        Self::from_connection(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Self {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory komma db");
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: rusqlite::Connection) -> Self {
         // Enable incremental auto-vacuum so deleted rows actually shrink `komma.db` on disk.
         // For existing databases created with auto_vacuum = 0 (NONE), a one-time VACUUM is
         // required by SQLite for the new auto_vacuum mode to take effect.

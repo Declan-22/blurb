@@ -340,7 +340,7 @@ pub fn render_event_popover(
                                             0x00000000
                                         };
                                         let fg = if is_start || is_end {
-                                            0xFFFFFFff
+                                            t.on_accent
                                         } else if in_range {
                                             t.accent_text
                                         } else if in_month {
@@ -686,7 +686,7 @@ fn render_toggle_row(
                         .w(rem(13.))
                         .h(rem(13.))
                         .rounded(rem(99.))
-                        .bg(rgba(0xFFFFFFff)),
+                        .bg(rgba(t.on_accent)),
                 ),
         )
         .into_any_element()

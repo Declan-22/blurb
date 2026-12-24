@@ -1654,7 +1654,7 @@ pub fn render_delete_confirm_modal(
                                     .font_family(FONT_UI)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(rem(12.5))
-                                    .text_color(rgba(0xffffffff))
+                                    .text_color(rgba(t.on_error))
                                     .on_hover({
                                         let root = root.clone();
                                         move |hovered, _, cx| {
@@ -3186,7 +3186,7 @@ pub fn render_speaker_merge_modal(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(rem(12.5))
                                     .text_color(rgba(if apply_enabled {
-                                        t.bg_elevated
+                                        t.on_accent
                                     } else {
                                         t.text_muted
                                     }))

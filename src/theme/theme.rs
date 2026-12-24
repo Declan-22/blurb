@@ -52,6 +52,7 @@ pub struct Theme {
     pub text_faint: u32,
 
     pub accent: u32,
+    pub on_accent: u32,
     pub accent_bg: u32,
     pub accent_border: u32,
     pub accent_text: u32,
@@ -61,6 +62,8 @@ pub struct Theme {
     pub success: u32,
     pub warning: u32,
     pub error: u32,
+    pub on_error: u32,
+    pub calendar_today: u32,
 
     pub shadow: u32,
     pub shadow_subtle: u32,
@@ -90,6 +93,7 @@ impl Theme {
             text_faint: p.text_faint,
 
             accent: p.accent,
+            on_accent: p.on_accent,
             accent_bg: p.accent_bg,
             accent_border: p.accent_border,
             accent_text: p.accent_text,
@@ -99,6 +103,8 @@ impl Theme {
             success: p.success,
             warning: p.warning,
             error: p.error,
+            on_error: p.on_error,
+            calendar_today: p.calendar_today,
 
             shadow: p.shadow,
             shadow_subtle: p.shadow_subtle,

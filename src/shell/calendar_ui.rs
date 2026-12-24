@@ -318,7 +318,7 @@ pub fn render_home_coming_up(
     let now = Local::now();
     let today = now.date_naive();
     let is_today = selected_date == today;
-    let active_red: u32 = if t.is_dark() { 0xEF4444ff } else { 0xD92B2Bff };
+    let active_red: u32 = t.calendar_today;
 
     let day_events: Vec<&HomeEventItem> = scheduled
         .iter()
@@ -1860,7 +1860,7 @@ pub fn render_event_modal(
                                                             0x00000000
                                                         };
                                                         let fg = if is_start || is_end {
-                                                            0xFFFFFFff
+                                                            t.on_accent
                                                         } else if in_range {
                                                             t.accent_text
                                                         } else if in_month {
@@ -2324,7 +2324,7 @@ pub fn render_event_modal(
                                             .font_family(FONT_UI)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(rem(12.5))
-                                            .text_color(rgba(0xFFFFFFff))
+                                            .text_color(rgba(t.on_accent))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 let _ = root_save
                                                     .update(cx, |r, cx| r.save_event_modal(cx));

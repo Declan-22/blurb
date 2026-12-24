@@ -18,6 +18,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::tooltip::{render_anchored_tooltip, render_anchored_tooltip_with_badge};
 use crate::icons::{
     ICON_CHECK, ICON_COPY, ICON_COPY_CHECK, ICON_COPY_CHEVRON, ICON_DIARIZE, ICON_MIC,
@@ -497,14 +498,20 @@ pub fn render_transcript_rail(
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_y_scroll()
-                                            .pl(rem(14.))
-                                            .pr(rem(14.))
-                                            .py(rem(4.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(rem(7.))
-                                            .when(
-                                                filtered.is_empty()
+                                            .child(
+                                                smooth_scroll_wrapper(
+                                                    SmoothScrollId::Transcript,
+                                                    scroll_handle.clone(),
+                                                    root.clone(),
+                                                )
+                                                .pl(rem(14.))
+                                                .pr(rem(14.))
+                                                .py(rem(4.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(rem(7.))
+                                                .when(
+                                                    filtered.is_empty()
                                                     && !(is_recording
                                                         && (active_channel.is_some()
                                                             || partial_live.is_some())),
@@ -700,6 +707,7 @@ pub fn render_transcript_rail(
                                                     )
                                                 })
                                             }),
+                                            ),
                                     )
                                     // Top horizontal gradient fade-out when scrolled down
                                     .when(top_fade_opacity > 0.01, |el| {

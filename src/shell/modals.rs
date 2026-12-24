@@ -11,6 +11,7 @@ use gpui::{
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::overlay_manager::{CreateModalControl, DeleteModalControl, SpeakerMergeControl};
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::enhance::{DEFAULT_TEMPLATE_ID, NOTE_TEMPLATES, template_by_id};
 use crate::icons::{FILLED_ICONS, SPEAKER_ICONS, icon_by_name, speaker_icon_by_name};
@@ -2305,13 +2306,19 @@ pub fn render_speaker_merge_modal(
                                             .w_full()
                                             .max_h(rem(196.))
                                             .overflow_y_scroll()
-                                            .when(show_sb, |d| d.pr(rem(12.)))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(rem(4.))
                                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                                            // 1. Create new speaker (top row)
-                                            .child({
+                                            .child(
+                                                smooth_scroll_wrapper(
+                                                    SmoothScrollId::SpeakerMergeList,
+                                                    modal.list_scroll.clone(),
+                                                    root.clone(),
+                                                )
+                                                .when(show_sb, |d| d.pr(rem(12.)))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(rem(4.))
+                                                // 1. Create new speaker (top row)
+                                                .child({
                                                 let is_focused = focused_control
                                                     == Some(&SpeakerMergeControl::Target(
                                                         SpeakerMergeTarget::NewSpeaker,
@@ -2778,6 +2785,7 @@ pub fn render_speaker_merge_modal(
                                                             )
                                                     },
                                                 ),
+                                            ),
                                             ),
                                     )
                                     // Top gradient fade overlay when scrolled down

@@ -10,6 +10,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
+use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::tooltip::render_anchored_tooltip;
 use crate::icons::{
     ICON_CPU, ICON_FOLDER_ADD, ICON_HOME, ICON_MORE_HORIZONTAL, ICON_PLUS, ICON_RENAME,
@@ -224,10 +225,16 @@ pub fn render_sidebar(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(rem(2.))
-                .children(spaces.iter().map(|space| {
+                .child(
+                    smooth_scroll_wrapper(
+                        SmoothScrollId::Sidebar,
+                        scroll_handle.clone(),
+                        root.clone(),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap(rem(2.))
+                    .children(spaces.iter().map(|space| {
                     let space_id = space.id;
                     let space_folders: Vec<&FolderRecord> =
                         folders.iter().filter(|f| f.space_id == space_id).collect();
@@ -749,6 +756,7 @@ pub fn render_sidebar(
                             )
                         })
                 })),
+                ),
         )
         .into_any_element()
 }

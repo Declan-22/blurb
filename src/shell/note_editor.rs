@@ -929,6 +929,234 @@ impl NoteDoc {
     }
 }
 
+pub(crate) const BLOCK_EDITOR_ROW_GAP_REM: f32 = 3.0;
+pub(crate) const BLOCK_EDITOR_OVERSCAN_REM: f32 = 450.0;
+pub(crate) const BLOCK_EDITOR_MIN_VIEWPORT_REM: f32 = 700.0;
+
+pub(crate) fn block_editor_extra_margin_rem(kind: &BlockKind) -> f32 {
+    match kind {
+        BlockKind::Heading => 14.0,  // mt(12.) + mb(2.)
+        BlockKind::Heading2 => 9.0,  // mt(8.) + mb(1.)
+        BlockKind::Checklist { .. }
+        | BlockKind::Event { .. }
+        | BlockKind::Bullet
+        | BlockKind::Paragraph => 0.0,
+    }
+}
+
+/// Estimates the rendered height (in rem) of a `MyNotes` block in `render_block_editor`,
+/// using the exact margins, indents, and typography metrics of `render_block_editor`.
+pub(crate) fn estimate_block_editor_height_rem(b: &NoteBlock, col_w_rem: f32) -> f32 {
+    let indent_px = b.indent as f32 * 20.0;
+    let indent_rem = match b.kind {
+        BlockKind::Checklist { .. } => 28.0 + indent_px,
+        BlockKind::Event { checked } => {
+            if checked.is_some() {
+                26.0 + indent_px
+            } else {
+                indent_px
+            }
+        }
+        BlockKind::Bullet => 25.0 + indent_px,
+        BlockKind::Heading | BlockKind::Heading2 | BlockKind::Paragraph => 0.0,
+    };
+    let inner_w = (col_w_rem - indent_rem).max(160.0);
+    let (avg_char_w, line_h) = match b.kind {
+        BlockKind::Heading => (9.6, 26.0),
+        BlockKind::Heading2 => (8.2, 23.0),
+        _ => (7.4, 22.0),
+    };
+    let chars_per_line = (inner_w / avg_char_w).max(14.0);
+    let eff_len = b.text.chars().count() as f32;
+    let lines = (eff_len / chars_per_line).ceil().max(1.0);
+    let extra = block_editor_extra_margin_rem(&b.kind);
+    lines * line_h + extra
+}
+
+/// Returns the index of the first block matching `search_query` (ASCII case-insensitive)
+/// in either its primary text or trailing event text.
+pub(crate) fn find_first_note_search_match(doc: &NoteDoc, search_query: &str) -> Option<usize> {
+    if search_query.is_empty() {
+        return None;
+    }
+    doc.blocks.iter().position(|b| {
+        !find_ascii_ci_ranges(&b.text, search_query).is_empty()
+            || !find_ascii_ci_ranges(&b.trailing_text, search_query).is_empty()
+    })
+}
+
+/// Computes the estimated `(top_rem, height_rem)` of `target_idx` in `render_block_editor`.
+pub(crate) fn estimate_block_editor_offset_rem(
+    blocks: &[NoteBlock],
+    cached_heights: &HashMap<usize, f32>,
+    col_w_rem: f32,
+    target_idx: usize,
+) -> Option<(f32, f32)> {
+    if target_idx >= blocks.len() {
+        return None;
+    }
+    let mut cum_y_rem = 0.0_f32;
+    for (idx, block) in blocks.iter().enumerate() {
+        let h = cached_heights
+            .get(&idx)
+            .copied()
+            .unwrap_or_else(|| estimate_block_editor_height_rem(block, col_w_rem));
+        if idx == target_idx {
+            return Some((cum_y_rem, h));
+        }
+        cum_y_rem += h + BLOCK_EDITOR_ROW_GAP_REM;
+    }
+    None
+}
+
+/// Updates `heights` when the measured block height differs from `est_h_rem` by more than 0.5 rem.
+/// Returns `true` if the cache entry was written.
+pub(crate) fn update_block_row_height_cache(
+    heights: &mut HashMap<usize, f32>,
+    idx: usize,
+    measured_text_h_rem: f32,
+    extra_margin_rem: f32,
+    est_h_rem: f32,
+) -> bool {
+    let actual_h = measured_text_h_rem + extra_margin_rem;
+    if actual_h > 8.0 && (actual_h - est_h_rem).abs() > 0.5 {
+        heights.insert(idx, actual_h);
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BlockEditorVirtualSegment {
+    pub spacer_before_rem: f32,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BlockEditorVirtualPlan {
+    pub segments: Vec<BlockEditorVirtualSegment>,
+    pub trailing_spacer_rem: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub total_list_h: f32,
+    pub vis_start: usize,
+    pub vis_end: usize,
+    pub layouts: Vec<(usize, f32, f32)>,
+}
+
+impl BlockEditorVirtualPlan {
+    pub(crate) fn mounted_count(&self) -> usize {
+        self.segments.iter().map(|s| s.end - s.start).sum()
+    }
+
+    pub(crate) fn contains(&self, idx: usize) -> bool {
+        self.segments.iter().any(|s| idx >= s.start && idx < s.end)
+    }
+}
+
+/// Computes the viewport slice `[vis_start, vis_end)` and any out-of-window pinned blocks,
+/// coalesced into contiguous segments with exact top, intermediate, and bottom spacer heights.
+pub(crate) fn compute_block_editor_virtual_plan(
+    blocks: &[NoteBlock],
+    cached_heights: &HashMap<usize, f32>,
+    col_w_rem: f32,
+    scroll_y_rem: f32,
+    vp_h_rem: f32,
+    overscan_rem: f32,
+    pinned_blocks: &[usize],
+) -> BlockEditorVirtualPlan {
+    let row_gap_rem = BLOCK_EDITOR_ROW_GAP_REM;
+    let mut cum_y_rem = 0.0_f32;
+    let mut layouts: Vec<(usize, f32, f32)> = Vec::with_capacity(blocks.len());
+    for (idx, block) in blocks.iter().enumerate() {
+        let h = cached_heights
+            .get(&idx)
+            .copied()
+            .unwrap_or_else(|| estimate_block_editor_height_rem(block, col_w_rem));
+        layouts.push((idx, cum_y_rem, h));
+        cum_y_rem += h + row_gap_rem;
+    }
+    let total_list_h = (cum_y_rem - row_gap_rem).max(0.0);
+    let effective_vp_h = vp_h_rem.max(BLOCK_EDITOR_MIN_VIEWPORT_REM);
+    let clamped_scroll_y = scroll_y_rem.max(0.0);
+    let min_vis_y = (clamped_scroll_y - overscan_rem).max(0.0);
+    let max_vis_y = clamped_scroll_y + effective_vp_h + overscan_rem;
+
+    let vis_start = layouts
+        .partition_point(|&(_, top, h)| top + h < min_vis_y)
+        .min(layouts.len());
+    let vis_end = layouts
+        .partition_point(|&(_, top, _)| top <= max_vis_y)
+        .max(vis_start)
+        .min(layouts.len());
+
+    // Collect non-empty runs: `[vis_start, vis_end)` plus any valid pinned singletons.
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(1 + pinned_blocks.len());
+    if vis_start < vis_end {
+        runs.push((vis_start, vis_end));
+    }
+    for &p in pinned_blocks {
+        if p < blocks.len() {
+            runs.push((p, p + 1));
+        }
+    }
+    runs.sort_unstable_by_key(|&(s, e)| (s, e));
+
+    // Coalesce overlapping or adjacent runs.
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (s, e) in runs {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut segments: Vec<BlockEditorVirtualSegment> = Vec::with_capacity(merged.len());
+    for (seg_idx, &(start, end)) in merged.iter().enumerate() {
+        let spacer_before_rem = if seg_idx == 0 {
+            if start > 0 {
+                (layouts[start].1 - row_gap_rem).max(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            let prev_end = merged[seg_idx - 1].1;
+            let prev_bottom = layouts[prev_end - 1].1 + layouts[prev_end - 1].2;
+            let next_top = layouts[start].1;
+            (next_top - prev_bottom - 2.0 * row_gap_rem).max(0.0)
+        };
+        segments.push(BlockEditorVirtualSegment {
+            spacer_before_rem,
+            start,
+            end,
+        });
+    }
+
+    let trailing_spacer_rem = if let Some(last) = merged.last() {
+        if last.1 < layouts.len() {
+            let rendered_end_y = layouts[last.1 - 1].1 + layouts[last.1 - 1].2;
+            (total_list_h - rendered_end_y - row_gap_rem).max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        total_list_h
+    };
+
+    BlockEditorVirtualPlan {
+        segments,
+        trailing_spacer_rem,
+        total_list_h,
+        vis_start,
+        vis_end,
+        layouts,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_block_editor(
     t: &Theme,
@@ -939,24 +1167,106 @@ pub fn render_block_editor(
     caret_visible: bool,
     fades: &HashMap<String, f32>,
     block_text_bounds: Rc<RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    block_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
+    scroll_handle: &ScrollHandle,
+    col_w_rem: f32,
     slash_menu: Option<&SlashMenuState>,
     speaker_picker: Option<&SpeakerPickerState>,
     search_query: &str,
     trailing_event_block: Option<usize>,
+    window: &Window,
 ) -> AnyElement {
     let t_copy = *t;
+    let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+    let vp_h_rem = (scroll_handle.bounds().size.height.as_f32() / scale)
+        .max(BLOCK_EDITOR_MIN_VIEWPORT_REM);
+    let scroll_y_rem = (-scroll_handle.offset().y.as_f32() / scale).max(0.0);
 
-    div()
-        .id("note-block-editor")
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(rem(3.))
-        .children(doc.blocks.iter().enumerate().map(|(idx, block)| {
+    let mut pinned_blocks: Vec<usize> = Vec::with_capacity(5);
+    if is_editor_focused && doc.cursor_block < doc.blocks.len() {
+        pinned_blocks.push(doc.cursor_block);
+    }
+    if let Some(sm) = slash_menu {
+        if sm.block_idx < doc.blocks.len() {
+            pinned_blocks.push(sm.block_idx);
+        }
+    }
+    if let Some(sp) = speaker_picker {
+        if sp.block_idx < doc.blocks.len() {
+            pinned_blocks.push(sp.block_idx);
+        }
+    }
+    if let Some(tb) = trailing_event_block {
+        if tb < doc.blocks.len() {
+            pinned_blocks.push(tb);
+        }
+    }
+
+    let plan = {
+        let heights_map = block_row_heights.borrow();
+        let initial = compute_block_editor_virtual_plan(
+            &doc.blocks,
+            &heights_map,
+            col_w_rem,
+            scroll_y_rem,
+            vp_h_rem,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &pinned_blocks,
+        );
+        if !search_query.is_empty() {
+            let has_visible_match = (initial.vis_start..initial.vis_end).any(|i| {
+                let b = &doc.blocks[i];
+                !find_ascii_ci_ranges(&b.text, search_query).is_empty()
+                    || !find_ascii_ci_ranges(&b.trailing_text, search_query).is_empty()
+            });
+            if !has_visible_match {
+                if let Some(first_match) = find_first_note_search_match(doc, search_query) {
+                    pinned_blocks.push(first_match);
+                    compute_block_editor_virtual_plan(
+                        &doc.blocks,
+                        &heights_map,
+                        col_w_rem,
+                        scroll_y_rem,
+                        vp_h_rem,
+                        BLOCK_EDITOR_OVERSCAN_REM,
+                        &pinned_blocks,
+                    )
+                } else {
+                    initial
+                }
+            } else {
+                initial
+            }
+        } else {
+            initial
+        }
+    };
+
+    // Prune stale bounds for unmounted blocks so drag selection only resolves mounted rows.
+    block_text_bounds
+        .borrow_mut()
+        .retain(|&idx, _| plan.contains(idx));
+
+    let mut children: Vec<AnyElement> =
+        Vec::with_capacity(plan.mounted_count() + plan.segments.len() + 1);
+
+    for seg in &plan.segments {
+        if seg.spacer_before_rem > 0.5 {
+            children.push(
+                div()
+                    .w_full()
+                    .h(rem(seg.spacer_before_rem))
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
+        for &(idx, _, est_h) in &plan.layouts[seg.start..seg.end] {
+            let block = &doc.blocks[idx];
             let is_active = is_editor_focused && idx == doc.cursor_block;
             let sel_cols = doc.block_selection_cols(idx);
             let bounds_for_paint = block_text_bounds.clone();
+            let heights_for_paint = block_row_heights.clone();
+            let extra_margin_rem = block_editor_extra_margin_rem(&block.kind);
             let in_trailing = trailing_event_block == Some(idx);
             let block_checked = matches!(
                 block.kind,
@@ -1005,7 +1315,7 @@ pub fn render_block_editor(
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, _, _| {
+                        move |bounds, _, window, _| {
                             bounds_for_paint.borrow_mut().insert(
                                 idx,
                                 (
@@ -1014,6 +1324,15 @@ pub fn render_block_editor(
                                     bounds.size.width.as_f32(),
                                     bounds.bottom().as_f32(),
                                 ),
+                            );
+                            let s = (window.rem_size().as_f32() / 16.0).max(0.5);
+                            let measured_text_h = bounds.size.height.as_f32() / s;
+                            update_block_row_height_cache(
+                                &mut heights_for_paint.borrow_mut(),
+                                idx,
+                                measured_text_h,
+                                extra_margin_rem,
+                                est_h,
                             );
                         },
                     )
@@ -1424,7 +1743,7 @@ pub fn render_block_editor(
                     .into_any_element(),
             };
 
-            if let Some(popup) = slash_popup {
+            let row_el = if let Some(popup) = slash_popup {
                 div()
                     .relative()
                     .w_full()
@@ -1433,8 +1752,29 @@ pub fn render_block_editor(
                     .into_any_element()
             } else {
                 block_el
-            }
-        }))
+            };
+            children.push(row_el);
+        }
+    }
+
+    if plan.trailing_spacer_rem > 0.5 {
+        children.push(
+            div()
+                .w_full()
+                .h(rem(plan.trailing_spacer_rem))
+                .flex_shrink_0()
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id("note-block-editor")
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(rem(BLOCK_EDITOR_ROW_GAP_REM))
+        .children(children)
         .into_any_element()
 }
 
@@ -3374,6 +3714,316 @@ mod tests {
         assert!(is_from_user_notes("alpha beta delta", &small_doc));
         assert!(!small_idx.matches("alpha delta epsilon"));
         assert!(!is_from_user_notes("alpha delta epsilon", &small_doc));
+    }
+
+    fn make_block(kind: BlockKind, text: &str, indent: u8) -> NoteBlock {
+        NoteBlock {
+            kind,
+            indent,
+            text: text.to_string(),
+            trailing_text: String::new(),
+            bold_ranges: Vec::new(),
+            schedule: None,
+        }
+    }
+
+    fn make_large_blocks(count: usize) -> Vec<NoteBlock> {
+        (0..count)
+            .map(|i| {
+                let kind = match i % 5 {
+                    0 => BlockKind::Heading,
+                    1 => BlockKind::Heading2,
+                    2 => BlockKind::Checklist { checked: i % 2 == 0 },
+                    3 => BlockKind::Bullet,
+                    _ => BlockKind::Paragraph,
+                };
+                let indent = if matches!(kind, BlockKind::Bullet | BlockKind::Checklist { .. }) {
+                    (i % 3) as u8
+                } else {
+                    0
+                };
+                make_block(
+                    kind,
+                    &format!("Block {i}: discussing quarterly roadmap milestones and action items"),
+                    indent,
+                )
+            })
+            .collect()
+    }
+
+    /// Reconstructs the exact rendered Y offset of every mounted block and total list height
+    /// from the emitted segments and spacers, asserting it matches the unvirtualized layout.
+    fn assert_plan_geometry_matches_unvirtualized(plan: &BlockEditorVirtualPlan) {
+        let gap = BLOCK_EDITOR_ROW_GAP_REM;
+        let mut cursor_y = 0.0_f32;
+        let mut emitted_any = false;
+
+        for seg in &plan.segments {
+            if seg.spacer_before_rem > 0.5 {
+                if emitted_any {
+                    cursor_y += gap;
+                }
+                cursor_y += seg.spacer_before_rem;
+                emitted_any = true;
+            }
+            for &(idx, expected_top, h) in &plan.layouts[seg.start..seg.end] {
+                if emitted_any {
+                    cursor_y += gap;
+                }
+                assert!(
+                    (cursor_y - expected_top).abs() < 0.05,
+                    "block {idx} top mismatch: reconstructed={cursor_y}, expected={expected_top}"
+                );
+                cursor_y += h;
+                emitted_any = true;
+            }
+        }
+        if plan.trailing_spacer_rem > 0.5 {
+            if emitted_any {
+                cursor_y += gap;
+            }
+            cursor_y += plan.trailing_spacer_rem;
+        }
+        assert!(
+            (cursor_y - plan.total_list_h).abs() < 0.05,
+            "total height mismatch: reconstructed={cursor_y}, expected={}",
+            plan.total_list_h
+        );
+    }
+
+    #[test]
+    fn estimate_block_editor_height_respects_kinds_margins_and_wrapping() {
+        let col_w = 610.0;
+        let h1 = estimate_block_editor_height_rem(&make_block(BlockKind::Heading, "Title", 0), col_w);
+        let h2 = estimate_block_editor_height_rem(&make_block(BlockKind::Heading2, "Sub", 0), col_w);
+        let p = estimate_block_editor_height_rem(&make_block(BlockKind::Paragraph, "Short", 0), col_w);
+        let b = estimate_block_editor_height_rem(&make_block(BlockKind::Bullet, "Short", 0), col_w);
+        let c = estimate_block_editor_height_rem(
+            &make_block(BlockKind::Checklist { checked: false }, "Short", 0),
+            col_w,
+        );
+        let e = estimate_block_editor_height_rem(
+            &make_block(BlockKind::Event { checked: Some(false) }, "Sync", 0),
+            col_w,
+        );
+
+        assert!((h1 - (26.0 + 14.0)).abs() < 0.01);
+        assert!((h2 - (23.0 + 9.0)).abs() < 0.01);
+        assert!((p - 22.0).abs() < 0.01);
+        assert!((b - 22.0).abs() < 0.01);
+        assert!((c - 22.0).abs() < 0.01);
+        assert!((e - 22.0).abs() < 0.01);
+
+        let long_text = "word ".repeat(60); // 300 chars -> wraps across multiple lines
+        let wrapped = estimate_block_editor_height_rem(
+            &make_block(BlockKind::Paragraph, &long_text, 0),
+            col_w,
+        );
+        assert!(wrapped > 66.0, "expected wrapped paragraph > 3 lines, got {wrapped}");
+
+        let indented = estimate_block_editor_height_rem(
+            &make_block(BlockKind::Bullet, &long_text, 4),
+            col_w,
+        );
+        assert!(
+            indented >= wrapped,
+            "indented bullet ({indented}) should be at least as tall as unindented paragraph ({wrapped})"
+        );
+    }
+
+    #[test]
+    fn virtual_plan_slices_top_middle_bottom_and_preserves_spacer_math() {
+        let blocks = make_large_blocks(1000);
+        let cached = HashMap::new();
+        let col_w = 610.0;
+        let vp_h = 800.0;
+
+        // Top of document (scroll_y = 0)
+        let top_plan = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            col_w,
+            0.0,
+            vp_h,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[],
+        );
+        assert_eq!(top_plan.vis_start, 0);
+        assert!(top_plan.vis_end < 100, "top slice should stay small, got {}", top_plan.vis_end);
+        assert_eq!(top_plan.segments.len(), 1);
+        assert_eq!(top_plan.segments[0].spacer_before_rem, 0.0);
+        assert!(top_plan.trailing_spacer_rem > 0.0);
+        assert_plan_geometry_matches_unvirtualized(&top_plan);
+
+        // Middle of document
+        let mid_scroll = top_plan.total_list_h * 0.5;
+        let mid_plan = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            col_w,
+            mid_scroll,
+            vp_h,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[],
+        );
+        assert!(mid_plan.vis_start > 100);
+        assert!(mid_plan.vis_end < 900);
+        assert_eq!(mid_plan.segments.len(), 1);
+        assert!(mid_plan.segments[0].spacer_before_rem > 0.0);
+        assert!(mid_plan.trailing_spacer_rem > 0.0);
+        assert_plan_geometry_matches_unvirtualized(&mid_plan);
+
+        // Bottom of document
+        let bottom_scroll = (top_plan.total_list_h - vp_h).max(0.0);
+        let bottom_plan = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            col_w,
+            bottom_scroll,
+            vp_h,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[],
+        );
+        assert_eq!(bottom_plan.vis_end, 1000);
+        assert!(bottom_plan.vis_start > 850);
+        assert_eq!(bottom_plan.trailing_spacer_rem, 0.0);
+        assert_plan_geometry_matches_unvirtualized(&bottom_plan);
+    }
+
+    #[test]
+    fn virtual_plan_first_frame_zero_viewport_falls_back_to_min_height() {
+        let blocks = make_large_blocks(200);
+        let cached = HashMap::new();
+        let plan_zero = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            610.0,
+            0.0,
+            0.0,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[],
+        );
+        let plan_min = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            610.0,
+            0.0,
+            BLOCK_EDITOR_MIN_VIEWPORT_REM,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[],
+        );
+        assert_eq!(plan_zero.vis_start, plan_min.vis_start);
+        assert_eq!(plan_zero.vis_end, plan_min.vis_end);
+        assert!(plan_zero.mounted_count() > 20);
+    }
+
+    #[test]
+    fn virtual_plan_keeps_pinned_blocks_mounted_without_expanding_window() {
+        let blocks = make_large_blocks(1000);
+        let cached = HashMap::new();
+        let mid_scroll = 15_000.0;
+
+        // Pin a focused block near the top (idx 5) and a search match near the bottom (idx 990)
+        let plan = compute_block_editor_virtual_plan(
+            &blocks,
+            &cached,
+            610.0,
+            mid_scroll,
+            800.0,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[5, 990],
+        );
+        assert!(plan.contains(5), "pinned block before viewport must be mounted");
+        assert!(plan.contains(990), "pinned block after viewport must be mounted");
+        assert!(!plan.contains(100), "unpinned off-screen block must stay unmounted");
+        assert_eq!(plan.segments.len(), 3);
+        assert!(
+            plan.mounted_count() < 100,
+            "mounted count must remain bounded even with far-away pinned blocks, got {}",
+            plan.mounted_count()
+        );
+        assert_plan_geometry_matches_unvirtualized(&plan);
+    }
+
+    #[test]
+    fn update_block_row_height_cache_enforces_threshold_and_minimum() {
+        let mut heights = HashMap::new();
+        // Difference <= 0.5 rem -> no-op
+        assert!(!update_block_row_height_cache(&mut heights, 3, 22.3, 0.0, 22.0));
+        assert!(heights.is_empty());
+
+        // Measured height <= 8.0 rem -> ignored
+        assert!(!update_block_row_height_cache(&mut heights, 3, 4.0, 0.0, 22.0));
+        assert!(heights.is_empty());
+
+        // Difference > 0.5 rem -> written with extra margin included
+        assert!(update_block_row_height_cache(&mut heights, 3, 44.0, 14.0, 40.0));
+        assert_eq!(heights.get(&3).copied(), Some(58.0));
+    }
+
+    #[test]
+    fn thousand_block_document_keeps_mounted_count_bounded_across_scroll() {
+        let blocks = make_large_blocks(1000);
+        let mut cached = HashMap::new();
+        // Simulate several measured multi-line blocks
+        cached.insert(10, 88.0);
+        cached.insert(500, 110.0);
+
+        let vp_h = 800.0;
+        let window_h = vp_h + 2.0 * BLOCK_EDITOR_OVERSCAN_REM; // 1700 rem
+        // Shortest possible block is 22 rem + 3 rem gap = 25 rem -> max ~70 blocks in 1700 rem
+        let max_expected = (window_h / 25.0).ceil() as usize + 4;
+
+        for scroll_y in [0.0, 2_500.0, 10_000.0, 20_000.0, 30_000.0] {
+            let plan = compute_block_editor_virtual_plan(
+                &blocks,
+                &cached,
+                610.0,
+                scroll_y,
+                vp_h,
+                BLOCK_EDITOR_OVERSCAN_REM,
+                &[0],
+            );
+            assert!(
+                plan.mounted_count() <= max_expected,
+                "at scroll_y={scroll_y}, mounted {} blocks > bound {max_expected}",
+                plan.mounted_count()
+            );
+            assert_plan_geometry_matches_unvirtualized(&plan);
+        }
+    }
+
+    #[test]
+    fn virtual_plan_handles_empty_doc_and_offset_and_search_helpers() {
+        let empty_plan = compute_block_editor_virtual_plan(
+            &[],
+            &HashMap::new(),
+            610.0,
+            0.0,
+            800.0,
+            BLOCK_EDITOR_OVERSCAN_REM,
+            &[0],
+        );
+        assert_eq!(empty_plan.mounted_count(), 0);
+        assert!(empty_plan.segments.is_empty());
+        assert_eq!(empty_plan.trailing_spacer_rem, 0.0);
+
+        let mut doc = doc_from_lines(&["Alpha intro", "Beta roadmap", "Gamma follow-up"]);
+        doc.blocks[2].trailing_text = "after-date note".to_string();
+        assert_eq!(find_first_note_search_match(&doc, ""), None);
+        assert_eq!(find_first_note_search_match(&doc, "ROADMAP"), Some(1));
+        assert_eq!(find_first_note_search_match(&doc, "after-date"), Some(2));
+        assert_eq!(find_first_note_search_match(&doc, "missing"), None);
+
+        let mut cached = HashMap::new();
+        cached.insert(0, 50.0);
+        let (top0, h0) = estimate_block_editor_offset_rem(&doc.blocks, &cached, 610.0, 0).unwrap();
+        let (top1, h1) = estimate_block_editor_offset_rem(&doc.blocks, &cached, 610.0, 1).unwrap();
+        assert_eq!(top0, 0.0);
+        assert_eq!(h0, 50.0);
+        assert_eq!(top1, 50.0 + BLOCK_EDITOR_ROW_GAP_REM);
+        assert!((h1 - 22.0).abs() < 0.01);
+        assert_eq!(estimate_block_editor_offset_rem(&doc.blocks, &cached, 610.0, 99), None);
     }
 }
 

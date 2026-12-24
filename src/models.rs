@@ -7,13 +7,18 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+static VERIFY_SHA256_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3";
 pub const COHERE_NANO_Q8_ID: &str = "cohere-transcribe-2.0-nano-q8";
@@ -110,6 +115,12 @@ const QWEN3_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     sha256: "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
 }];
 
+const VERIFIED_STAMPS_FILENAME: &str = ".verified_stamps.v1";
+const VERIFIED_STAMPS_HEADER: &str = "# komma-verified-stamps-v1";
+const VERIFIED_STAMPS_FOOTER: &str = "# end";
+
+static STAMP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VerifiedFileStamp {
     len: u64,
@@ -117,9 +128,84 @@ struct VerifiedFileStamp {
     sha256: String,
 }
 
-fn verified_cache() -> &'static Mutex<HashMap<PathBuf, VerifiedFileStamp>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, VerifiedFileStamp>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct VerifiedCacheState {
+    hydrated_root: Option<PathBuf>,
+    entries: HashMap<PathBuf, VerifiedFileStamp>,
+}
+
+fn verified_cache() -> &'static Mutex<VerifiedCacheState> {
+    static CACHE: OnceLock<Mutex<VerifiedCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VerifiedCacheState::default()))
+}
+
+#[derive(Clone, Debug)]
+struct InFlightResult {
+    len: u64,
+    modified: Option<SystemTime>,
+    expected_sha256: String,
+    verified: bool,
+}
+
+struct InFlightSlot {
+    /// `None` = leader still hashing; `Some(Some(res))` = completed; `Some(None)` = aborted/panicked.
+    state: Mutex<Option<Option<InFlightResult>>>,
+    cvar: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<InFlightResult> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.clone().flatten()
+    }
+
+    fn complete(&self, result: Option<InFlightResult>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(result);
+        self.cvar.notify_all();
+    }
+}
+
+fn in_flight_verifications() -> &'static Mutex<HashMap<PathBuf, Arc<InFlightSlot>>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, Arc<InFlightSlot>>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard {
+    path: PathBuf,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: InFlightResult) {
+        if let Ok(mut map) = in_flight_verifications().lock() {
+            map.remove(&self.path);
+        }
+        self.slot.complete(Some(result));
+        self.completed = true;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut map) = in_flight_verifications().lock() {
+                map.remove(&self.path);
+            }
+            self.slot.complete(None);
+        }
+    }
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -130,8 +216,175 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn stamp_file_path(root: &Path) -> PathBuf {
+    root.join(VERIFIED_STAMPS_FILENAME)
+}
+
+fn parse_stamp_file(contents: &str) -> Option<HashMap<PathBuf, VerifiedFileStamp>> {
+    let mut lines = contents.lines();
+    if lines.next()? != VERIFIED_STAMPS_HEADER {
+        return None;
+    }
+    let mut map = HashMap::new();
+    let mut saw_footer = false;
+    for line in lines {
+        if line == VERIFIED_STAMPS_FOOTER {
+            saw_footer = true;
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let len: u64 = parts.next()?.parse().ok()?;
+        let secs: u64 = parts.next()?.parse().ok()?;
+        let nanos: u32 = parts.next()?.parse().ok()?;
+        let sha256 = parts.next()?;
+        let path_hex = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if len == 0 || nanos >= 1_000_000_000 {
+            return None;
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path_bytes = decode_hex_bytes(path_hex)?;
+        let path_str = String::from_utf8(path_bytes).ok()?;
+        if path_str.is_empty() {
+            return None;
+        }
+        let modified = UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?;
+        map.insert(
+            PathBuf::from(path_str),
+            VerifiedFileStamp {
+                len,
+                modified,
+                sha256: sha256.to_ascii_lowercase(),
+            },
+        );
+    }
+    if !saw_footer {
+        return None;
+    }
+    Some(map)
+}
+
+fn serialize_stamp_file(entries: &HashMap<PathBuf, VerifiedFileStamp>) -> String {
+    let mut rows: Vec<(&PathBuf, &VerifiedFileStamp)> = entries.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{VERIFIED_STAMPS_HEADER}");
+    for (path, stamp) in rows {
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let Ok(dur) = stamp.modified.duration_since(UNIX_EPOCH) else {
+            continue;
+        };
+        let path_hex = encode_hex_lower(path_str.as_bytes());
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            stamp.len,
+            dur.as_secs(),
+            dur.subsec_nanos(),
+            stamp.sha256.to_ascii_lowercase(),
+            path_hex
+        );
+    }
+    let _ = writeln!(out, "{VERIFIED_STAMPS_FOOTER}");
+    out
+}
+
+fn load_stamps_from_disk(root: &Path) -> HashMap<PathBuf, VerifiedFileStamp> {
+    let path = stamp_file_path(root);
+    if !path.exists() {
+        return HashMap::new();
+    }
+    match fs::read_to_string(&path) {
+        Ok(contents) => match parse_stamp_file(&contents) {
+            Some(entries) => entries,
+            None => {
+                // Corrupt or truncated stamp cache: discard and fall back to full SHA-256.
+                let _ = fs::remove_file(&path);
+                HashMap::new()
+            }
+        },
+        Err(_) => {
+            // Unreadable stamp cache: discard and fall back cleanly.
+            let _ = fs::remove_file(&path);
+            HashMap::new()
+        }
+    }
+}
+
+fn persist_stamps_to_disk(root: &Path, entries: &HashMap<PathBuf, VerifiedFileStamp>) {
+    if fs::create_dir_all(root).is_err() {
+        return;
+    }
+    let stamp_path = stamp_file_path(root);
+    let seq = STAMP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = root.join(format!(
+        "{VERIFIED_STAMPS_FILENAME}.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let payload = serialize_stamp_file(entries);
+    let write_ok = File::create(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(payload.as_bytes())?;
+            f.flush()
+        })
+        .is_ok();
+    if !write_ok {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, &stamp_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn ensure_hydrated(state: &mut VerifiedCacheState) -> PathBuf {
+    let root = models_root_dir();
+    if state.hydrated_root.as_ref() != Some(&root) {
+        state.entries = load_stamps_from_disk(&root);
+        state.hydrated_root = Some(root.clone());
+    }
+    root
+}
+
 /// Stream a file from disk and verify its SHA-256 digest matches `expected_hex`.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    #[cfg(test)]
+    VERIFY_SHA256_CALLS.fetch_add(1, Ordering::SeqCst);
+
     if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
@@ -153,74 +406,154 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
 }
 
 fn cache_verified_file(path: &Path, len: u64, modified: SystemTime, sha256: &str) {
-    if let Ok(mut cache) = verified_cache().lock() {
-        cache.insert(
-            path.to_path_buf(),
-            VerifiedFileStamp {
-                len,
-                modified,
-                sha256: sha256.to_ascii_lowercase(),
-            },
-        );
+    if let Ok(mut state) = verified_cache().lock() {
+        let root = ensure_hydrated(&mut state);
+        let stamp = VerifiedFileStamp {
+            len,
+            modified,
+            sha256: sha256.to_ascii_lowercase(),
+        };
+        let changed = state.entries.get(path) != Some(&stamp);
+        if changed {
+            state.entries.insert(path.to_path_buf(), stamp);
+            persist_stamps_to_disk(&root, &state.entries);
+        }
     }
 }
 
 fn evict_verified_cache_entry(path: &Path) {
-    if let Ok(mut cache) = verified_cache().lock() {
-        cache.remove(path);
+    if let Ok(mut state) = verified_cache().lock() {
+        let root = ensure_hydrated(&mut state);
+        if state.entries.remove(path).is_some() {
+            persist_stamps_to_disk(&root, &state.entries);
+        }
     }
 }
 
 fn evict_verified_cache_dir(dir: &Path) {
-    if let Ok(mut cache) = verified_cache().lock() {
-        cache.retain(|k, _| !k.starts_with(dir));
+    if let Ok(mut state) = verified_cache().lock() {
+        let root = ensure_hydrated(&mut state);
+        let before = state.entries.len();
+        state.entries.retain(|k, _| !k.starts_with(dir));
+        if state.entries.len() != before {
+            persist_stamps_to_disk(&root, &state.entries);
+        }
     }
 }
 
-/// Verify a file against its manifest `ModelFileSpec` using an in-memory
-/// `(len, modified, sha256)` cache to avoid re-hashing multi-gigabyte models on
-/// repeated readiness checks, while always rejecting missing, wrong-sized, or
-/// modified/tampered files.
-fn is_spec_verified(path: &Path, spec: &ModelFileSpec) -> bool {
-    let meta = match fs::metadata(path) {
-        Ok(m) if m.is_file() && m.len() > 0 => m,
-        _ => {
-            evict_verified_cache_entry(path);
-            return false;
-        }
-    };
-    let len = meta.len();
-    if let Some(expected_len) = spec.exact_bytes {
-        if len != expected_len {
-            evict_verified_cache_entry(path);
-            return false;
+fn lookup_cached_stamp(path: &Path, len: u64, modified: SystemTime, expected_sha256: &str) -> bool {
+    if let Ok(mut state) = verified_cache().lock() {
+        ensure_hydrated(&mut state);
+        if let Some(stamp) = state.entries.get(path) {
+            return stamp.len == len
+                && stamp.modified == modified
+                && stamp.sha256.eq_ignore_ascii_case(expected_sha256);
         }
     }
-    let modified = match meta.modified() {
-        Ok(t) => t,
-        Err(_) => {
-            evict_verified_cache_entry(path);
-            return verify_file_sha256(path, spec.sha256);
-        }
-    };
+    false
+}
 
-    if let Ok(cache) = verified_cache().lock() {
-        if let Some(stamp) = cache.get(path) {
-            if stamp.len == len
-                && stamp.modified == modified
-                && stamp.sha256.eq_ignore_ascii_case(spec.sha256)
-            {
+/// Verify a file against its manifest `ModelFileSpec` using a hydrated persistent
+/// `(len, modified, sha256)` cache and per-path singleflight coordination to avoid
+/// redundant multi-gigabyte hashes on repeated or concurrent readiness checks,
+/// while always rejecting missing, wrong-sized, or modified/tampered files.
+fn is_spec_verified(path: &Path, spec: &ModelFileSpec) -> bool {
+    loop {
+        let meta = match fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() > 0 => m,
+            _ => {
+                evict_verified_cache_entry(path);
+                return false;
+            }
+        };
+        let len = meta.len();
+        if let Some(expected_len) = spec.exact_bytes {
+            if len != expected_len {
+                evict_verified_cache_entry(path);
+                return false;
+            }
+        }
+        let modified = meta.modified().ok();
+        if let Some(mod_time) = modified {
+            if lookup_cached_stamp(path, len, mod_time, spec.sha256) {
+                return true;
+            }
+        } else {
+            evict_verified_cache_entry(path);
+        }
+
+        // Per-path singleflight: join an active verification for this path or become the leader.
+        let (waiter_slot, leader_guard) = {
+            let mut map = in_flight_verifications()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(path) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let slot = Arc::new(InFlightSlot::new());
+                map.insert(path.to_path_buf(), Arc::clone(&slot));
+                (
+                    None,
+                    Some(InFlightGuard {
+                        path: path.to_path_buf(),
+                        slot,
+                        completed: false,
+                    }),
+                )
+            }
+        };
+
+        if let Some(slot) = waiter_slot {
+            if let Some(res) = slot.wait() {
+                if res.len == len
+                    && res.modified == modified
+                    && res.expected_sha256.eq_ignore_ascii_case(spec.sha256)
+                {
+                    return res.verified;
+                }
+            }
+            // File metadata changed while waiting or leader aborted; re-evaluate cleanly.
+            continue;
+        }
+
+        let guard = leader_guard.expect("leader guard present");
+
+        // Double-check the cache after acquiring singleflight leadership to close the
+        // TOCTOU window if a previous leader finished just before we inserted.
+        if let Some(mod_time) = modified {
+            if lookup_cached_stamp(path, len, mod_time, spec.sha256) {
+                guard.finish(InFlightResult {
+                    len,
+                    modified,
+                    expected_sha256: spec.sha256.to_ascii_lowercase(),
+                    verified: true,
+                });
                 return true;
             }
         }
-    }
 
-    if verify_file_sha256(path, spec.sha256) {
-        cache_verified_file(path, len, modified, spec.sha256);
-        true
-    } else {
-        evict_verified_cache_entry(path);
-        false
+        let verified = verify_file_sha256(path, spec.sha256);
+        if verified {
+            if let Some(mod_time) = modified {
+                // Only cache if the file was not modified concurrently during hashing.
+                let still_same = fs::metadata(path).is_ok_and(|after| {
+                    after.is_file() && after.len() == len && after.modified().ok() == Some(mod_time)
+                });
+                if still_same {
+                    cache_verified_file(path, len, mod_time, spec.sha256);
+                }
+            }
+        } else {
+            evict_verified_cache_entry(path);
+        }
+
+        guard.finish(InFlightResult {
+            len,
+            modified,
+            expected_sha256: spec.sha256.to_ascii_lowercase(),
+            verified,
+        });
+        return verified;
     }
 }
 
@@ -943,6 +1276,328 @@ mod tests {
             assert!(p_ok.error.is_none(), "unexpected error: {:?}", p_ok.error);
             assert_eq!(fs::read(&final_path).unwrap(), valid_body);
             assert!(is_spec_verified(&final_path, &spec_ok[0]));
+        });
+    }
+
+    fn reset_in_memory_verified_cache() {
+        if let Ok(mut state) = verified_cache().lock() {
+            state.hydrated_root = None;
+            state.entries.clear();
+        }
+    }
+
+    fn reset_verify_sha256_calls() {
+        VERIFY_SHA256_CALLS.store(0, Ordering::SeqCst);
+    }
+
+    fn verify_sha256_calls() -> usize {
+        VERIFY_SHA256_CALLS.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn singleflight_deduplicates_concurrent_verifications() {
+        with_temp_data_home(|root| {
+            // 16 MiB payload ensures hashing takes long enough for concurrent threads to overlap.
+            let payload = vec![0x5Au8; 16 * 1024 * 1024];
+            let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+            let expected_sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+
+            let valid_path = root.join("singleflight_valid.gguf");
+            fs::write(&valid_path, &payload).unwrap();
+            let spec = ModelFileSpec {
+                filename: "singleflight_valid.gguf",
+                url: "http://127.0.0.1/unused",
+                approx_bytes: payload.len() as u64,
+                exact_bytes: Some(payload.len() as u64),
+                sha256: expected_sha_static,
+            };
+
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+
+            let workers = 6usize;
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let b = Arc::clone(&barrier);
+                let p = valid_path.clone();
+                let s = ModelFileSpec {
+                    filename: spec.filename,
+                    url: spec.url,
+                    approx_bytes: spec.approx_bytes,
+                    exact_bytes: spec.exact_bytes,
+                    sha256: spec.sha256,
+                };
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    is_spec_verified(&p, &s)
+                }));
+            }
+            for h in handles {
+                assert!(h.join().unwrap(), "expected valid file to pass verification");
+            }
+            assert_eq!(
+                verify_sha256_calls(),
+                1,
+                "concurrent is_spec_verified calls for the same valid file must hash exactly once"
+            );
+
+            // Also verify singleflight deduplicates concurrent probes on a tampered same-size file.
+            let mut tampered = payload;
+            tampered[0] ^= 0xFF;
+            let tampered_path = root.join("singleflight_tampered.gguf");
+            fs::write(&tampered_path, &tampered).unwrap();
+
+            reset_verify_sha256_calls();
+            let barrier = Arc::new(std::sync::Barrier::new(workers));
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let b = Arc::clone(&barrier);
+                let p = tampered_path.clone();
+                let s = ModelFileSpec {
+                    filename: "singleflight_tampered.gguf",
+                    url: spec.url,
+                    approx_bytes: spec.approx_bytes,
+                    exact_bytes: spec.exact_bytes,
+                    sha256: spec.sha256,
+                };
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    is_spec_verified(&p, &s)
+                }));
+            }
+            for h in handles {
+                assert!(
+                    !h.join().unwrap(),
+                    "expected tampered file to fail verification"
+                );
+            }
+            assert_eq!(
+                verify_sha256_calls(),
+                1,
+                "concurrent is_spec_verified calls for the same tampered file must hash exactly once"
+            );
+        });
+    }
+
+    #[test]
+    fn persistent_stamp_hydrates_on_restart_and_invalidates_on_modification() {
+        with_temp_data_home(|root| {
+            let payload = b"persistent-stamp-test-model-weights-0123456789".to_vec();
+            let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+            let expected_sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+
+            let model_path = models_root_dir().join("test-model").join("weights.gguf");
+            fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+            fs::write(&model_path, &payload).unwrap();
+
+            let spec = ModelFileSpec {
+                filename: "weights.gguf",
+                url: "http://127.0.0.1/unused",
+                approx_bytes: payload.len() as u64,
+                exact_bytes: Some(payload.len() as u64),
+                sha256: expected_sha_static,
+            };
+
+            // 1. Cold verification hashes once and persists the stamp file.
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            assert!(is_spec_verified(&model_path, &spec));
+            assert_eq!(verify_sha256_calls(), 1);
+            assert!(
+                stamp_file_path(&models_root_dir()).exists(),
+                "expected persisted stamp file under models_root_dir()"
+            );
+
+            // 2. Simulate cold app restart: clear in-memory cache; hydration must accept
+            //    the unchanged file via metadata check with zero SHA-256 hashes.
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            assert!(is_spec_verified(&model_path, &spec));
+            assert_eq!(
+                verify_sha256_calls(),
+                0,
+                "unchanged file should be accepted via hydrated persistent stamp without re-hashing"
+            );
+
+            // 3. Changing only the file's mtime invalidates the persisted stamp and triggers
+            //    a full SHA-256 check (which still succeeds for unmodified bytes).
+            let bumped_time = SystemTime::now() + Duration::from_secs(5);
+            let f = File::options().write(true).open(&model_path).unwrap();
+            f.set_modified(bumped_time).unwrap();
+            drop(f);
+
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            assert!(is_spec_verified(&model_path, &spec));
+            assert_eq!(
+                verify_sha256_calls(),
+                1,
+                "timestamp change must invalidate persisted stamp and re-hash"
+            );
+
+            // 4. Modifying a single byte (keeping exact length) and bumping mtime invalidates
+            //    the persisted stamp, triggers full SHA-256, rejects the file, and evicts stamp.
+            let mut tampered = payload.clone();
+            tampered[10] ^= 0x01;
+            fs::write(&model_path, &tampered).unwrap();
+            let bumped_time_2 = SystemTime::now() + Duration::from_secs(10);
+            let f = File::options().write(true).open(&model_path).unwrap();
+            f.set_modified(bumped_time_2).unwrap();
+            drop(f);
+
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            assert!(
+                !is_spec_verified(&model_path, &spec),
+                "single-byte tampered file must fail verification"
+            );
+            assert_eq!(verify_sha256_calls(), 1);
+
+            // 5. Verify a different manifest digest for the same file also forces re-verification.
+            let other_sha = encode_hex_lower(&Sha256::digest(b"different-manifest-digest"));
+            let other_sha_static: &'static str = Box::leak(other_sha.into_boxed_str());
+            fs::write(&model_path, &payload).unwrap();
+            assert!(is_spec_verified(&model_path, &spec));
+            let spec_other_sha = ModelFileSpec {
+                sha256: other_sha_static,
+                ..spec
+            };
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            assert!(!is_spec_verified(&model_path, &spec_other_sha));
+            assert_eq!(verify_sha256_calls(), 1);
+
+            let _ = root;
+        });
+    }
+
+    #[test]
+    fn corrupt_and_truncated_stamp_files_are_discarded_cleanly() {
+        with_temp_data_home(|_| {
+            let payload = b"recovery-model-payload-9876543210".to_vec();
+            let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+            let expected_sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+
+            let model_path = models_root_dir().join("recover").join("model.gguf");
+            fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+            fs::write(&model_path, &payload).unwrap();
+
+            let spec = ModelFileSpec {
+                filename: "model.gguf",
+                url: "http://127.0.0.1/unused",
+                approx_bytes: payload.len() as u64,
+                exact_bytes: Some(payload.len() as u64),
+                sha256: expected_sha_static,
+            };
+
+            let stamp_path = stamp_file_path(&models_root_dir());
+            for bad_contents in [
+                // Truncated (missing footer)
+                format!("{VERIFIED_STAMPS_HEADER}\n33\t1700000000\t0\t{expected_sha_static}\t2f746d70\n"),
+                // Garbage header
+                "not-a-valid-stamp-file\n".to_string(),
+                // Corrupted hex path
+                format!("{VERIFIED_STAMPS_HEADER}\n33\t1700000000\t0\t{expected_sha_static}\tzzzz\n{VERIFIED_STAMPS_FOOTER}\n"),
+            ] {
+                fs::write(&stamp_path, bad_contents).unwrap();
+                reset_in_memory_verified_cache();
+                reset_verify_sha256_calls();
+                assert!(
+                    is_spec_verified(&model_path, &spec),
+                    "corrupt stamp file must fall back cleanly to full SHA-256 verification"
+                );
+                assert_eq!(verify_sha256_calls(), 1);
+
+                // Subsequent restart should now hydrate the cleanly rewritten stamp file.
+                reset_in_memory_verified_cache();
+                reset_verify_sha256_calls();
+                assert!(is_spec_verified(&model_path, &spec));
+                assert_eq!(verify_sha256_calls(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn delete_model_files_evicts_persisted_stamp() {
+        with_temp_data_home(|_| {
+            let payload = b"delete-evict-payload".to_vec();
+            let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+            let expected_sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+
+            let dir = model_dir(PARAKEET_V3_ID);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("test.gguf");
+            fs::write(&path, &payload).unwrap();
+
+            let spec = ModelFileSpec {
+                filename: "test.gguf",
+                url: "http://127.0.0.1/unused",
+                approx_bytes: payload.len() as u64,
+                exact_bytes: Some(payload.len() as u64),
+                sha256: expected_sha_static,
+            };
+
+            reset_in_memory_verified_cache();
+            assert!(is_spec_verified(&path, &spec));
+            let stamps_before = load_stamps_from_disk(&models_root_dir());
+            assert!(stamps_before.contains_key(&path));
+
+            delete_model_files(PARAKEET_V3_ID);
+            let stamps_after = load_stamps_from_disk(&models_root_dir());
+            assert!(
+                !stamps_after.contains_key(&path),
+                "delete_model_files must evict persisted stamp entries for the deleted model dir"
+            );
+        });
+    }
+
+    #[test]
+    fn benchmark_cold_vs_persisted_stamp_verification() {
+        with_temp_data_home(|_| {
+            // 32 MiB fixture to measure cold streaming SHA-256 vs. persisted stamp hydration.
+            let payload = vec![0x3Cu8; 32 * 1024 * 1024];
+            let expected_sha = encode_hex_lower(&Sha256::digest(&payload));
+            let expected_sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+
+            let model_path = models_root_dir().join("bench-model").join("bench.gguf");
+            fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+            fs::write(&model_path, &payload).unwrap();
+
+            let spec = ModelFileSpec {
+                filename: "bench.gguf",
+                url: "http://127.0.0.1/unused",
+                approx_bytes: payload.len() as u64,
+                exact_bytes: Some(payload.len() as u64),
+                sha256: expected_sha_static,
+            };
+
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            let cold_start = std::time::Instant::now();
+            assert!(is_spec_verified(&model_path, &spec));
+            let cold_elapsed = cold_start.elapsed();
+            assert_eq!(verify_sha256_calls(), 1);
+
+            // Simulated cold restart (empty in-memory cache, hydrated from persisted stamp file).
+            reset_in_memory_verified_cache();
+            reset_verify_sha256_calls();
+            let warm_start = std::time::Instant::now();
+            assert!(is_spec_verified(&model_path, &spec));
+            let warm_elapsed = warm_start.elapsed();
+            assert_eq!(verify_sha256_calls(), 0);
+
+            eprintln!(
+                "[bench] 32 MiB model verification: cold SHA-256 = {:.2} ms, persisted-stamp restart = {:.3} ms ({:.1}x faster)",
+                cold_elapsed.as_secs_f64() * 1000.0,
+                warm_elapsed.as_secs_f64() * 1000.0,
+                cold_elapsed.as_secs_f64() / warm_elapsed.as_secs_f64().max(1e-9),
+            );
+            assert!(
+                warm_elapsed < Duration::from_millis(50),
+                "persisted-stamp restart verification took {:?}, expected < 50 ms",
+                warm_elapsed
+            );
         });
     }
 }

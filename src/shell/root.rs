@@ -385,6 +385,8 @@ pub struct RootView {
     recording_session: Option<RecordingSession>,
     recording_poll_task: Option<gpui::Task<()>>,
     recording_status: Option<String>,
+    recording_start_gen: u64,
+    recording_start_pending: Option<i64>,
     recording_active_channel: Option<SpeakerChannel>,
     recording_partial: Option<(SpeakerChannel, String)>,
     live_bubble_size: (f32, f32),
@@ -427,11 +429,16 @@ pub struct RootView {
     // Persisted model selections & download state
     selected_asr: String,
     selected_llm: String,
+    asr_select_gen: u64,
+    llm_select_gen: u64,
+    diarize_check_gen: u64,
     model_download: Option<Arc<Mutex<DownloadProgress>>>,
     model_download_snapshot: Option<DownloadProgress>,
     model_readiness: HashMap<String, bool>,
     model_readiness_loaded: bool,
     model_readiness_gen: u64,
+    model_readiness_in_flight: bool,
+    model_readiness_rerun_queued: bool,
 
     // Speaker diarization & voiceprint profile state
     speakers: Vec<SpeakerProfileRecord>,
@@ -477,12 +484,16 @@ pub struct RootView {
     enroll_session: Option<VoiceEnrollSession>,
     enroll_ui: Option<SpeakerEnrollUi>,
     enroll_status: Option<String>,
+    enroll_start_gen: u64,
+    enroll_start_pending: Option<i64>,
 
     // On-demand local AI note enhancement session (dropped immediately on completion)
     enhance_session: Option<EnhanceSession>,
     enhance_started_at: Instant,
     enhance_banner_exit: Option<EnhanceBannerExit>,
     enhance_status: Option<String>,
+    enhance_start_gen: u64,
+    enhance_start_pending: bool,
     hovered_enhanced_bullet: Option<usize>,
     enhanced_doc: NoteDoc,
     enhanced_from_user: Vec<bool>,
@@ -684,6 +695,8 @@ impl RootView {
             recording_session: None,
             recording_poll_task: None,
             recording_status: None,
+            recording_start_gen: 0,
+            recording_start_pending: None,
             recording_active_channel: None,
             recording_partial: None,
             live_bubble_size: (48.0, 35.5),
@@ -722,11 +735,16 @@ impl RootView {
             selected_output_device,
             selected_asr,
             selected_llm,
+            asr_select_gen: 0,
+            llm_select_gen: 0,
+            diarize_check_gen: 0,
             model_download: None,
             model_download_snapshot: None,
             model_readiness: HashMap::new(),
             model_readiness_loaded: false,
             model_readiness_gen: 0,
+            model_readiness_in_flight: false,
+            model_readiness_rerun_queued: false,
             speakers,
             speaker_clips_cache: HashMap::new(),
             speaker_clips_gen: HashMap::new(),
@@ -741,10 +759,14 @@ impl RootView {
             enroll_session: None,
             enroll_ui: None,
             enroll_status: None,
+            enroll_start_gen: 0,
+            enroll_start_pending: None,
             enhance_session: None,
             enhance_started_at: Instant::now(),
             enhance_banner_exit: None,
             enhance_status: None,
+            enhance_start_gen: 0,
+            enhance_start_pending: false,
             hovered_enhanced_bullet: None,
             enhanced_doc: NoteDoc::from_markdown(""),
             enhanced_from_user: Vec::new(),
@@ -3062,21 +3084,47 @@ impl RootView {
     }
 
     pub fn set_selected_asr(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !models::is_model_downloaded(id) {
-            return;
-        }
-        self.selected_asr = id.to_string();
-        self.store.set("model.asr", id);
-        cx.notify();
+        self.asr_select_gen = self.asr_select_gen.wrapping_add(1);
+        let task_gen = self.asr_select_gen;
+        let id_owned = id.to_string();
+        let id_bg = id_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_executor()
+                .spawn(async move { models::is_model_downloaded(&id_bg) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.model_readiness.insert(id_owned.clone(), ready);
+                if root.asr_select_gen == task_gen && ready {
+                    root.selected_asr = id_owned.clone();
+                    root.store.set("model.asr", &id_owned);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_selected_llm(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !models::is_model_downloaded(id) {
-            return;
-        }
-        self.selected_llm = id.to_string();
-        self.store.set("model.llm", id);
-        cx.notify();
+        self.llm_select_gen = self.llm_select_gen.wrapping_add(1);
+        let task_gen = self.llm_select_gen;
+        let id_owned = id.to_string();
+        let id_bg = id_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_executor()
+                .spawn(async move { models::is_model_downloaded(&id_bg) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.model_readiness.insert(id_owned.clone(), ready);
+                if root.llm_select_gen == task_gen && ready {
+                    root.selected_llm = id_owned.clone();
+                    root.store.set("model.llm", &id_owned);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn is_model_ready(&self, model_id: &str) -> bool {
@@ -3084,22 +3132,35 @@ impl RootView {
     }
 
     pub fn refresh_model_readiness(&mut self, cx: &mut Context<Self>) {
-        self.model_readiness_gen = self.model_readiness_gen.wrapping_add(1);
-        let task_gen = self.model_readiness_gen;
+        let Some(task_gen) = begin_model_readiness_refresh(
+            &mut self.model_readiness_in_flight,
+            &mut self.model_readiness_rerun_queued,
+            &mut self.model_readiness_gen,
+        ) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let refreshed = cx
                 .background_executor()
                 .spawn(async move { models::probe_all_models_readiness() })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                if apply_model_readiness_snapshot(
+                let should_notify = apply_model_readiness_snapshot(
                     &mut root.model_readiness,
                     &mut root.model_readiness_loaded,
                     root.model_readiness_gen,
                     task_gen,
                     refreshed,
-                ) {
+                );
+                let should_rerun = finish_model_readiness_refresh(
+                    &mut root.model_readiness_in_flight,
+                    &mut root.model_readiness_rerun_queued,
+                );
+                if should_notify {
                     cx.notify();
+                }
+                if should_rerun {
+                    root.refresh_model_readiness(cx);
                 }
             });
         })
@@ -5345,11 +5406,16 @@ impl RootView {
         let Some(mid) = self.active_meeting_id else {
             return;
         };
-        if self.enhance_session.is_some() {
+        if self.enhance_session.is_some() || self.enhance_start_pending {
             return;
         }
 
-        // Sequential memory lifecycle: stop & unload Parakeet before loading Qwen3
+        // Sequential memory lifecycle: stop & unload Parakeet (and cancel any pending recording)
+        // before verifying or loading Qwen3.
+        if self.recording_start_pending.take().is_some() {
+            self.recording_start_gen = self.recording_start_gen.wrapping_add(1);
+            self.recording_status = None;
+        }
         if let Some(rec) = self.recording_session.take() {
             rec.stop();
             self.recording_poll_task = None;
@@ -5357,23 +5423,76 @@ impl RootView {
             self.audio_level = 0.0;
         }
 
-        let llm_id = self.selected_llm.clone();
-        if !models::is_model_downloaded(&llm_id) {
-            if self.model_download.is_none() {
-                self.start_model_download(&llm_id, cx);
-            }
-            self.enhance_status =
-                Some("Downloading Qwen3 model… click Enhance notes once ready.".to_string());
-            cx.notify();
-            return;
-        }
-
-        let Some(gguf_path) = models::llm_gguf_path(&llm_id) else {
-            self.enhance_status = Some("Selected enhancement model is unavailable.".to_string());
-            cx.notify();
+        let Some(start_gen) = try_begin_pending_flag(
+            &mut self.enhance_start_pending,
+            &mut self.enhance_start_gen,
+        ) else {
             return;
         };
+        let llm_id = self.selected_llm.clone();
+        let llm_id_bg = llm_id.clone();
+        self.enhance_status = Some("Verifying local model…".to_string());
+        cx.notify();
 
+        cx.spawn(async move |this, cx| {
+            let (downloaded, gguf_path) = cx
+                .background_executor()
+                .spawn(async move {
+                    let downloaded = models::is_model_downloaded(&llm_id_bg);
+                    let path = if downloaded {
+                        models::llm_gguf_path(&llm_id_bg)
+                    } else {
+                        None
+                    };
+                    (downloaded, path)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.model_readiness
+                    .insert(llm_id.clone(), downloaded && gguf_path.is_some());
+                if !complete_pending_flag(
+                    &mut root.enhance_start_pending,
+                    root.enhance_start_gen,
+                    start_gen,
+                ) {
+                    return;
+                }
+                if root.enhance_session.is_some() {
+                    return;
+                }
+                if root.active_meeting_id != Some(mid) {
+                    root.enhance_status = None;
+                    cx.notify();
+                    return;
+                }
+                if !downloaded {
+                    if root.model_download.is_none() {
+                        root.start_model_download(&llm_id, cx);
+                    }
+                    root.enhance_status = Some(
+                        "Downloading Qwen3 model… click Enhance notes once ready.".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let Some(gguf_path) = gguf_path else {
+                    root.enhance_status =
+                        Some("Selected enhancement model is unavailable.".to_string());
+                    cx.notify();
+                    return;
+                };
+                root.begin_enhancement_session(mid, gguf_path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn begin_enhancement_session(
+        &mut self,
+        mid: i64,
+        gguf_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_pending_saves();
         let Some(meeting) = self.meetings.iter().find(|m| m.id == mid).cloned() else {
             return;
@@ -5537,6 +5656,11 @@ impl RootView {
     }
 
     pub fn stop_active_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording_start_pending.take().is_some() {
+            self.recording_start_gen = self.recording_start_gen.wrapping_add(1);
+            self.recording_status = None;
+            cx.notify();
+        }
         if let Some(session) = &self.recording_session {
             session.stop();
             self.recording_status = Some("Stopping & unloading model...".to_string());
@@ -5548,6 +5672,15 @@ impl RootView {
         let Some(mid) = self.active_meeting_id else {
             return;
         };
+
+        // Cancel a pending verification/start if the user clicks Record again on the same meeting.
+        if self.recording_start_pending == Some(mid) {
+            self.recording_start_pending = None;
+            self.recording_start_gen = self.recording_start_gen.wrapping_add(1);
+            self.recording_status = None;
+            cx.notify();
+            return;
+        }
 
         // Stopping an active recording session
         if self.recording_meeting_id == Some(mid) {
@@ -5576,72 +5709,131 @@ impl RootView {
             PARAKEET_V3_ID.to_string()
         };
         let active_asr_name = models::asr_display_name(&active_asr_id);
+        let diarize_requested = self.diarize_enabled;
 
-        // Ensure the selected ASR model is downloaded locally
-        if !models::is_model_downloaded(&active_asr_id) {
-            if self.model_download.is_none() {
-                self.start_model_download(&active_asr_id, cx);
-            }
-            self.recording_status = Some(format!(
-                "Downloading {active_asr_name}... press Play once ready."
-            ));
-            if !self.transcript_expanded {
-                self.transcript_expanded = true;
-                self.animate_transcript(1.0, cx);
-            }
-            cx.notify();
-            return;
-        }
-
-        // Start real dual-channel capture + selected GGUF ASR worker (Vulkan / Metal)
-        let Some(model_path) = models::asr_gguf_path(&active_asr_id) else {
-            return;
-        };
-        // Continue timestamps seamlessly from the last recorded segment instead of resetting to 00:00
-        let base_offset_ms = self
-            .segments
-            .iter()
-            .map(|s| s.start_ms)
-            .max()
-            .map(|m| m + 2_000)
-            .unwrap_or(0);
-        let (diarize_model_path, seg_model_path) = if self.diarize_enabled {
-            (
-                models::diarize_onnx_path(WESPEAKER_RESNET34_ID),
-                models::diarize_segmentation_onnx_path(WESPEAKER_RESNET34_ID),
-            )
-        } else {
-            (None, None)
-        };
-        let restricted_speaker_ids = self
-            .meetings
-            .iter()
-            .find(|m| m.id == mid)
-            .map(|m| m.restricted_speaker_ids.clone())
-            .unwrap_or_default();
-        let session = RecordingSession::start(
+        let start_gen = begin_pending_id(
+            &mut self.recording_start_pending,
+            &mut self.recording_start_gen,
             mid,
-            model_path,
-            diarize_model_path,
-            seg_model_path,
-            self.speakers.clone(),
-            restricted_speaker_ids,
-            self.selected_input_device.clone(),
-            self.selected_output_device.clone(),
-            base_offset_ms,
         );
-        self.recording_meeting_id = Some(mid);
-        self.recording_session = Some(session);
-        self.recording_status = Some("Loading Parakeet TDT 0.6B v3...".to_string());
-        self.recording_active_channel = None;
-        self.recording_partial = None;
-        self.recording_anim_epoch = Instant::now();
-        self.audio_level = 0.0;
-        self.fades.insert("rec-pill-exp".to_string(), 0.0);
-        self.animate_fade("rec-pill-exp", 1.0, cx);
+        self.recording_status = Some(format!("Verifying {active_asr_name}…"));
         cx.notify();
 
-        self.start_recording_poll_loop(cx);
+        let asr_id_bg = active_asr_id.clone();
+        cx.spawn(async move |this, cx| {
+            let (asr_ready, asr_path, diarize_path, seg_path) = cx
+                .background_executor()
+                .spawn(async move {
+                    let asr_ready = models::is_model_downloaded(&asr_id_bg);
+                    let asr_path = if asr_ready {
+                        models::asr_gguf_path(&asr_id_bg)
+                    } else {
+                        None
+                    };
+                    let (diarize_path, seg_path) = if diarize_requested {
+                        (
+                            models::diarize_onnx_path(WESPEAKER_RESNET34_ID),
+                            models::diarize_segmentation_onnx_path(WESPEAKER_RESNET34_ID),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    (asr_ready, asr_path, diarize_path, seg_path)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.model_readiness
+                    .insert(active_asr_id.clone(), asr_ready && asr_path.is_some());
+                if diarize_requested {
+                    root.model_readiness.insert(
+                        WESPEAKER_RESNET34_ID.to_string(),
+                        diarize_path.is_some() && seg_path.is_some(),
+                    );
+                }
+                if !complete_pending_id(
+                    &mut root.recording_start_pending,
+                    root.recording_start_gen,
+                    mid,
+                    start_gen,
+                ) {
+                    return;
+                }
+                if root.recording_session.is_some() {
+                    return;
+                }
+                if !asr_ready {
+                    if root.model_download.is_none() {
+                        root.start_model_download(&active_asr_id, cx);
+                    }
+                    root.recording_status = Some(format!(
+                        "Downloading {active_asr_name}... press Play once ready."
+                    ));
+                    if !root.transcript_expanded {
+                        root.transcript_expanded = true;
+                        root.animate_transcript(1.0, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(model_path) = asr_path else {
+                    root.recording_status = None;
+                    cx.notify();
+                    return;
+                };
+                // Continue timestamps seamlessly from the last recorded segment instead of resetting to 00:00
+                let base_offset_ms = if root.active_meeting_id == Some(mid) {
+                    root.segments
+                        .iter()
+                        .map(|s| s.start_ms)
+                        .max()
+                        .map(|m| m + 2_000)
+                        .unwrap_or(0)
+                } else {
+                    root.store
+                        .segments_for_meeting(mid)
+                        .iter()
+                        .map(|s| s.start_ms)
+                        .max()
+                        .map(|m| m + 2_000)
+                        .unwrap_or(0)
+                };
+                let (diarize_model_path, seg_model_path) = if root.diarize_enabled {
+                    (diarize_path, seg_path)
+                } else {
+                    (None, None)
+                };
+                let restricted_speaker_ids = root
+                    .meetings
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.restricted_speaker_ids.clone())
+                    .unwrap_or_default();
+                let session = RecordingSession::start(
+                    mid,
+                    model_path,
+                    diarize_model_path,
+                    seg_model_path,
+                    root.speakers.clone(),
+                    restricted_speaker_ids,
+                    root.selected_input_device.clone(),
+                    root.selected_output_device.clone(),
+                    base_offset_ms,
+                );
+                root.recording_meeting_id = Some(mid);
+                root.recording_session = Some(session);
+                root.recording_status = Some("Loading Parakeet TDT 0.6B v3...".to_string());
+                root.recording_active_channel = None;
+                root.recording_partial = None;
+                root.recording_anim_epoch = Instant::now();
+                root.audio_level = 0.0;
+                root.fades.insert("rec-pill-exp".to_string(), 0.0);
+                root.animate_fade("rec-pill-exp", 1.0, cx);
+                cx.notify();
+
+                root.start_recording_poll_loop(cx);
+            });
+        })
+        .detach();
     }
 
     fn start_recording_poll_loop(&mut self, cx: &mut Context<Self>) {
@@ -5907,10 +6099,28 @@ impl RootView {
             if self.diarize_enabled { 1.0 } else { 0.0 },
             cx,
         );
-        if self.diarize_enabled && !models::is_model_downloaded(WESPEAKER_RESNET34_ID) {
-            if self.model_download.is_none() {
-                self.start_model_download(WESPEAKER_RESNET34_ID, cx);
-            }
+        self.diarize_check_gen = self.diarize_check_gen.wrapping_add(1);
+        if self.diarize_enabled {
+            let check_gen = self.diarize_check_gen;
+            cx.spawn(async move |this, cx| {
+                let ready = cx
+                    .background_executor()
+                    .spawn(async move { models::is_model_downloaded(WESPEAKER_RESNET34_ID) })
+                    .await;
+                let _ = this.update(cx, |root, cx| {
+                    root.model_readiness
+                        .insert(WESPEAKER_RESNET34_ID.to_string(), ready);
+                    if root.diarize_check_gen == check_gen
+                        && root.diarize_enabled
+                        && !ready
+                        && root.model_download.is_none()
+                    {
+                        root.start_model_download(WESPEAKER_RESNET34_ID, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -6001,7 +6211,12 @@ impl RootView {
     }
 
     pub fn delete_speaker_profile(&mut self, speaker_id: i64, cx: &mut Context<Self>) {
-        if self.enroll_session.as_ref().is_some_and(|s| s.speaker_id == speaker_id) {
+        if self
+            .enroll_session
+            .as_ref()
+            .is_some_and(|s| s.speaker_id == speaker_id)
+            || self.enroll_start_pending == Some(speaker_id)
+        {
             self.cancel_speaker_enroll(cx);
         }
         if self.editing_speaker_id == Some(speaker_id) {
@@ -6145,19 +6360,62 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.commit_rename_speaker(cx);
-        if self.enroll_session.is_some() {
+        if self.enroll_session.is_some() || self.enroll_start_pending.is_some() {
             return;
         }
-        let Some(model_path) = models::diarize_onnx_path(WESPEAKER_RESNET34_ID) else {
-            if self.model_download.is_none() {
-                self.start_model_download(WESPEAKER_RESNET34_ID, cx);
-            }
-            self.enroll_status =
-                Some("Downloading WeSpeaker ResNet34-LM (~26 MB) — try again once ready.".into());
-            cx.notify();
-            return;
-        };
+        let start_gen = begin_pending_id(
+            &mut self.enroll_start_pending,
+            &mut self.enroll_start_gen,
+            speaker_id,
+        );
+        self.enroll_status = Some("Verifying WeSpeaker model…".to_string());
+        cx.notify();
 
+        cx.spawn(async move |this, cx| {
+            let model_path = cx
+                .background_executor()
+                .spawn(async move { models::diarize_onnx_path(WESPEAKER_RESNET34_ID) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if !complete_pending_id(
+                    &mut root.enroll_start_pending,
+                    root.enroll_start_gen,
+                    speaker_id,
+                    start_gen,
+                ) {
+                    return;
+                }
+                if root.enroll_session.is_some()
+                    || !root.speakers.iter().any(|s| s.id == speaker_id)
+                {
+                    root.enroll_status = None;
+                    cx.notify();
+                    return;
+                }
+                let Some(model_path) = model_path else {
+                    if root.model_download.is_none() {
+                        root.start_model_download(WESPEAKER_RESNET34_ID, cx);
+                    }
+                    root.enroll_status = Some(
+                        "Downloading WeSpeaker ResNet34-LM (~26 MB) — try again once ready."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                root.begin_speaker_enroll_session(speaker_id, source, model_path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn begin_speaker_enroll_session(
+        &mut self,
+        speaker_id: i64,
+        source: SpeakerChannel,
+        model_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let session = VoiceEnrollSession::start(
             speaker_id,
             source,
@@ -6263,6 +6521,10 @@ impl RootView {
     }
 
     pub fn cancel_speaker_enroll(&mut self, cx: &mut Context<Self>) {
+        if self.enroll_start_pending.take().is_some() {
+            self.enroll_start_gen = self.enroll_start_gen.wrapping_add(1);
+            self.enroll_status = None;
+        }
         if let Some(session) = self.enroll_session.take() {
             session.cancel();
         }
@@ -11305,6 +11567,73 @@ impl Drop for RootView {
     }
 }
 
+/// Coalesce overlapping `refresh_model_readiness` requests so at most one background
+/// scan runs at a time, with at most one follow-up rerun queued if another refresh arrives mid-scan.
+fn begin_model_readiness_refresh(
+    in_flight: &mut bool,
+    rerun_queued: &mut bool,
+    current_gen: &mut u64,
+) -> Option<u64> {
+    if *in_flight {
+        *rerun_queued = true;
+        return None;
+    }
+    *in_flight = true;
+    *rerun_queued = false;
+    *current_gen = current_gen.wrapping_add(1);
+    Some(*current_gen)
+}
+
+/// Complete an active `refresh_model_readiness` scan. Returns `true` iff a follow-up rerun was
+/// queued while the scan was in flight and should now be started.
+fn finish_model_readiness_refresh(in_flight: &mut bool, rerun_queued: &mut bool) -> bool {
+    *in_flight = false;
+    let should_rerun = *rerun_queued;
+    *rerun_queued = false;
+    should_rerun
+}
+
+/// Begin an async pending-start action guarded by a boolean flag and generation counter.
+/// Returns `None` if an identical action is already pending.
+fn try_begin_pending_flag(pending: &mut bool, current_gen: &mut u64) -> Option<u64> {
+    if *pending {
+        return None;
+    }
+    *pending = true;
+    *current_gen = current_gen.wrapping_add(1);
+    Some(*current_gen)
+}
+
+/// Validate and clear a boolean pending-start action when its background verification completes.
+fn complete_pending_flag(pending: &mut bool, current_gen: u64, task_gen: u64) -> bool {
+    if !*pending || current_gen != task_gen {
+        return false;
+    }
+    *pending = false;
+    true
+}
+
+/// Begin (or supersede) an ID-keyed async pending-start action guarded by a generation counter.
+fn begin_pending_id(pending: &mut Option<i64>, current_gen: &mut u64, id: i64) -> u64 {
+    *pending = Some(id);
+    *current_gen = current_gen.wrapping_add(1);
+    *current_gen
+}
+
+/// Validate and clear an ID-keyed pending-start action when its background verification completes.
+fn complete_pending_id(
+    pending: &mut Option<i64>,
+    current_gen: u64,
+    expected_id: i64,
+    task_gen: u64,
+) -> bool {
+    if *pending != Some(expected_id) || current_gen != task_gen {
+        return false;
+    }
+    *pending = None;
+    true
+}
+
 /// Apply an asynchronously probed model readiness snapshot into the cache.
 /// Returns `true` iff `cx.notify()` should be called (initial load completed or snapshot changed).
 fn apply_model_readiness_snapshot(
@@ -11527,6 +11856,102 @@ mod cache_tests {
             Vec::new(),
         ));
         assert!(!cache.contains_key(&10));
+    }
+
+    #[test]
+    fn refresh_model_readiness_coalesces_overlapping_calls_into_single_followup() {
+        let mut in_flight = false;
+        let mut rerun_queued = false;
+        let mut current_gen = 0u64;
+
+        // First call (e.g. RootView::new startup) starts immediately.
+        assert_eq!(
+            begin_model_readiness_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+            Some(1)
+        );
+        assert!(in_flight);
+        assert!(!rerun_queued);
+
+        // Overlapping calls (e.g. window activation, opening Models, opening Model Picker)
+        // must NOT spawn concurrent scans; they coalesce into one queued follow-up rerun.
+        for _ in 0..4 {
+            assert_eq!(
+                begin_model_readiness_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+                None
+            );
+            assert!(in_flight);
+            assert!(rerun_queued);
+            assert_eq!(current_gen, 1);
+        }
+
+        // Finishing the active scan signals that exactly one follow-up rerun should start.
+        assert!(finish_model_readiness_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(!in_flight);
+        assert!(!rerun_queued);
+
+        // Start the queued follow-up scan.
+        assert_eq!(
+            begin_model_readiness_refresh(&mut in_flight, &mut rerun_queued, &mut current_gen),
+            Some(2)
+        );
+        assert!(in_flight);
+        assert!(!rerun_queued);
+
+        // Completing the follow-up with no further arrivals schedules no additional scan.
+        assert!(!finish_model_readiness_refresh(
+            &mut in_flight,
+            &mut rerun_queued
+        ));
+        assert!(!in_flight);
+        assert!(!rerun_queued);
+    }
+
+    #[test]
+    fn async_action_guards_prevent_duplicate_and_cancelled_starts() {
+        // 1. Boolean pending-start guard (used by start_enhancement):
+        let mut enhance_pending = false;
+        let mut enhance_gen = 0u64;
+        let g1 = try_begin_pending_flag(&mut enhance_pending, &mut enhance_gen)
+            .expect("first click begins pending verification");
+        assert_eq!(g1, 1);
+        // Rapid duplicate click while verification is in flight is ignored.
+        assert_eq!(
+            try_begin_pending_flag(&mut enhance_pending, &mut enhance_gen),
+            None
+        );
+        // Stale generation cannot complete the pending start.
+        assert!(!complete_pending_flag(&mut enhance_pending, enhance_gen, g1 - 1));
+        assert!(enhance_pending);
+        // Matching generation completes and clears pending flag.
+        assert!(complete_pending_flag(&mut enhance_pending, enhance_gen, g1));
+        assert!(!enhance_pending);
+        // Duplicate completion callback for the same generation is ignored.
+        assert!(!complete_pending_flag(&mut enhance_pending, enhance_gen, g1));
+
+        // 2. ID-keyed pending-start guard (used by toggle_recording & start_speaker_enroll):
+        let mut rec_pending: Option<i64> = None;
+        let mut rec_gen = 0u64;
+        let r1 = begin_pending_id(&mut rec_pending, &mut rec_gen, 101);
+        assert_eq!(rec_pending, Some(101));
+
+        // Switching to start recording on meeting 202 supersedes meeting 101's pending start.
+        let r2 = begin_pending_id(&mut rec_pending, &mut rec_gen, 202);
+        assert_ne!(r1, r2);
+        assert!(!complete_pending_id(&mut rec_pending, rec_gen, 101, r1));
+        assert_eq!(rec_pending, Some(202));
+
+        // Cancelling before verification completes prevents session start when bg task returns.
+        rec_pending = None;
+        rec_gen = rec_gen.wrapping_add(1);
+        assert!(!complete_pending_id(&mut rec_pending, rec_gen, 202, r2));
+
+        // Fresh start after cancel succeeds cleanly.
+        let r3 = begin_pending_id(&mut rec_pending, &mut rec_gen, 202);
+        assert!(complete_pending_id(&mut rec_pending, rec_gen, 202, r3));
+        assert_eq!(rec_pending, None);
     }
 
     #[test]

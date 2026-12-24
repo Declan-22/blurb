@@ -719,11 +719,20 @@ impl Store {
         let mut speakers_by_meeting: std::collections::HashMap<i64, Vec<String>> =
             std::collections::HashMap::new();
         if let Ok(mut sp_stmt) = self.conn.prepare(
-            "SELECT ts.meeting_id, sp.name
-             FROM speaker_profiles sp
-             CROSS JOIN transcript_segments ts ON ts.speaker_id = sp.id
-             WHERE TRIM(sp.name) != '' AND ts.speaker_id IS NOT NULL
-             ORDER BY ts.meeting_id, ts.start_ms ASC, ts.id ASC",
+            "WITH meeting_speakers AS (
+                 SELECT ts.speaker_id,
+                        ts.meeting_id,
+                        MIN(ts.start_ms) AS first_start_ms,
+                        ts.id AS first_id
+                 FROM transcript_segments ts
+                 WHERE ts.speaker_id IS NOT NULL
+                 GROUP BY ts.speaker_id, ts.meeting_id
+             )
+             SELECT ms.meeting_id, sp.name
+             FROM meeting_speakers ms
+             JOIN speaker_profiles sp ON sp.id = ms.speaker_id
+             WHERE TRIM(sp.name) != ''
+             ORDER BY ms.meeting_id, ms.first_start_ms ASC, ms.first_id ASC",
         ) {
             if let Ok(rows) = sp_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
                 for row in rows.flatten() {
@@ -1656,20 +1665,33 @@ mod tests {
         // 2. Store::meetings speaker lookup
         let speaker_plan = explain_plan(
             &store.conn,
-            "SELECT ts.meeting_id, sp.name
-             FROM speaker_profiles sp
-             CROSS JOIN transcript_segments ts ON ts.speaker_id = sp.id
-             WHERE TRIM(sp.name) != '' AND ts.speaker_id IS NOT NULL
-             ORDER BY ts.meeting_id, ts.start_ms ASC, ts.id ASC",
+            "WITH meeting_speakers AS (
+                 SELECT ts.speaker_id,
+                        ts.meeting_id,
+                        MIN(ts.start_ms) AS first_start_ms,
+                        ts.id AS first_id
+                 FROM transcript_segments ts
+                 WHERE ts.speaker_id IS NOT NULL
+                 GROUP BY ts.speaker_id, ts.meeting_id
+             )
+             SELECT ms.meeting_id, sp.name
+             FROM meeting_speakers ms
+             JOIN speaker_profiles sp ON sp.id = ms.speaker_id
+             WHERE TRIM(sp.name) != ''
+             ORDER BY ms.meeting_id, ms.first_start_ms ASC, ms.first_id ASC",
         );
         let speaker_plan_str = speaker_plan.join("\n");
         assert!(
-            speaker_plan_str.contains("SEARCH ts USING COVERING INDEX idx_transcript_segments_speaker_id"),
+            speaker_plan_str.contains("COVERING INDEX idx_transcript_segments_speaker_id"),
             "meetings speaker lookup must use covering index idx_transcript_segments_speaker_id; got:\n{speaker_plan_str}"
         );
         assert!(
-            !speaker_plan_str.contains("SCAN ts"),
-            "meetings speaker lookup must not scan transcript_segments; got:\n{speaker_plan_str}"
+            !speaker_plan_str.contains("USE TEMP B-TREE FOR GROUP BY"),
+            "meetings speaker lookup must not use a temp B-tree for GROUP BY; got:\n{speaker_plan_str}"
+        );
+        assert!(
+            !speaker_plan_str.contains("SCAN transcript_segments"),
+            "meetings speaker lookup must not full-scan transcript_segments; got:\n{speaker_plan_str}"
         );
 
         // 3. Store::meetings first non-empty transcript bubble lookup
@@ -1951,5 +1973,49 @@ mod tests {
         assert!(store.segments_for_meeting(m_new).is_empty());
         assert!(!store.meetings().iter().any(|m| m.id == m_new));
         assert!(store.meetings().iter().any(|m| m.id == m_old));
+    }
+
+    #[test]
+    fn meetings_speaker_cte_ordering_and_dedup_parity() {
+        let tmp = TempDb::new("speaker_cte_parity");
+        let store = Store::open_at(&tmp.path);
+        let space_id = store.spaces()[0].id;
+
+        let m1 = store.create_meeting(space_id, None, "M1", 1700001000, "", 0, "", "");
+        let m2 = store.create_meeting(space_id, None, "M2", 1700002000, "", 0, "", "");
+
+        // Distinct speaker profiles including whitespace padding, blank name, and duplicate trimmed name.
+        let sp_alice = store.create_speaker("  Alice  ", 1, &[], 1);
+        let sp_bob = store.create_speaker("Bob", 2, &[], 1);
+        let sp_alice_dup = store.create_speaker("Alice", 3, &[], 1);
+        let sp_carol = store.create_speaker("Carol", 4, &[], 1);
+        let sp_blank = store.create_speaker("   ", 5, &[], 1);
+
+        // Meeting 1:
+        // - Blank speaker appears earliest -> must be ignored.
+        // - Untagged segment (speaker_id = None) -> must be ignored.
+        // - Bob and Alice share start_ms = 2000; Bob has a lower segment id -> Bob before Alice.
+        // - Alice also has a later segment at start_ms = 5000 (inserted earlier with lower id)
+        //   to verify tie-breaking uses the id at MIN(start_ms), not MIN(id) across all timestamps.
+        // - Duplicate "Alice" profile appears at start_ms = 2500 -> must be deduplicated.
+        // - Carol appears earliest at start_ms = 1000 -> Carol first.
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_blank), "   ", Some(5), 100, "blank");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, None, "Unknown speaker", None, 200, "untagged");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_alice), "  Alice  ", Some(1), 5000, "alice late");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_bob), "Bob", Some(2), 2000, "bob tie");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_alice), "  Alice  ", Some(1), 2000, "alice tie");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_alice_dup), "Alice", Some(3), 2500, "alice dup");
+        store.add_segment_with_speaker(m1, SpeakerChannel::Desktop, Some(sp_carol), "Carol", Some(4), 1000, "carol first");
+
+        // Meeting 2: reversed order (Alice before Bob) to verify per-meeting grouping.
+        store.add_segment_with_speaker(m2, SpeakerChannel::Desktop, Some(sp_alice), "  Alice  ", Some(1), 500, "alice m2");
+        store.add_segment_with_speaker(m2, SpeakerChannel::Desktop, Some(sp_bob), "Bob", Some(2), 1500, "bob m2");
+
+        let meetings = store.meetings();
+        let rec1 = meetings.iter().find(|m| m.id == m1).expect("m1");
+        let rec2 = meetings.iter().find(|m| m.id == m2).expect("m2");
+
+        assert_eq!(rec1.speaker_names, vec!["Carol", "Bob", "Alice"]);
+        assert_eq!(rec2.speaker_names, vec!["Alice", "Bob"]);
     }
 }

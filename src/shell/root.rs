@@ -4602,6 +4602,8 @@ impl RootView {
         self.animate_transcript(target, cx);
         if self.transcript_expanded {
             self.schedule_transcript_scroll_bottom(cx);
+        } else {
+            self.cancel_scroll_animation(SmoothScrollId::Transcript);
         }
     }
 
@@ -4893,6 +4895,7 @@ impl RootView {
                         if (target - modal.progress).abs() < 0.01 {
                             if modal.closing {
                                 root.speaker_merge_modal = None;
+                                root.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
                             } else {
                                 modal.progress = 1.0;
                             }
@@ -4917,6 +4920,7 @@ impl RootView {
                 return;
             }
             modal.closing = true;
+            self.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
             self.remove_overlay(OverlayKind::SpeakerMergeModal);
             self.start_speaker_merge_modal_fade(cx);
             cx.notify();
@@ -15301,6 +15305,37 @@ mod tests {
                 root.close_speaker_picker();
                 assert!(root.speaker_picker.is_none());
                 assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerPickerMenu));
+
+                // 6) Closing speaker merge modal cancels SpeakerMergeList without disturbing other tracks
+                root.speaker_merge_modal =
+                    Some(test_speaker_merge_modal(SpeakerMergeTarget::NewSpeaker));
+                root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::SpeakerMergeList,
+                    600.0,
+                    -60.0,
+                );
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 600.0, -60.0);
+                root.close_speaker_merge_modal(cx);
+                assert!(root.speaker_merge_modal.as_ref().is_some_and(|m| m.closing));
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::SpeakerMergeList));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                root.cancel_scroll_animation(SmoothScrollId::Meeting);
+
+                // 7) Collapsing transcript card cancels Transcript without disturbing other tracks
+                if !root.transcript_expanded {
+                    root.toggle_transcript(cx);
+                }
+                assert!(root.transcript_expanded);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Transcript, 600.0, -60.0);
+                root.smooth_scroll
+                    .enqueue_mock_for_test(SmoothScrollId::Meeting, 600.0, -60.0);
+                root.toggle_transcript(cx);
+                assert!(!root.transcript_expanded);
+                assert!(!root.smooth_scroll.is_animating(SmoothScrollId::Transcript));
+                assert!(root.smooth_scroll.is_animating(SmoothScrollId::Meeting));
+                root.cancel_scroll_animation(SmoothScrollId::Meeting);
                 assert!(!root.smooth_scroll.has_active_tracks());
             })
             .unwrap();

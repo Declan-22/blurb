@@ -725,6 +725,7 @@ fn render_voice_clips_popover(
             .flex_col()
             .gap(rem(8.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             // Top bar: either live recording controls OR 50/50 Mic & Desktop record buttons
             .child(if let Some(en) = active_enroll {
                 let bar_w = (en.level * 60.0).clamp(4.0, 60.0);

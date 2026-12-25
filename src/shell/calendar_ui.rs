@@ -2275,7 +2275,7 @@ pub fn render_event_modal(
                                                     MouseButton::Left,
                                                     move |_, _, cx| {
                                                         let _ = root_del.update(cx, |r, cx| {
-                                                            r.delete_event_modal(cx);
+                                                            r.open_delete_event_modal(cx);
                                                         });
                                                         cx.stop_propagation();
                                                     },

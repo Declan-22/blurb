@@ -1209,7 +1209,7 @@ fn render_voice_clip_row(
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let p = del_path.clone();
                             let _ = root_del_c.update(cx, |r, cx| {
-                                r.delete_speaker_sample(p, cx);
+                                r.open_delete_speaker_sample_modal(p, cx);
                             });
                             cx.stop_propagation();
                         })

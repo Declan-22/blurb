@@ -92,9 +92,9 @@ const SAVE_DEBOUNCE_MS: u64 = 400;
 
 /// Maximum per-tick delta time (50ms) for scroll animations so stalls never cause large jumps.
 const SCROLL_ANIM_MAX_DT: f32 = 0.05;
-/// Exponential settle time constant matching the 60Hz per-frame factor of `0.24`:
-/// `tau = -(1/60) / ln(1 - 0.24)`.
-const TAB_SCROLL_TAU: f32 = 0.060_730_425;
+/// Exponential settle time constant matching `SmoothScrollController`'s `DECAY_RATE = 32.0`
+/// so discrete tab wheel impulses settle within 120–180ms across 60Hz, 120Hz, and 240Hz displays.
+const TAB_SCROLL_TAU: f32 = 1.0 / 32.0;
 /// Exponential settle time constant matching the 60Hz per-frame factor of `0.32`:
 /// `tau = -(1/60) / ln(1 - 0.32)`.
 const STICKY_TS_TAU: f32 = 0.043_215_68;
@@ -480,7 +480,10 @@ pub struct RootView {
     pub hovered_close_tab: Option<i64>,
     pub tab_scroll_offset: f32,
     tab_scroll_target: f32,
-    tab_scroll_task: Option<gpui::Task<()>>,
+    tab_scroll_animating: bool,
+    tab_scroll_frame_scheduled: bool,
+    tab_scroll_last_frame: Option<Instant>,
+    tab_scroll_fallback_vp_w: f32,
     tab_scroll_drag: Option<(f32, f32)>,
     pub tab_reorder: Option<TabReorderDrag>,
     pub tab_slide_offsets: HashMap<i64, f32>,
@@ -601,7 +604,9 @@ pub struct RootView {
     diarize_speakers_scroll: ScrollHandle,
     smooth_scroll: SmoothScrollController,
     autoscroll: Option<AutoScrollState>,
-    autoscroll_task: Option<gpui::Task<()>>,
+    autoscroll_animating: bool,
+    autoscroll_frame_scheduled: bool,
+    autoscroll_last_frame: Option<Instant>,
     transcript_scroll_pending: bool,
     transcript_last_scroll_y: f32,
     /// `Some(-1)` = Jump to top, `Some(1)` = Jump to bottom, `None` = hidden.
@@ -615,7 +620,9 @@ pub struct RootView {
     sticky_ts_last_idx: Cell<Option<usize>>,
     sticky_ts_display_y: Cell<f32>,
     sticky_ts_target_y: Cell<f32>,
-    sticky_ts_task: Option<gpui::Task<()>>,
+    sticky_ts_animating: bool,
+    sticky_ts_frame_scheduled: bool,
+    sticky_ts_last_frame: Option<Instant>,
     transcript_scroll: ScrollHandle,
     /// `(origin_mouse_y, origin_scroll_y, track_travel, max_scroll_y)` while dragging the transcript scrollbar thumb.
     transcript_scrollbar_drag: Option<(f32, f32, f32, f32)>,
@@ -805,7 +812,10 @@ impl RootView {
             hovered_close_tab: None,
             tab_scroll_offset: 0.0,
             tab_scroll_target: 0.0,
-            tab_scroll_task: None,
+            tab_scroll_animating: false,
+            tab_scroll_frame_scheduled: false,
+            tab_scroll_last_frame: None,
+            tab_scroll_fallback_vp_w: 0.0,
             tab_scroll_drag: None,
             tab_reorder: None,
             tab_slide_offsets: HashMap::new(),
@@ -935,7 +945,9 @@ impl RootView {
             diarize_speakers_scroll: ScrollHandle::new(),
             smooth_scroll: SmoothScrollController::new(),
             autoscroll: None,
-            autoscroll_task: None,
+            autoscroll_animating: false,
+            autoscroll_frame_scheduled: false,
+            autoscroll_last_frame: None,
             transcript_scroll_pending: false,
             transcript_last_scroll_y: 0.0,
             transcript_jump_dir: None,
@@ -948,7 +960,9 @@ impl RootView {
             sticky_ts_last_idx: Cell::new(None),
             sticky_ts_display_y: Cell::new(11.0),
             sticky_ts_target_y: Cell::new(11.0),
-            sticky_ts_task: None,
+            sticky_ts_animating: false,
+            sticky_ts_frame_scheduled: false,
+            sticky_ts_last_frame: None,
             transcript_scroll: ScrollHandle::new(),
             transcript_scrollbar_drag: None,
             speaker_merge_scrollbar_drag: None,
@@ -1115,7 +1129,7 @@ impl RootView {
                 self.sticky_ts_last_idx.set(None);
                 self.sticky_ts_display_y.set(11.0);
                 self.sticky_ts_target_y.set(11.0);
-                self.sticky_ts_task = None;
+                self.cancel_sticky_ts_animation();
                 self.cancel_all_scroll_animations();
                 self.meeting_scroll.set_offset(point(px(0.), px(0.)));
                 self.fades.insert("vtab-exp-notes".to_string(), 1.0);
@@ -1652,8 +1666,14 @@ impl RootView {
         (self.total_tabs_width() - viewport_w).max(0.0)
     }
 
+    fn cancel_tab_scroll_animation(&mut self) {
+        self.tab_scroll_animating = false;
+        self.tab_scroll_last_frame = None;
+    }
+
     pub fn scroll_tabs(&mut self, delta: f32, viewport_w: f32, cx: &mut Context<Self>) {
-        self.tab_scroll_task = None;
+        self.tab_scroll_drag = None;
+        self.cancel_tab_scroll_animation();
         let max = self.max_tab_scroll(viewport_w);
         let next = (self.tab_scroll_offset + delta).clamp(0.0, max);
         self.tab_scroll_target = next;
@@ -1665,7 +1685,14 @@ impl RootView {
 
     /// Accumulates a discrete wheel impulse (`ScrollDelta::Lines`) onto `tab_scroll_target`
     /// and drives it through the shared frame-rate-independent tab scroll animation loop.
-    pub fn scroll_tabs_animated(&mut self, delta: f32, viewport_w: f32, cx: &mut Context<Self>) {
+    pub fn scroll_tabs_animated(
+        &mut self,
+        delta: f32,
+        viewport_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_scroll_drag = None;
         if !delta.is_finite() || delta.abs() < 0.001 {
             return;
         }
@@ -1673,23 +1700,83 @@ impl RootView {
         let target = next_tab_scroll_target(
             self.tab_scroll_offset,
             self.tab_scroll_target,
-            self.tab_scroll_task.is_some(),
+            self.tab_scroll_animating,
             delta,
             max,
         );
         self.tab_scroll_target = target;
-        self.start_tab_scroll_animation(viewport_w, cx);
+        self.start_tab_scroll_animation(viewport_w, Some(window), cx);
     }
 
     pub fn begin_tab_scroll(&mut self, x: f32) {
-        self.tab_scroll_task = None;
+        self.cancel_tab_scroll_animation();
         self.tab_scroll_target = self.tab_scroll_offset;
         self.tab_scroll_drag = Some((x, self.tab_scroll_offset));
     }
 
+    /// Advances the tab-strip scroll animation by one frame (`dt` seconds).
+    /// Returns `true` while the animation remains active and needs another frame.
+    fn step_tab_scroll_frame(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
+        if !self.tab_scroll_animating {
+            return false;
+        }
+        let measured_vp_w = self.tab_viewport_width.get();
+        let live_vp_w = if measured_vp_w > 1.0 {
+            measured_vp_w
+        } else {
+            self.tab_scroll_fallback_vp_w
+        };
+        let max_scroll = self.max_tab_scroll(live_vp_w);
+        let (next_offset, clamped_target, finished) = step_tab_scroll_animation(
+            self.tab_scroll_offset,
+            self.tab_scroll_target,
+            max_scroll,
+            dt,
+        );
+        self.tab_scroll_target = clamped_target;
+        self.tab_scroll_offset = next_offset;
+        if finished {
+            self.cancel_tab_scroll_animation();
+        }
+        cx.notify();
+        !finished
+    }
+
+    fn schedule_tab_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_scroll_animating || self.tab_scroll_frame_scheduled {
+            return;
+        }
+        self.tab_scroll_frame_scheduled = true;
+        if self.tab_scroll_last_frame.is_none() {
+            self.tab_scroll_last_frame = Some(Instant::now());
+        }
+        cx.on_next_frame(window, |this, window, cx| {
+            this.tab_scroll_frame_scheduled = false;
+            if !this.tab_scroll_animating {
+                return;
+            }
+            let now = Instant::now();
+            let dt = this
+                .tab_scroll_last_frame
+                .replace(now)
+                .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0, SCROLL_ANIM_MAX_DT);
+            if this.step_tab_scroll_frame(dt, cx) {
+                this.schedule_tab_scroll_frame(window, cx);
+            }
+        });
+    }
+
     /// Starts (or continues) the shared frame-rate-independent tab-strip scroll animation
-    /// toward `self.tab_scroll_target`, clamping against the live `max_tab_scroll` on each tick.
-    fn start_tab_scroll_animation(&mut self, fallback_vp_w: f32, cx: &mut Context<Self>) {
+    /// toward `self.tab_scroll_target`, clamping against the live `max_tab_scroll` on each frame.
+    fn start_tab_scroll_animation(
+        &mut self,
+        fallback_vp_w: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_scroll_fallback_vp_w = fallback_vp_w;
         let measured_vp_w = self.tab_viewport_width.get();
         let live_vp_w = if measured_vp_w > 1.0 {
             measured_vp_w
@@ -1701,57 +1788,21 @@ impl RootView {
         if (self.tab_scroll_offset - self.tab_scroll_target).abs() < 0.5 {
             let changed = (self.tab_scroll_offset - self.tab_scroll_target).abs() > 0.01;
             self.tab_scroll_offset = self.tab_scroll_target;
-            self.tab_scroll_task = None;
+            self.cancel_tab_scroll_animation();
             if changed {
                 cx.notify();
             }
             return;
         }
-        if self.tab_scroll_task.is_some() {
-            return;
+        if !self.tab_scroll_animating {
+            self.tab_scroll_animating = true;
+            self.tab_scroll_last_frame = Some(Instant::now());
         }
-        self.tab_scroll_task = Some(cx.spawn(async move |this, cx| {
-            let mut last_tick = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let now = Instant::now();
-                let dt = now
-                    .saturating_duration_since(last_tick)
-                    .as_secs_f32()
-                    .min(SCROLL_ANIM_MAX_DT);
-                last_tick = now;
-                let mut done = false;
-                let alive = this
-                    .update(cx, |root, cx| {
-                        let measured_vp_w = root.tab_viewport_width.get();
-                        let live_vp_w = if measured_vp_w > 1.0 {
-                            measured_vp_w
-                        } else {
-                            fallback_vp_w
-                        };
-                        let max_scroll = root.max_tab_scroll(live_vp_w);
-                        let (next_offset, clamped_target, finished) = step_tab_scroll_animation(
-                            root.tab_scroll_offset,
-                            root.tab_scroll_target,
-                            max_scroll,
-                            dt,
-                        );
-                        root.tab_scroll_target = clamped_target;
-                        root.tab_scroll_offset = next_offset;
-                        if finished {
-                            root.tab_scroll_task = None;
-                            done = true;
-                        }
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive || done {
-                    break;
-                }
-            }
-        }));
+        if let Some(window) = window {
+            self.schedule_tab_scroll_frame(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Smoothly animates `tab_scroll_offset` so `tab_id` (if unpinned) lands centered
@@ -1785,7 +1836,7 @@ impl RootView {
         let tab_center = unpinned_left + tab_w * 0.5;
         let max_scroll = self.max_tab_scroll(vp_w);
         self.tab_scroll_target = (tab_center - visible_unpinned_w * 0.5).clamp(0.0, max_scroll);
-        self.start_tab_scroll_animation(vp_w, cx);
+        self.start_tab_scroll_animation(vp_w, None, cx);
     }
 
     pub fn update_tab_scroll(&mut self, x: f32, viewport_w: f32, cx: &mut Context<Self>) {
@@ -4026,65 +4077,84 @@ impl RootView {
         .detach();
     }
 
-    fn animate_sticky_ts(&mut self, cx: &mut Context<Self>) {
+    fn cancel_sticky_ts_animation(&mut self) {
+        self.sticky_ts_animating = false;
+        self.sticky_ts_last_frame = None;
+    }
+
+    fn step_sticky_ts_frame(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
+        if !self.sticky_ts_animating {
+            return false;
+        }
         if self.view_mode != NoteViewMode::Transcript {
-            self.sticky_ts_task = None;
+            self.cancel_sticky_ts_animation();
+            return false;
+        }
+        let target = self.sticky_ts_target_y.get();
+        let cur = self.sticky_ts_display_y.get();
+        let diff = target - cur;
+        if diff.abs() < 0.35 {
+            self.sticky_ts_display_y.set(target);
+            self.cancel_sticky_ts_animation();
+            return false;
+        }
+        let safe_dt = if dt.is_finite() { dt } else { 0.0 };
+        let alpha = exp_settle_alpha(safe_dt, STICKY_TS_TAU);
+        let next = cur + diff * alpha;
+        if (target - next).abs() < 0.35 {
+            self.sticky_ts_display_y.set(target);
+            self.cancel_sticky_ts_animation();
+            cx.notify();
+            return false;
+        }
+        self.sticky_ts_display_y.set(next);
+        cx.notify();
+        true
+    }
+
+    fn schedule_sticky_ts_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sticky_ts_animating || self.sticky_ts_frame_scheduled {
+            return;
+        }
+        self.sticky_ts_frame_scheduled = true;
+        if self.sticky_ts_last_frame.is_none() {
+            self.sticky_ts_last_frame = Some(Instant::now());
+        }
+        cx.on_next_frame(window, |this, window, cx| {
+            this.sticky_ts_frame_scheduled = false;
+            if !this.sticky_ts_animating {
+                return;
+            }
+            let now = Instant::now();
+            let dt = this
+                .sticky_ts_last_frame
+                .replace(now)
+                .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0, SCROLL_ANIM_MAX_DT);
+            if this.step_sticky_ts_frame(dt, cx) {
+                this.schedule_sticky_ts_frame(window, cx);
+            }
+        });
+    }
+
+    fn animate_sticky_ts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode != NoteViewMode::Transcript {
+            self.cancel_sticky_ts_animation();
             return;
         }
         let target = self.sticky_ts_target_y.get();
         let cur = self.sticky_ts_display_y.get();
         if (target - cur).abs() < 0.35 {
             self.sticky_ts_display_y.set(target);
-            self.sticky_ts_task = None;
+            self.cancel_sticky_ts_animation();
             return;
         }
-        if self.sticky_ts_task.is_some() {
-            return;
+        if !self.sticky_ts_animating {
+            self.sticky_ts_animating = true;
+            self.sticky_ts_last_frame = Some(Instant::now());
         }
-        self.sticky_ts_task = Some(cx.spawn(async move |this, cx| {
-            let mut last_tick = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let now = Instant::now();
-                let dt = now
-                    .saturating_duration_since(last_tick)
-                    .as_secs_f32()
-                    .min(SCROLL_ANIM_MAX_DT);
-                last_tick = now;
-                let keep_going = this
-                    .update(cx, |root, cx| {
-                        if root.view_mode != NoteViewMode::Transcript {
-                            root.sticky_ts_task = None;
-                            return false;
-                        }
-                        let target = root.sticky_ts_target_y.get();
-                        let cur = root.sticky_ts_display_y.get();
-                        let diff = target - cur;
-                        if diff.abs() < 0.35 {
-                            root.sticky_ts_display_y.set(target);
-                            root.sticky_ts_task = None;
-                            return false;
-                        }
-                        let alpha = exp_settle_alpha(dt, STICKY_TS_TAU);
-                        let next = cur + diff * alpha;
-                        if (target - next).abs() < 0.35 {
-                            root.sticky_ts_display_y.set(target);
-                            root.sticky_ts_task = None;
-                            cx.notify();
-                            return false;
-                        }
-                        root.sticky_ts_display_y.set(next);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        }));
+        self.schedule_sticky_ts_frame(window, cx);
     }
 
     fn set_view_mode(&mut self, mode: NoteViewMode, cx: &mut Context<Self>) {
@@ -4092,7 +4162,7 @@ impl RootView {
         self.sticky_ts_last_idx.set(None);
         self.sticky_ts_display_y.set(11.0);
         self.sticky_ts_target_y.set(11.0);
-        self.sticky_ts_task = None;
+        self.cancel_sticky_ts_animation();
         self.cancel_scroll_animation(SmoothScrollId::Meeting);
         if mode == NoteViewMode::Transcript {
             self.transcript_scroll_pending = true;
@@ -7394,7 +7464,7 @@ impl RootView {
         cx.on_next_frame(window, |this, window, cx| {
             let step = this.smooth_scroll.step(Instant::now());
             if step.meeting_changed {
-                this.animate_sticky_ts(cx);
+                this.animate_sticky_ts(window, cx);
             }
             if step.any_changed {
                 cx.notify();
@@ -7427,8 +7497,13 @@ impl RootView {
         self.cancel_scroll_animation(SmoothScrollId::SpeakerPickerMenu);
     }
 
+    fn cancel_autoscroll_animation(&mut self) {
+        self.autoscroll_animating = false;
+        self.autoscroll_last_frame = None;
+    }
+
     pub fn stop_autoscroll(&mut self, cx: &mut Context<Self>) {
-        self.autoscroll_task = None;
+        self.cancel_autoscroll_animation();
         if self.autoscroll.take().is_some() {
             cx.notify();
         }
@@ -7442,7 +7517,7 @@ impl RootView {
     ) {
         self.cancel_all_scroll_animations();
         if self.autoscroll.take().is_some() {
-            self.autoscroll_task = None;
+            self.cancel_autoscroll_animation();
             cx.notify();
             return;
         }
@@ -7458,13 +7533,14 @@ impl RootView {
             dragged: false,
         });
         // Starts paused inside the deadzone until the pointer moves into an active scroll zone.
-        self.autoscroll_task = None;
+        self.cancel_autoscroll_animation();
         cx.notify();
     }
 
     fn update_autoscroll_cursor(
         &mut self,
         position: Point<gpui::Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(st) = self.autoscroll.as_mut() {
@@ -7475,89 +7551,99 @@ impl RootView {
                 st.dragged = true;
             }
         }
-        self.sync_autoscroll_task(cx);
+        self.sync_autoscroll_task(window, cx);
     }
 
-    fn sync_autoscroll_task(&mut self, cx: &mut Context<Self>) {
+    fn step_autoscroll_frame(
+        &mut self,
+        dt: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.autoscroll_animating {
+            return false;
+        }
         let Some(st) = self.autoscroll.as_ref() else {
-            self.autoscroll_task = None;
+            self.cancel_autoscroll_animation();
+            return false;
+        };
+        let max_y = st.handle.max_offset().y.as_f32();
+        if max_y <= 0.5 {
+            self.autoscroll = None;
+            self.cancel_autoscroll_animation();
+            cx.notify();
+            return false;
+        }
+        let dy = st.cursor.y.as_f32() - st.origin.y.as_f32();
+        let cur = st.handle.offset();
+        let Some((next_y, can_continue)) = autoscroll_step(dy, cur.y.as_f32(), max_y, dt) else {
+            self.cancel_autoscroll_animation();
+            return false;
+        };
+        if (next_y - cur.y.as_f32()).abs() > 1e-4 {
+            st.handle.set_offset(point(cur.x, px(next_y)));
+            if self.view_mode == NoteViewMode::Transcript
+                && (self.sticky_ts_target_y.get() - self.sticky_ts_display_y.get()).abs() >= 0.35
+            {
+                self.animate_sticky_ts(window, cx);
+            }
+            cx.notify();
+        }
+        if !can_continue {
+            self.cancel_autoscroll_animation();
+        }
+        can_continue
+    }
+
+    fn schedule_autoscroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.autoscroll_animating || self.autoscroll_frame_scheduled {
+            return;
+        }
+        self.autoscroll_frame_scheduled = true;
+        if self.autoscroll_last_frame.is_none() {
+            self.autoscroll_last_frame = Some(Instant::now());
+        }
+        cx.on_next_frame(window, |this, window, cx| {
+            this.autoscroll_frame_scheduled = false;
+            if !this.autoscroll_animating {
+                return;
+            }
+            let now = Instant::now();
+            let dt = this
+                .autoscroll_last_frame
+                .replace(now)
+                .map(|last| now.saturating_duration_since(last).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0, SCROLL_ANIM_MAX_DT);
+            if this.step_autoscroll_frame(dt, window, cx) {
+                this.schedule_autoscroll_frame(window, cx);
+            }
+        });
+    }
+
+    fn sync_autoscroll_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.autoscroll.as_ref() else {
+            self.cancel_autoscroll_animation();
             return;
         };
         let max_y = st.handle.max_offset().y.as_f32();
         if max_y <= 0.5 {
             self.autoscroll = None;
-            self.autoscroll_task = None;
+            self.cancel_autoscroll_animation();
             cx.notify();
             return;
         }
         let dy = st.cursor.y.as_f32() - st.origin.y.as_f32();
         let cur_y = st.handle.offset().y.as_f32();
         if !autoscroll_can_scroll(dy, cur_y, max_y) {
-            self.autoscroll_task = None;
+            self.cancel_autoscroll_animation();
             return;
         }
-        if self.autoscroll_task.is_some() {
-            return;
+        if !self.autoscroll_animating {
+            self.autoscroll_animating = true;
+            self.autoscroll_last_frame = Some(Instant::now());
         }
-        let started_at = st.started_at;
-        self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
-            let mut last_tick = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let now = Instant::now();
-                let dt = now
-                    .saturating_duration_since(last_tick)
-                    .as_secs_f32()
-                    .min(SCROLL_ANIM_MAX_DT);
-                last_tick = now;
-                let keep_going = this
-                    .update(cx, |root, cx| {
-                        let Some(st) = root.autoscroll.as_ref() else {
-                            root.autoscroll_task = None;
-                            return false;
-                        };
-                        if st.started_at != started_at {
-                            return false;
-                        }
-                        let max_y = st.handle.max_offset().y.as_f32();
-                        if max_y <= 0.5 {
-                            root.autoscroll = None;
-                            root.autoscroll_task = None;
-                            cx.notify();
-                            return false;
-                        }
-                        let dy = st.cursor.y.as_f32() - st.origin.y.as_f32();
-                        let cur = st.handle.offset();
-                        let Some((next_y, can_continue)) =
-                            autoscroll_step(dy, cur.y.as_f32(), max_y, dt)
-                        else {
-                            root.autoscroll_task = None;
-                            return false;
-                        };
-                        if (next_y - cur.y.as_f32()).abs() > 1e-4 {
-                            st.handle.set_offset(point(cur.x, px(next_y)));
-                            if root.view_mode == NoteViewMode::Transcript
-                                && (root.sticky_ts_target_y.get() - root.sticky_ts_display_y.get())
-                                    .abs()
-                                    >= 0.35
-                            {
-                                root.animate_sticky_ts(cx);
-                            }
-                            cx.notify();
-                        }
-                        if !can_continue {
-                            root.autoscroll_task = None;
-                        }
-                        can_continue
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        }));
+        self.schedule_autoscroll_frame(window, cx);
     }
 
     /// Dispatch a keydown event to the topmost overlay on `self.overlays`.
@@ -10583,14 +10669,14 @@ impl RootView {
                             })
                             // Passive notify (no stop_propagation) so native GPUI scroll stays 100% untouched
                             // while sticky timestamps smoothly slide & top fade updates live on every scroll tick.
-                            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            .on_scroll_wheel(cx.listener(|this, _, window, cx| {
                                 if this.view_mode == NoteViewMode::Transcript
                                     && (this.sticky_ts_target_y.get()
                                         - this.sticky_ts_display_y.get())
                                     .abs()
                                         >= 0.35
                                 {
-                                    this.animate_sticky_ts(cx);
+                                    this.animate_sticky_ts(window, cx);
                                 }
                                 cx.notify();
                             }))
@@ -10933,7 +11019,7 @@ impl RootView {
         self.sticky_ts_last_idx.set(None);
         self.sticky_ts_display_y.set(11.0);
         self.sticky_ts_target_y.set(11.0);
-        self.sticky_ts_task = None;
+        self.cancel_sticky_ts_animation();
         self.refresh_enhanced_caches();
         cx.notify();
     }
@@ -11295,6 +11381,9 @@ impl RootView {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_blink_loop(window, cx);
+        if self.tab_scroll_animating && !self.tab_scroll_frame_scheduled {
+            self.schedule_tab_scroll_frame(window, cx);
+        }
         let t = *theme::active(cx);
         let root = cx.entity().downgrade();
         let active_target = self.current_target();
@@ -12194,8 +12283,8 @@ impl Render for RootView {
                             .absolute()
                             .inset_0()
                             .cursor_ns_resize()
-                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                                this.update_autoscroll_cursor(ev.position, cx);
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                                this.update_autoscroll_cursor(ev.position, window, cx);
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -15339,9 +15428,11 @@ mod tests {
 
     #[test]
     fn scroll_animation_exp_settle_is_frame_rate_independent_and_clamped() {
-        // At 60Hz, alpha matches the original per-frame factors (0.24 and 0.32).
+        // At 60Hz, TAB_SCROLL_TAU matches SmoothScrollController's DECAY_RATE = 32.0
+        // and STICKY_TS_TAU matches the original per-frame factor of 0.32.
         let dt_60 = 1.0_f32 / 60.0;
-        assert!((exp_settle_alpha(dt_60, TAB_SCROLL_TAU) - 0.24).abs() < 1e-4);
+        let expected_tab_alpha = 1.0 - (-32.0_f32 * dt_60).exp();
+        assert!((exp_settle_alpha(dt_60, TAB_SCROLL_TAU) - expected_tab_alpha).abs() < 1e-4);
         assert!((exp_settle_alpha(dt_60, STICKY_TS_TAU) - 0.32).abs() < 1e-4);
 
         // dt > 0.05 is clamped to 0.05.
@@ -15435,36 +15526,42 @@ mod tests {
         gpui_platform::headless().run(|cx| {
             let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
 
-            win.update(cx, |root, _window, cx| {
+            win.update(cx, |root, window, cx| {
                 // 1) animate_sticky_ts does NOT start outside NoteViewMode::Transcript
                 root.view_mode = NoteViewMode::MyNotes;
                 root.sticky_ts_display_y.set(26.0);
                 root.sticky_ts_target_y.set(11.0);
-                root.animate_sticky_ts(cx);
-                assert!(root.sticky_ts_task.is_none());
+                root.animate_sticky_ts(window, cx);
+                assert!(!root.sticky_ts_animating);
+                assert!(!root.sticky_ts_frame_scheduled);
 
                 root.view_mode = NoteViewMode::Enhanced;
-                root.animate_sticky_ts(cx);
-                assert!(root.sticky_ts_task.is_none());
+                root.animate_sticky_ts(window, cx);
+                assert!(!root.sticky_ts_animating);
+                assert!(!root.sticky_ts_frame_scheduled);
 
                 // 2) animate_sticky_ts does NOT start in Transcript mode when diff.abs() < 0.35
                 root.view_mode = NoteViewMode::Transcript;
                 root.sticky_ts_display_y.set(11.2);
                 root.sticky_ts_target_y.set(11.0);
-                root.animate_sticky_ts(cx);
-                assert!(root.sticky_ts_task.is_none());
+                root.animate_sticky_ts(window, cx);
+                assert!(!root.sticky_ts_animating);
+                assert!(!root.sticky_ts_frame_scheduled);
                 assert_eq!(root.sticky_ts_display_y.get(), 11.0);
 
-                // 3) animate_sticky_ts stores a task in Transcript mode when diff.abs() >= 0.35
-                //    and set_view_mode cancels it immediately.
+                // 3) animate_sticky_ts arms frame-loop state in Transcript mode when diff.abs() >= 0.35
+                //    and set_view_mode cancels it immediately so a pending step is a no-op.
                 root.sticky_ts_display_y.set(26.0);
                 root.sticky_ts_target_y.set(11.0);
-                root.animate_sticky_ts(cx);
-                assert!(root.sticky_ts_task.is_some());
+                root.animate_sticky_ts(window, cx);
+                assert!(root.sticky_ts_animating);
+                assert!(root.sticky_ts_frame_scheduled);
                 root.set_view_mode(NoteViewMode::MyNotes, cx);
-                assert!(root.sticky_ts_task.is_none());
+                assert!(!root.sticky_ts_animating);
+                assert!(root.sticky_ts_last_frame.is_none());
+                assert!(!root.step_sticky_ts_frame(1.0 / 60.0, cx));
 
-                // 4) animate_center_tab stores tab_scroll_task and scroll_tabs/begin_tab_scroll cancel it
+                // 4) animate_center_tab arms tab_scroll_animating and scroll_tabs/begin_tab_scroll cancel it
                 for i in 0..5 {
                     let mid = root.store.create_meeting(
                         space_id,
@@ -15488,18 +15585,22 @@ mod tests {
                 let last_tab_id = root.tabs.last().unwrap().meeting_id;
                 root.tab_scroll_offset = 0.0;
                 root.animate_center_tab(last_tab_id, cx);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
                 root.scroll_tabs(10.0, 240.0, cx);
-                assert!(root.tab_scroll_task.is_none());
+                assert!(!root.tab_scroll_animating);
+                assert!(root.tab_scroll_last_frame.is_none());
+                assert!(!root.step_tab_scroll_frame(1.0 / 60.0, cx));
 
                 root.tab_scroll_offset = 0.0;
                 root.animate_center_tab(last_tab_id, cx);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
                 root.begin_tab_scroll(50.0);
-                assert!(root.tab_scroll_task.is_none());
+                assert!(!root.tab_scroll_animating);
+                assert!(root.tab_scroll_last_frame.is_none());
+                assert!(!root.step_tab_scroll_frame(1.0 / 60.0, cx));
                 root.end_tab_scroll(cx);
 
-                // 5) autoscroll starts paused in deadzone and stop_autoscroll clears both state & task
+                // 5) autoscroll starts paused in deadzone and stop_autoscroll clears both state & loop flags
                 root.autoscroll = Some(AutoScrollState {
                     handle: root.meeting_scroll.clone(),
                     origin: point(px(100.0), px(100.0)),
@@ -15507,47 +15608,57 @@ mod tests {
                     started_at: Instant::now(),
                     dragged: false,
                 });
-                root.update_autoscroll_cursor(point(px(100.0), px(105.0)), cx);
-                assert!(root.autoscroll_task.is_none());
+                root.update_autoscroll_cursor(point(px(100.0), px(105.0)), window, cx);
+                assert!(!root.autoscroll_animating);
+                assert!(!root.autoscroll_frame_scheduled);
                 root.stop_autoscroll(cx);
                 assert!(root.autoscroll.is_none());
-                assert!(root.autoscroll_task.is_none());
+                assert!(!root.autoscroll_animating);
+                assert!(root.autoscroll_last_frame.is_none());
+                assert!(!root.step_autoscroll_frame(1.0 / 60.0, window, cx));
 
-                // 6) Kick off both tab_scroll_task and sticky_ts_task to verify they settle & clear
+                // 6) Deterministically step both tab scroll and sticky timestamp frames until settled
                 root.tab_scroll_offset = 0.0;
                 root.animate_center_tab(last_tab_id, cx);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
+                let mut tab_frames = 0_u32;
+                while root.step_tab_scroll_frame(1.0 / 60.0, cx) {
+                    tab_frames += 1;
+                    assert!(tab_frames < 120, "tab scroll animation failed to settle");
+                }
+                assert!(
+                    !root.tab_scroll_animating,
+                    "tab_scroll_animating should clear once settled"
+                );
+                assert!(root.tab_scroll_last_frame.is_none());
+                assert!(
+                    (root.tab_scroll_offset - root.tab_scroll_target).abs() < 0.5,
+                    "tab_scroll_offset should settle at target"
+                );
+
                 root.view_mode = NoteViewMode::Transcript;
                 root.sticky_ts_display_y.set(26.0);
                 root.sticky_ts_target_y.set(11.0);
-                root.animate_sticky_ts(cx);
-                assert!(root.sticky_ts_task.is_some());
+                root.animate_sticky_ts(window, cx);
+                assert!(root.sticky_ts_animating);
+                let mut ts_frames = 0_u32;
+                while root.step_sticky_ts_frame(1.0 / 60.0, cx) {
+                    ts_frames += 1;
+                    assert!(ts_frames < 120, "sticky timestamp animation failed to settle");
+                }
+                assert!(
+                    !root.sticky_ts_animating,
+                    "sticky_ts_animating should clear once settled"
+                );
+                assert!(root.sticky_ts_last_frame.is_none());
+                assert!(
+                    (root.sticky_ts_display_y.get() - 11.0).abs() < 0.35,
+                    "sticky_ts_display_y should settle at target"
+                );
             })
             .unwrap();
 
             cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(750))
-                    .await;
-                win.update(cx, |root, _window, _cx| {
-                    assert!(
-                        root.tab_scroll_task.is_none(),
-                        "tab_scroll_task should clear once settled"
-                    );
-                    assert!(
-                        (root.tab_scroll_offset - root.tab_scroll_target).abs() < 0.5,
-                        "tab_scroll_offset should settle at target"
-                    );
-                    assert!(
-                        root.sticky_ts_task.is_none(),
-                        "sticky_ts_task should clear once settled"
-                    );
-                    assert!(
-                        (root.sticky_ts_display_y.get() - 11.0).abs() < 0.35,
-                        "sticky_ts_display_y should settle at target"
-                    );
-                })
-                .unwrap();
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -15589,8 +15700,7 @@ mod tests {
         assert!(nan_off.is_finite() && nan_target.is_finite() && !nan_done);
 
         // 6) Frame-rate-independent convergence: 30Hz, 60Hz, and 120Hz reach identical positions
-        //    over the same wall-clock duration (4/30s ≈ 133ms = 4@30Hz = 8@60Hz = 16@120Hz)
-        //    and snap cleanly within 0.5px.
+        //    over the same wall-clock duration and snap cleanly within 0.5px.
         let simulate_after = |hz: usize, duration_secs: f32| {
             let dt = 1.0_f32 / hz as f32;
             let steps = (duration_secs * hz as f32).round() as usize;
@@ -15609,17 +15719,41 @@ mod tests {
             }
             (offset, done)
         };
-        let wall_secs = 4.0_f32 / 30.0;
+        let wall_secs = 2.0_f32 / 30.0;
         let (o30, _) = simulate_after(30, wall_secs);
         let (o60, _) = simulate_after(60, wall_secs);
         let (o120, _) = simulate_after(120, wall_secs);
         assert!((o30 - o60).abs() < 1e-2, "30Hz ({o30}) vs 60Hz ({o60})");
         assert!((o120 - o60).abs() < 1e-2, "120Hz ({o120}) vs 60Hz ({o60})");
-        assert!(o60 > 144.0 * 0.85, "expected ~89% settled by 133ms, got {o60}");
+        assert!(o60 > 144.0 * 0.85, "expected ~88% settled by 67ms, got {o60}");
 
-        let (final_off, final_done) = simulate_after(60, 0.40);
-        assert!(final_done);
-        assert_eq!(final_off, 144.0);
+        // 7) Discrete wheel impulses (48px and 96px) settle within the 120-180ms window
+        //    across 60Hz, 120Hz, and 240Hz display refresh rates.
+        for impulse in [48.0_f32, 96.0_f32] {
+            for hz in [60_usize, 120, 240] {
+                let dt = 1.0_f32 / hz as f32;
+                let mut offset = 0.0_f32;
+                let mut target = impulse;
+                let mut frames = 0_usize;
+                loop {
+                    let (next_off, clamped_t, finished) =
+                        step_tab_scroll_animation(offset, target, 500.0, dt);
+                    offset = next_off;
+                    target = clamped_t;
+                    frames += 1;
+                    if finished {
+                        break;
+                    }
+                    assert!(frames < 200, "failed to settle {impulse}px at {hz}Hz");
+                }
+                let elapsed_ms = (frames as f32) * dt * 1000.0;
+                assert!(
+                    (120.0..=180.0).contains(&elapsed_ms),
+                    "expected 120..=180ms settle for {impulse}px at {hz}Hz, got {elapsed_ms:.1}ms ({frames} frames)"
+                );
+                assert_eq!(offset, impulse);
+            }
+        }
     }
 
     #[test]
@@ -15627,7 +15761,7 @@ mod tests {
         gpui_platform::headless().run(|cx| {
             let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
 
-            win.update(cx, |root, _window, cx| {
+            win.update(cx, |root, window, cx| {
                 for i in 0..6 {
                     let mid = root.store.create_meeting(
                         space_id,
@@ -15651,65 +15785,76 @@ mod tests {
                 let max_scroll = root.max_tab_scroll(240.0);
                 assert!(max_scroll > 200.0);
 
-                // 1) Rapid discrete wheel ticks accumulate onto tab_scroll_target and start animation.
+                // 1) Rapid discrete wheel ticks accumulate onto tab_scroll_target and schedule a frame.
                 root.tab_scroll_offset = 0.0;
                 root.tab_scroll_target = 0.0;
-                root.scroll_tabs_animated(48.0, 240.0, cx);
-                assert!(root.tab_scroll_task.is_some());
+                root.scroll_tabs_animated(48.0, 240.0, window, cx);
+                assert!(root.tab_scroll_animating);
+                assert!(root.tab_scroll_frame_scheduled);
                 assert_eq!(root.tab_scroll_target, 48.0);
-                root.scroll_tabs_animated(48.0, 240.0, cx);
+                root.scroll_tabs_animated(48.0, 240.0, window, cx);
                 assert_eq!(root.tab_scroll_target, 96.0);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
+                assert!(root.tab_scroll_frame_scheduled);
 
                 // 2) Mid-flight direction reversal resets target from current tab_scroll_offset.
                 root.tab_scroll_offset = 60.0;
                 root.tab_scroll_target = 180.0;
-                root.scroll_tabs_animated(-48.0, 240.0, cx);
+                root.scroll_tabs_animated(-48.0, 240.0, window, cx);
                 assert_eq!(root.tab_scroll_target, 12.0);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
 
                 // 3) Clamping at [0.0, max_scroll].
-                root.scroll_tabs_animated(10_000.0, 240.0, cx);
+                root.scroll_tabs_animated(10_000.0, 240.0, window, cx);
                 assert_eq!(root.tab_scroll_target, max_scroll);
-                assert!(root.tab_scroll_task.is_some());
+                assert!(root.tab_scroll_animating);
 
-                // 4) Pixel delta cancels active animation immediately and updates 1:1.
+                // 4) Active pointer drag is cleared by both scroll_tabs_animated and scroll_tabs.
+                root.begin_tab_scroll(50.0);
+                assert!(root.tab_scroll_drag.is_some());
+                root.scroll_tabs_animated(48.0, 240.0, window, cx);
+                assert!(root.tab_scroll_drag.is_none());
+                assert!(root.tab_scroll_animating);
+
+                root.begin_tab_scroll(50.0);
+                assert!(root.tab_scroll_drag.is_some());
                 root.tab_scroll_offset = 50.0;
                 root.scroll_tabs(15.0, 240.0, cx);
-                assert!(root.tab_scroll_task.is_none());
+                assert!(root.tab_scroll_drag.is_none());
+                assert!(!root.tab_scroll_animating);
                 assert_eq!(root.tab_scroll_offset, 65.0);
                 assert_eq!(root.tab_scroll_target, 65.0);
 
-                // 5) Discrete wheel tick at lower bound does not spawn an idle animation.
+                // 5) Discrete wheel tick at lower bound does not start an idle animation.
                 root.tab_scroll_offset = 0.0;
                 root.tab_scroll_target = 0.0;
-                root.scroll_tabs_animated(-48.0, 240.0, cx);
-                assert!(root.tab_scroll_task.is_none());
+                root.scroll_tabs_animated(-48.0, 240.0, window, cx);
+                assert!(!root.tab_scroll_animating);
                 assert_eq!(root.tab_scroll_offset, 0.0);
 
-                // 6) Start an animated wheel scroll and let it settle cleanly.
-                root.scroll_tabs_animated(96.0, 240.0, cx);
-                assert!(root.tab_scroll_task.is_some());
+                // 6) Start an animated wheel scroll and step deterministically until settled.
+                root.scroll_tabs_animated(96.0, 240.0, window, cx);
+                assert!(root.tab_scroll_animating);
                 assert_eq!(root.tab_scroll_target, 96.0);
+                let mut frames = 0_u32;
+                while root.step_tab_scroll_frame(1.0 / 60.0, cx) {
+                    frames += 1;
+                    assert!(frames < 60, "tab wheel scroll failed to settle");
+                }
+                assert!(
+                    !root.tab_scroll_animating,
+                    "tab_scroll_animating should clear once wheel scroll settles"
+                );
+                assert!(root.tab_scroll_last_frame.is_none());
+                assert!(
+                    (root.tab_scroll_offset - 96.0).abs() < 0.5,
+                    "tab_scroll_offset should settle at 96.0, got {}",
+                    root.tab_scroll_offset
+                );
             })
             .unwrap();
 
             cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(750))
-                    .await;
-                win.update(cx, |root, _window, _cx| {
-                    assert!(
-                        root.tab_scroll_task.is_none(),
-                        "tab_scroll_task should clear once wheel scroll settles"
-                    );
-                    assert!(
-                        (root.tab_scroll_offset - 96.0).abs() < 0.5,
-                        "tab_scroll_offset should settle at 96.0, got {}",
-                        root.tab_scroll_offset
-                    );
-                })
-                .unwrap();
                 cx.update(|cx| cx.quit());
             })
             .detach();

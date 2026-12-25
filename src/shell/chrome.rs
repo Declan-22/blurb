@@ -864,7 +864,7 @@ impl gpui::RenderOnce for TabBar {
                     .h_full()
                     .pr(rem(8.))
                     .overflow_hidden()
-                    .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
+                    .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, window, cx| {
                         match ev.delta {
                             gpui::ScrollDelta::Pixels(p) => {
                                 let dx = p.x.as_f32();
@@ -881,7 +881,7 @@ impl gpui::RenderOnce for TabBar {
                                     -p.y * 48.0
                                 };
                                 let _ = root_for_wheel.update(cx, |root, cx| {
-                                    root.scroll_tabs_animated(delta, tab_vp_w, cx);
+                                    root.scroll_tabs_animated(delta, tab_vp_w, window, cx);
                                 });
                             }
                         }

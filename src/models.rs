@@ -813,11 +813,80 @@ impl DownloadProgress {
     }
 }
 
+const DOWNLOAD_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_PER_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const FALLBACK_MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn build_download_agent_with_timeouts(
+    https_only: bool,
+    resolve_timeout: Duration,
+    connect_timeout: Duration,
+    send_request_timeout: Duration,
+    recv_response_timeout: Duration,
+    per_read_timeout: Duration,
+) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(https_only)
+        .timeout_resolve(Some(resolve_timeout))
+        .timeout_connect(Some(connect_timeout))
+        .timeout_send_request(Some(send_request_timeout))
+        .timeout_recv_response(Some(recv_response_timeout))
+        .timeout_per_read(Some(per_read_timeout))
+        .build()
+        .into()
+}
+
+fn build_download_agent(https_only: bool) -> ureq::Agent {
+    build_download_agent_with_timeouts(
+        https_only,
+        DOWNLOAD_RESOLVE_TIMEOUT,
+        DOWNLOAD_CONNECT_TIMEOUT,
+        DOWNLOAD_SEND_REQUEST_TIMEOUT,
+        DOWNLOAD_RECV_RESPONSE_TIMEOUT,
+        DOWNLOAD_PER_READ_TIMEOUT,
+    )
+}
+
+#[cfg(test)]
+fn is_loopback_http_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://127.0.0.1/")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://localhost/")
+        || url.starts_with("http://[::1]:")
+        || url.starts_with("http://[::1]/")
+}
+
+fn build_download_agent_for_specs(specs: &[ModelFileSpec]) -> ureq::Agent {
+    #[cfg(test)]
+    let https_only = !(!specs.is_empty() && specs.iter().all(|s| is_loopback_http_url(s.url)));
+    #[cfg(not(test))]
+    let https_only = {
+        let _ = specs;
+        true
+    };
+    build_download_agent(https_only)
+}
+
 fn download_specs_into_dir(
     id_owned: &str,
     specs: &[ModelFileSpec],
     dir: &Path,
     progress_bg: &Arc<Mutex<DownloadProgress>>,
+) {
+    let agent = build_download_agent_for_specs(specs);
+    download_specs_into_dir_with_agent(id_owned, specs, dir, progress_bg, &agent);
+}
+
+fn download_specs_into_dir_with_agent(
+    id_owned: &str,
+    specs: &[ModelFileSpec],
+    dir: &Path,
+    progress_bg: &Arc<Mutex<DownloadProgress>>,
+    agent: &ureq::Agent,
 ) {
     if let Err(e) = fs::create_dir_all(dir) {
         if let Ok(mut p) = progress_bg.lock() {
@@ -862,7 +931,7 @@ fn download_specs_into_dir(
             p.current_file = spec.filename.to_string();
         }
 
-        let resp = match ureq::get(spec.url).call() {
+        let resp = match agent.get(spec.url).call() {
             Ok(r) => r,
             Err(e) => {
                 if let Ok(mut p) = progress_bg.lock() {
@@ -873,14 +942,37 @@ fn download_specs_into_dir(
             }
         };
 
+        let max_bytes = spec.exact_bytes.unwrap_or(FALLBACK_MAX_DOWNLOAD_BYTES);
         let content_len = resp.body().content_length();
-        if let Some(exact) = content_len {
+        if let Some(actual_cl) = content_len {
+            if let Some(expected_bytes) = spec.exact_bytes {
+                if actual_cl != expected_bytes {
+                    if let Ok(mut p) = progress_bg.lock() {
+                        p.error = Some(format!(
+                            "Integrity check failed for {}: Content-Length {} does not match expected {} bytes",
+                            spec.filename, actual_cl, expected_bytes
+                        ));
+                        p.done = true;
+                    }
+                    return;
+                }
+            } else if actual_cl > max_bytes {
+                if let Ok(mut p) = progress_bg.lock() {
+                    p.error = Some(format!(
+                        "Integrity check failed for {}: Content-Length {} exceeds maximum allowed {} bytes",
+                        spec.filename, actual_cl, max_bytes
+                    ));
+                    p.done = true;
+                }
+                return;
+            }
+
             if let Ok(mut p) = progress_bg.lock() {
                 // Refine total estimate using the server's actual Content-Length
                 p.total_bytes = p
                     .total_bytes
                     .saturating_sub(spec.approx_bytes)
-                    .saturating_add(exact);
+                    .saturating_add(actual_cl);
             }
         }
 
@@ -906,7 +998,20 @@ fn download_specs_into_dir(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if file_bytes.saturating_add(n as u64) > max_bytes {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        if let Ok(mut p) = progress_bg.lock() {
+                            p.error = Some(format!(
+                                "Integrity check failed for {}: download exceeded maximum allowed {} bytes",
+                                spec.filename, max_bytes
+                            ));
+                            p.done = true;
+                        }
+                        return;
+                    }
                     if let Err(e) = file.write_all(&buf[..n]) {
+                        drop(file);
                         let _ = fs::remove_file(&part_path);
                         if let Ok(mut p) = progress_bg.lock() {
                             p.error = Some(format!("Disk write error: {e}"));
@@ -921,6 +1026,7 @@ fn download_specs_into_dir(
                     }
                 }
                 Err(e) => {
+                    drop(file);
                     let _ = fs::remove_file(&part_path);
                     if let Ok(mut p) = progress_bg.lock() {
                         p.error = Some(format!("Network error ({}): {e}", spec.filename));
@@ -932,6 +1038,7 @@ fn download_specs_into_dir(
         }
 
         if let Err(e) = file.flush() {
+            drop(file);
             let _ = fs::remove_file(&part_path);
             if let Ok(mut p) = progress_bg.lock() {
                 p.error = Some(format!("Disk flush error ({}): {e}", spec.filename));
@@ -1081,6 +1188,17 @@ mod tests {
         body: Vec<u8>,
         advertised_content_length: Option<usize>,
     ) -> (String, std::thread::JoinHandle<()>) {
+        let cl = advertised_content_length.unwrap_or(body.len());
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
+        );
+        spawn_raw_response_server(header, body)
+    }
+
+    fn spawn_raw_response_server(
+        header: String,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -1093,10 +1211,6 @@ mod tests {
                     }
                     line.clear();
                 }
-                let cl = advertised_content_length.unwrap_or(body.len());
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
-                );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
@@ -1319,6 +1433,227 @@ mod tests {
             assert!(p_ok.error.is_none(), "unexpected error: {:?}", p_ok.error);
             assert_eq!(fs::read(&final_path).unwrap(), valid_body);
             assert!(is_spec_verified(&final_path, &spec_ok[0]));
+        });
+    }
+
+    #[test]
+    fn download_aborts_upfront_on_oversized_content_length() {
+        with_temp_data_home(|root| {
+            let oversized_body = vec![0xABu8; 1_048_576];
+            let (url, srv) = spawn_single_response_server(oversized_body, Some(1_048_576));
+            let url_static: &'static str = Box::leak(url.into_boxed_str());
+            let dir = root.join("dl_oversized_cl");
+            let specs = [ModelFileSpec {
+                filename: "oversized.gguf",
+                url: url_static,
+                approx_bytes: 1024,
+                exact_bytes: Some(1024),
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            }];
+            let progress = Arc::new(Mutex::new(DownloadProgress {
+                model_id: "oversized-cl".into(),
+                current_file: String::new(),
+                bytes_downloaded: 0,
+                total_bytes: 1024,
+                done: false,
+                error: None,
+            }));
+
+            download_specs_into_dir("oversized-cl", &specs, &dir, &progress);
+            srv.join().unwrap();
+
+            let p = progress.lock().unwrap();
+            assert!(p.done);
+            assert!(
+                p.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Content-Length")),
+                "expected upfront Content-Length mismatch error, got {:?}",
+                p.error
+            );
+            assert_eq!(
+                p.bytes_downloaded, 0,
+                "must abort before reading/writing any body bytes"
+            );
+            assert!(!dir.join("oversized.gguf").exists());
+            assert!(!dir.join("oversized.gguf.part").exists());
+        });
+    }
+
+    #[test]
+    fn download_aborts_streaming_when_body_exceeds_exact_bytes_without_content_length() {
+        with_temp_data_home(|root| {
+            let oversized_body = vec![0xCDu8; 1_048_576];
+            let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+            let (url, srv) = spawn_raw_response_server(header, oversized_body);
+            let url_static: &'static str = Box::leak(url.into_boxed_str());
+            let dir = root.join("dl_oversized_stream");
+            let specs = [ModelFileSpec {
+                filename: "oversized.gguf",
+                url: url_static,
+                approx_bytes: 1024,
+                exact_bytes: Some(1024),
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            }];
+            let progress = Arc::new(Mutex::new(DownloadProgress {
+                model_id: "oversized-stream".into(),
+                current_file: String::new(),
+                bytes_downloaded: 0,
+                total_bytes: 1024,
+                done: false,
+                error: None,
+            }));
+
+            download_specs_into_dir("oversized-stream", &specs, &dir, &progress);
+            srv.join().unwrap();
+
+            let p = progress.lock().unwrap();
+            assert!(p.done);
+            assert!(
+                p.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("exceeded maximum allowed 1024 bytes")),
+                "expected streaming byte-cap error, got {:?}",
+                p.error
+            );
+            assert!(
+                p.bytes_downloaded <= 1024,
+                "bytes_downloaded {} must never exceed exact_bytes 1024",
+                p.bytes_downloaded
+            );
+            assert!(!dir.join("oversized.gguf").exists());
+            assert!(!dir.join("oversized.gguf.part").exists());
+        });
+    }
+
+    #[test]
+    fn production_download_agent_enforces_https_only() {
+        with_temp_data_home(|root| {
+            let body = b"plaintext-should-be-blocked".to_vec();
+            let (url, srv) = spawn_single_response_server(body.clone(), None);
+            let url_static: &'static str = Box::leak(url.into_boxed_str());
+            let dir = root.join("dl_https_only");
+            let specs = [ModelFileSpec {
+                filename: "plain.gguf",
+                url: url_static,
+                approx_bytes: body.len() as u64,
+                exact_bytes: Some(body.len() as u64),
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            }];
+            let progress = Arc::new(Mutex::new(DownloadProgress {
+                model_id: "https-only".into(),
+                current_file: String::new(),
+                bytes_downloaded: 0,
+                total_bytes: body.len() as u64,
+                done: false,
+                error: None,
+            }));
+
+            let prod_agent = build_download_agent(true);
+            download_specs_into_dir_with_agent("https-only", &specs, &dir, &progress, &prod_agent);
+
+            let p = progress.lock().unwrap();
+            assert!(p.done);
+            assert!(
+                p.error.is_some(),
+                "production agent with https_only(true) must reject http:// URLs"
+            );
+            assert_eq!(p.bytes_downloaded, 0);
+            assert!(!dir.join("plain.gguf").exists());
+            assert!(!dir.join("plain.gguf.part").exists());
+
+            // Connect once so the single-accept mock server thread exits cleanly.
+            let _ = std::net::TcpStream::connect(
+                url_static
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap(),
+            );
+            srv.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn download_aborts_when_server_stalls_mid_body() {
+        with_temp_data_home(|root| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let header = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&[0x11u8; 16]);
+                    let _ = stream.flush();
+                    // Hold the socket open until the client times out and releases us.
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
+            });
+
+            let url_static: &'static str =
+                Box::leak(format!("http://{addr}/stalled.bin").into_boxed_str());
+            let dir = root.join("dl_stalled");
+            let specs = [ModelFileSpec {
+                filename: "stalled.gguf",
+                url: url_static,
+                approx_bytes: 1024,
+                exact_bytes: Some(1024),
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            }];
+            let progress = Arc::new(Mutex::new(DownloadProgress {
+                model_id: "stalled".into(),
+                current_file: String::new(),
+                bytes_downloaded: 0,
+                total_bytes: 1024,
+                done: false,
+                error: None,
+            }));
+
+            let fast_timeout_agent = build_download_agent_with_timeouts(
+                false,
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+            );
+            let start = std::time::Instant::now();
+            download_specs_into_dir_with_agent(
+                "stalled",
+                &specs,
+                &dir,
+                &progress,
+                &fast_timeout_agent,
+            );
+            let elapsed = start.elapsed();
+            let _ = release_tx.send(());
+            srv.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "stalled download should time out quickly, took {:?}",
+                elapsed
+            );
+            let p = progress.lock().unwrap();
+            assert!(p.done);
+            assert!(
+                p.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Network error")),
+                "expected network timeout error, got {:?}",
+                p.error
+            );
+            assert!(!dir.join("stalled.gguf").exists());
+            assert!(!dir.join("stalled.gguf.part").exists());
         });
     }
 

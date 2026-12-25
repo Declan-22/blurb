@@ -1002,8 +1002,12 @@ pub fn render_sidebar_item_menu(
                         let _ = root.update(cx, |r, cx| {
                             r.close_sidebar_item_menu(cx);
                             match target {
-                                SidebarMenuTarget::Space(sid) => r.delete_space(sid, cx),
-                                SidebarMenuTarget::Folder(fid) => r.delete_folder(fid, cx),
+                                SidebarMenuTarget::Space(sid) => {
+                                    r.open_delete_space_modal(sid, cx)
+                                }
+                                SidebarMenuTarget::Folder(fid) => {
+                                    r.open_delete_folder_modal(fid, cx)
+                                }
                             }
                         });
                         cx.stop_propagation();

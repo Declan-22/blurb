@@ -1699,7 +1699,7 @@ fn render_dictionary_tab(
                                         })
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             let _ = root_dc.update(cx, |r, cx| {
-                                                r.delete_dictionary_entry(eid, cx);
+                                                r.open_delete_dictionary_entry_modal(eid, cx);
                                             });
                                             cx.stop_propagation();
                                         })

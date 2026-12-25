@@ -4511,6 +4511,7 @@ impl RootView {
 
     pub fn delete_event_modal(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.event_modal.take() {
+            self.remove_overlay(OverlayKind::EventPopover);
             if let Some(EventSource::Standalone(id)) = modal.source {
                 self.store.delete_standalone_event(id);
                 self.standalone_events = self.store.list_standalone_events();
@@ -4798,6 +4799,136 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn open_delete_space_modal(&mut self, space_id: i64, cx: &mut Context<Self>) {
+        let name = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let folder_count = self
+            .folders
+            .iter()
+            .filter(|f| f.space_id == space_id)
+            .count();
+        let meeting_count = self
+            .meetings
+            .iter()
+            .filter(|m| m.space_id == space_id)
+            .count();
+        self.delete_modal = Some(DeleteConfirmModalState::new_space(
+            space_id,
+            name,
+            folder_count,
+            meeting_count,
+        ));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_folder_modal(&mut self, folder_id: i64, cx: &mut Context<Self>) {
+        let name = self
+            .folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        self.delete_modal = Some(DeleteConfirmModalState::new_folder(folder_id, name));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_selected_segments_modal(&mut self, cx: &mut Context<Self>) {
+        if self.selected_segments.is_empty() {
+            return;
+        }
+        let mut ids: Vec<i64> = self.selected_segments.iter().copied().collect();
+        ids.sort_unstable();
+        self.delete_modal = Some(DeleteConfirmModalState::new_transcript_segments(ids));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_speaker_sample_modal(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let speaker_id = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .or(self.open_speaker_clips_id)
+            .or(self.last_speaker_clips_id);
+        let speaker_name = speaker_id.and_then(|sid| {
+            self.speakers
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.name.trim())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+        });
+        let duration_secs = speaker_id.and_then(|sid| {
+            self.speaker_clips_cache
+                .get(&sid)
+                .and_then(|clips| clips.iter().find(|c| c.path == path))
+                .map(|c| c.duration_secs)
+        });
+        let label = match (speaker_name, duration_secs) {
+            (Some(name), Some(dur)) => format!("{name} ({dur:.1}s clip)"),
+            (Some(name), None) => format!("{name} voice clip"),
+            (None, _) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("voice clip")
+                .to_string(),
+        };
+        self.delete_modal = Some(DeleteConfirmModalState::new_speaker_sample(path, label));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_event_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.event_modal.as_ref() else {
+            return;
+        };
+        let Some(EventSource::Standalone(id)) = modal.source else {
+            return;
+        };
+        let modal_title = modal.title.as_str().trim();
+        let title = if !modal_title.is_empty() {
+            modal_title.to_string()
+        } else {
+            self.standalone_events
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.title.clone())
+                .unwrap_or_default()
+        };
+        self.delete_modal = Some(DeleteConfirmModalState::new_standalone_event(id, title));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
+    pub fn open_delete_dictionary_entry_modal(&mut self, id: i64, cx: &mut Context<Self>) {
+        let term = self
+            .dictionary
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.term.clone())
+            .unwrap_or_default();
+        self.delete_modal = Some(DeleteConfirmModalState::new_dictionary_entry(id, term));
+        self.push_overlay(OverlayKind::DeleteModal, 0);
+        self.start_delete_modal_fade(cx);
+        cx.notify();
+    }
+
     fn start_delete_modal_fade(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -4845,13 +4976,38 @@ impl RootView {
     }
 
     pub fn confirm_delete_modal(&mut self, cx: &mut Context<Self>) {
-        if let Some(modal) = self.delete_modal.as_ref() {
-            match modal.target {
-                DeleteTarget::Meeting(mid) => self.delete_meeting(mid, cx),
-                DeleteTarget::Speaker(sid) => self.delete_speaker_profile(sid, cx),
+        let Some(target) = self
+            .delete_modal
+            .as_ref()
+            .filter(|m| !m.closing)
+            .map(|m| m.target.clone())
+        else {
+            return;
+        };
+        match target {
+            DeleteTarget::Meeting(mid) => self.delete_meeting(mid, cx),
+            DeleteTarget::Speaker(sid) => self.delete_speaker_profile(sid, cx),
+            DeleteTarget::Space(sid) => self.delete_space(sid, cx),
+            DeleteTarget::Folder(fid) => self.delete_folder(fid, cx),
+            DeleteTarget::TranscriptSegments(ids) => self.delete_transcript_segments(&ids, cx),
+            DeleteTarget::SpeakerSample(path) => self.delete_speaker_sample(path, cx),
+            DeleteTarget::StandaloneEvent(id) => {
+                if self
+                    .event_modal
+                    .as_ref()
+                    .is_some_and(|m| m.source == Some(EventSource::Standalone(id)))
+                {
+                    self.delete_event_modal(cx);
+                } else {
+                    self.store.delete_standalone_event(id);
+                    self.standalone_events = self.store.list_standalone_events();
+                    self.mark_home_events_dirty();
+                    cx.notify();
+                }
             }
-            self.close_delete_modal(cx);
+            DeleteTarget::DictionaryEntry(id) => self.delete_dictionary_entry(id, cx),
         }
+        self.close_delete_modal(cx);
     }
 
     pub fn open_speaker_merge_modal(&mut self, cx: &mut Context<Self>) {
@@ -8173,7 +8329,7 @@ impl RootView {
                     }
                     SettingsModalControl::DictDeleteEntry(eid) => {
                         if matches!(key, "enter" | "space" | "backspace" | "delete") {
-                            self.delete_dictionary_entry(eid, cx);
+                            self.open_delete_dictionary_entry_modal(eid, cx);
                         }
                     }
                     SettingsModalControl::DictTermInput
@@ -8565,12 +8721,12 @@ impl RootView {
                             SidebarMenuTarget::Space(sid) => match cur {
                                 0 => self.open_create_folder_modal(sid, cx),
                                 1 => self.open_rename_space_modal(sid, cx),
-                                2 => self.delete_space(sid, cx),
+                                2 => self.open_delete_space_modal(sid, cx),
                                 _ => {}
                             },
                             SidebarMenuTarget::Folder(fid) => match cur {
                                 0 => self.open_rename_folder_modal(fid, cx),
-                                1 => self.delete_folder(fid, cx),
+                                1 => self.open_delete_folder_modal(fid, cx),
                                 _ => {}
                             },
                         }
@@ -11011,10 +11167,18 @@ impl RootView {
             return;
         }
         let ids: Vec<i64> = self.selected_segments.iter().copied().collect();
-        self.store.delete_segments(&ids);
-        self.segments.retain(|s| !self.selected_segments.contains(&s.id));
+        self.delete_transcript_segments(&ids, cx);
+    }
+
+    fn delete_transcript_segments(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        self.store.delete_segments(ids);
+        self.segments.retain(|s| !id_set.contains(&s.id));
         self.bump_transcript_segments_gen();
-        self.selected_segments.clear();
+        self.selected_segments.retain(|id| !id_set.contains(id));
         self.clear_tr_sel_pill_hovers();
         self.clear_fades_with_prefix("tr-bub-");
         self.clear_fades_with_prefix("tr-gut-");
@@ -15890,6 +16054,405 @@ mod tests {
             .unwrap();
 
             cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn delete_confirm_modal_priority_and_copy_for_all_eight_targets() {
+        use super::super::modals::DELETE_CONFIRM_MODAL_PRIORITY;
+
+        // Above event_modal (1050), settings_modal (1060), transcript_card (1070), note_editor (1080)
+        // and below tooltip (1100) and CreateModal (1150).
+        assert!(DELETE_CONFIRM_MODAL_PRIORITY > 1080);
+        assert!(DELETE_CONFIRM_MODAL_PRIORITY < 1100);
+
+        let space_modal = DeleteConfirmModalState::new_space(1, "Work".into(), 2, 3);
+        assert_eq!(space_modal.heading(), "Delete space");
+        assert!(space_modal.message().contains("Work"));
+        assert!(space_modal.message().contains("2 folders"));
+        assert!(space_modal.message().contains("3 notes"));
+
+        let space_singular = DeleteConfirmModalState::new_space(2, "Solo".into(), 1, 1);
+        assert!(space_singular.message().contains("1 folder"));
+        assert!(space_singular.message().contains("1 note"));
+
+        let folder_modal = DeleteConfirmModalState::new_folder(10, "Q4 Planning".into());
+        assert_eq!(folder_modal.heading(), "Delete folder");
+        assert!(folder_modal.message().contains("Q4 Planning"));
+        assert!(folder_modal.message().contains("remain in the parent space"));
+
+        let seg_one = DeleteConfirmModalState::new_transcript_segments(vec![42]);
+        assert_eq!(seg_one.heading(), "Delete transcript segment");
+        assert!(seg_one.message().contains("1 transcript segment"));
+
+        let seg_many = DeleteConfirmModalState::new_transcript_segments(vec![1, 2, 3]);
+        assert_eq!(seg_many.heading(), "Delete transcript segments");
+        assert!(seg_many.message().contains("3 transcript segments"));
+
+        let clip_modal = DeleteConfirmModalState::new_speaker_sample(
+            PathBuf::from("/tmp/7/sample_1.wav"),
+            "Alice (2.4s clip)".into(),
+        );
+        assert_eq!(clip_modal.heading(), "Delete voice clip");
+        assert!(clip_modal.message().contains("Alice (2.4s clip)"));
+
+        let evt_modal = DeleteConfirmModalState::new_standalone_event(5, "Design Sync".into());
+        assert_eq!(evt_modal.heading(), "Delete event");
+        assert!(evt_modal.message().contains("Design Sync"));
+
+        let dict_modal = DeleteConfirmModalState::new_dictionary_entry(9, "Komma".into());
+        assert_eq!(dict_modal.heading(), "Delete dictionary entry");
+        assert!(dict_modal.message().contains("Komma"));
+    }
+
+    #[test]
+    fn all_six_deletion_flows_require_confirmation_before_mutating() {
+        gpui_platform::headless().run(|cx| {
+            let (win, space_id, folder_id, meeting_id) = setup_meeting_in_window(cx);
+
+            // Create a temporary WAV file on disk to test SpeakerSample confirmation.
+            let sample_path = std::env::temp_dir().join(format!(
+                "komma-delete-confirm-test-{}.wav",
+                std::process::id()
+            ));
+            std::fs::write(&sample_path, b"RIFFfakewav").expect("write temp wav");
+            assert!(sample_path.exists());
+
+            let sample_path_for_check = sample_path.clone();
+
+            win.update(cx, |root, window, cx| {
+                // Create a second space with 1 folder and 1 meeting for Space & Folder tests.
+                let del_space_id = root.store.create_space("Archive", "folder", 0, "", "");
+                let del_folder_id =
+                    root.store
+                        .create_folder(del_space_id, "Old Projects", "folder", 0, "", "");
+                let del_meeting_id = root.store.create_meeting(
+                    del_space_id,
+                    Some(del_folder_id),
+                    "Retro Note",
+                    0,
+                    "",
+                    0,
+                    "",
+                    "",
+                );
+                root.spaces = root.store.spaces();
+                root.folders = root.store.folders();
+                root.meetings = root.store.meetings();
+
+                // 1) Folder deletion via SidebarItemMenu keyboard Enter requires confirmation.
+                root.toggle_sidebar_item_menu(
+                    SidebarMenuTarget::Folder(del_folder_id),
+                    10.0,
+                    10.0,
+                    cx,
+                );
+                // Move to index 1 (Delete) and press Enter.
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::CancelButton)
+                );
+                assert!(
+                    root.store.folders().iter().any(|f| f.id == del_folder_id),
+                    "folder must not be deleted before confirmation"
+                );
+                let folder_msg = root.delete_modal.as_ref().unwrap().message();
+                assert!(folder_msg.contains("Old Projects"));
+                assert!(folder_msg.contains("remain in the parent space"));
+                // Escape cancels without deleting.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+                assert!(root.store.folders().iter().any(|f| f.id == del_folder_id));
+
+                // Re-open and confirm Folder deletion: folder removed, note stays in parent space.
+                root.open_delete_folder_modal(del_folder_id, cx);
+                root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::ConfirmButton)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+                assert!(!root.store.folders().iter().any(|f| f.id == del_folder_id));
+                let kept_note = root
+                    .store
+                    .meetings()
+                    .into_iter()
+                    .find(|m| m.id == del_meeting_id)
+                    .expect("meeting note must remain in parent space after folder deletion");
+                assert_eq!(kept_note.space_id, del_space_id);
+                assert_eq!(kept_note.folder_id, None);
+
+                // 2) Space deletion via SidebarItemMenu keyboard Enter shows cascade counts and requires confirmation.
+                let extra_folder_id =
+                    root.store
+                        .create_folder(del_space_id, "Subfolder", "folder", 0, "", "");
+                root.folders = root.store.folders();
+                root.toggle_sidebar_item_menu(
+                    SidebarMenuTarget::Space(del_space_id),
+                    10.0,
+                    10.0,
+                    cx,
+                );
+                // Index 0 = New folder, 1 = Rename, 2 = Delete.
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                root.handle_key_down(&key_down_event("down", None, false), window, cx);
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::CancelButton)
+                );
+                let space_msg = root.delete_modal.as_ref().unwrap().message();
+                assert!(space_msg.contains("Archive"));
+                assert!(space_msg.contains("1 folder"));
+                assert!(space_msg.contains("1 note"));
+                assert!(
+                    root.store.spaces().iter().any(|s| s.id == del_space_id),
+                    "space must not be deleted before confirmation"
+                );
+                // Cancel via Enter on CancelButton keeps space intact.
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert!(root.store.spaces().iter().any(|s| s.id == del_space_id));
+                assert!(root.store.folders().iter().any(|f| f.id == extra_folder_id));
+
+                // Re-open and confirm Space deletion -> cascades folder & meeting.
+                root.open_delete_space_modal(del_space_id, cx);
+                root.handle_key_down(&key_down_event("right", None, false), window, cx);
+                assert_eq!(
+                    root.current_delete_modal_control(),
+                    Some(DeleteModalControl::ConfirmButton)
+                );
+                root.handle_key_down(&key_down_event("space", None, false), window, cx);
+                assert!(root.overlays.is_empty());
+                assert!(!root.store.spaces().iter().any(|s| s.id == del_space_id));
+                assert!(!root.store.folders().iter().any(|f| f.id == extra_folder_id));
+                assert!(!root.store.meetings().iter().any(|m| m.id == del_meeting_id));
+
+                // 3) TranscriptSegments deletion requires confirmation.
+                let seg1_id = root.store.add_segment(
+                    meeting_id,
+                    crate::persist::SpeakerChannel::Mic,
+                    "Me",
+                    0,
+                    "Hello",
+                );
+                let seg2_id = root.store.add_segment(
+                    meeting_id,
+                    crate::persist::SpeakerChannel::Mic,
+                    "Me",
+                    1000,
+                    "World",
+                );
+                root.segments = root.store.segments_for_meeting(meeting_id);
+                root.selected_segments.insert(seg1_id);
+                root.selected_segments.insert(seg2_id);
+
+                root.open_delete_selected_segments_modal(cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert_eq!(root.store.segments_for_meeting(meeting_id).len(), 2);
+                assert!(
+                    root.delete_modal
+                        .as_ref()
+                        .unwrap()
+                        .message()
+                        .contains("2 transcript segments")
+                );
+                // Escape cancels without deleting segments.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(root.store.segments_for_meeting(meeting_id).len(), 2);
+                // Re-open and confirm -> segments removed.
+                root.open_delete_selected_segments_modal(cx);
+                root.confirm_delete_modal(cx);
+                assert!(root.store.segments_for_meeting(meeting_id).is_empty());
+                assert!(root.segments.is_empty());
+                assert!(root.selected_segments.is_empty());
+
+                // 4) StandaloneEvent deletion keeps event_modal open on cancel and closes it on confirm.
+                let today = chrono::Local::now().date_naive();
+                let ev_id = root.store.create_standalone_event(
+                    "Launch Review",
+                    &today.format("%Y-%m-%d").to_string(),
+                    false,
+                    false,
+                );
+                root.standalone_events = root.store.list_standalone_events();
+                root.open_event_modal(
+                    EventSource::Standalone(ev_id),
+                    "Launch Review".into(),
+                    Some(EventSchedule {
+                        start_date: today,
+                        end_date: None,
+                        start_time: None,
+                        end_time: None,
+                    }),
+                    false,
+                    false,
+                    cx,
+                );
+                // Simulate unsaved edit in event_modal title.
+                root.event_modal.as_mut().unwrap().title =
+                    TextFieldState::new("Launch Review Edited");
+                root.open_delete_event_modal(cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert!(root.overlays.contains(OverlayKind::EventPopover));
+                assert!(root.event_modal.is_some());
+                assert!(
+                    root.store
+                        .list_standalone_events()
+                        .iter()
+                        .any(|e| e.id == ev_id)
+                );
+                // Cancel via Escape returns focus to EventPopover with unsaved edits intact.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::EventPopover)
+                );
+                assert_eq!(
+                    root.event_modal.as_ref().unwrap().title.as_str(),
+                    "Launch Review Edited"
+                );
+                assert!(
+                    root.store
+                        .list_standalone_events()
+                        .iter()
+                        .any(|e| e.id == ev_id)
+                );
+                // Re-open and confirm -> event deleted and both overlays closed.
+                root.open_delete_event_modal(cx);
+                root.confirm_delete_modal(cx);
+                assert!(root.event_modal.is_none());
+                assert!(root.overlays.is_empty());
+                assert!(
+                    !root
+                        .store
+                        .list_standalone_events()
+                        .iter()
+                        .any(|e| e.id == ev_id)
+                );
+
+                // 5) DictionaryEntry deletion inside SettingsModal keeps SettingsModal open on Dictionary tab.
+                let dict_id = root
+                    .store
+                    .add_dictionary_entry("GPUI", "jee-pee-you-eye", "gpui");
+                root.dictionary = root.store.dictionary_entries();
+                root.toggle_settings(cx);
+                root.set_settings_tab(SettingsTab::Dictionary, cx);
+                // Tab until focused on DictDeleteEntry(dict_id), then press Enter.
+                let mut guard = 0;
+                while root.current_settings_modal_control()
+                    != Some(SettingsModalControl::DictDeleteEntry(dict_id))
+                {
+                    root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                    guard += 1;
+                    assert!(guard < 20, "failed to reach DictDeleteEntry in focus ring");
+                }
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert!(root.overlays.contains(OverlayKind::SettingsModal));
+                assert!(root.settings_modal_open);
+                assert_eq!(root.settings_tab, SettingsTab::Dictionary);
+                assert!(
+                    root.store
+                        .dictionary_entries()
+                        .iter()
+                        .any(|d| d.id == dict_id),
+                    "dictionary entry must not be deleted before confirmation"
+                );
+                // Cancel via Escape returns keyboard focus to SettingsModal on Dictionary tab.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::SettingsModal)
+                );
+                assert!(root.settings_modal_open);
+                assert_eq!(root.settings_tab, SettingsTab::Dictionary);
+                assert!(
+                    root.store
+                        .dictionary_entries()
+                        .iter()
+                        .any(|d| d.id == dict_id)
+                );
+                // Re-open and confirm -> entry deleted while SettingsModal stays open on Dictionary tab.
+                root.open_delete_dictionary_entry_modal(dict_id, cx);
+                root.confirm_delete_modal(cx);
+                assert!(root.settings_modal_open);
+                assert_eq!(root.settings_tab, SettingsTab::Dictionary);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::SettingsModal)
+                );
+                assert!(
+                    !root
+                        .store
+                        .dictionary_entries()
+                        .iter()
+                        .any(|d| d.id == dict_id)
+                );
+                root.close_settings(cx);
+                assert!(root.overlays.is_empty());
+
+                // 6) SpeakerSample deletion does not remove WAV file until confirmed.
+                root.open_delete_speaker_sample_modal(sample_path.clone(), cx);
+                assert_eq!(
+                    root.overlays.top().map(|e| e.kind),
+                    Some(OverlayKind::DeleteModal)
+                );
+                assert!(
+                    sample_path.exists(),
+                    "WAV file must not be removed before confirmation"
+                );
+                // Cancel via Escape keeps WAV file on disk.
+                root.handle_key_down(&key_down_event("escape", None, false), window, cx);
+                assert!(sample_path.exists());
+                // Re-open and confirm -> spawns background WAV deletion.
+                root.open_delete_speaker_sample_modal(sample_path.clone(), cx);
+                root.confirm_delete_modal(cx);
+                assert!(root.overlays.is_empty());
+
+                // Keep baseline space/folder/meeting intact.
+                assert!(root.store.spaces().iter().any(|s| s.id == space_id));
+                assert!(root.store.folders().iter().any(|f| f.id == folder_id));
+                assert!(root.store.meetings().iter().any(|m| m.id == meeting_id));
+            })
+            .unwrap();
+
+            // Wait briefly for the background WAV removal task to finish, then assert file is gone.
+            cx.spawn(async move |cx| {
+                for _ in 0..30 {
+                    if !sample_path_for_check.exists() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                assert!(
+                    !sample_path_for_check.exists(),
+                    "WAV file should be deleted after confirmation"
+                );
                 cx.update(|cx| cx.quit());
             })
             .detach();

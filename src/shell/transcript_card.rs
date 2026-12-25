@@ -4237,7 +4237,9 @@ pub fn render_transcript_selection_pill(
                         .on_mouse_down(MouseButton::Left, {
                             let root = root.clone();
                             move |_, _, cx| {
-                                let _ = root.update(cx, |r, cx| r.delete_selected_segments(cx));
+                                let _ = root.update(cx, |r, cx| {
+                                    r.open_delete_selected_segments_modal(cx)
+                                });
                                 cx.stop_propagation();
                             }
                         })

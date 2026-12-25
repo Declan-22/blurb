@@ -43,16 +43,25 @@ const MODAL_PLUS_THICK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12.001 4.001v16m8-8h-16" />
 </svg>"#;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const DELETE_CONFIRM_MODAL_PRIORITY: usize = 1085;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
     Meeting(i64),
     Speaker(i64),
+    Space(i64),
+    Folder(i64),
+    TranscriptSegments(Vec<i64>),
+    SpeakerSample(std::path::PathBuf),
+    StandaloneEvent(i64),
+    DictionaryEntry(i64),
 }
 
 #[derive(Clone, Debug)]
 pub struct DeleteConfirmModalState {
     pub target: DeleteTarget,
     pub title: String,
+    pub impact_summary: Option<String>,
     pub progress: f32,
     pub closing: bool,
 }
@@ -66,6 +75,7 @@ impl DeleteConfirmModalState {
             } else {
                 title
             },
+            impact_summary: None,
             progress: 0.0,
             closing: false,
         }
@@ -79,8 +89,222 @@ impl DeleteConfirmModalState {
             } else {
                 name
             },
+            impact_summary: None,
             progress: 0.0,
             closing: false,
+        }
+    }
+
+    pub fn new_space(
+        space_id: i64,
+        name: String,
+        folder_count: usize,
+        meeting_count: usize,
+    ) -> Self {
+        let folder_word = if folder_count == 1 {
+            "folder"
+        } else {
+            "folders"
+        };
+        let note_word = if meeting_count == 1 { "note" } else { "notes" };
+        let impact_summary = format!(
+            "This will permanently delete {folder_count} {folder_word} and {meeting_count} {note_word} (including their transcripts)."
+        );
+        Self {
+            target: DeleteTarget::Space(space_id),
+            title: if name.trim().is_empty() {
+                "Untitled space".to_string()
+            } else {
+                name
+            },
+            impact_summary: Some(impact_summary),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_folder(folder_id: i64, name: String) -> Self {
+        Self {
+            target: DeleteTarget::Folder(folder_id),
+            title: if name.trim().is_empty() {
+                "Untitled folder".to_string()
+            } else {
+                name
+            },
+            impact_summary: Some(
+                "This folder will be permanently removed, while its meeting notes will remain in the parent space."
+                    .to_string(),
+            ),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_transcript_segments(segment_ids: Vec<i64>) -> Self {
+        let count = segment_ids.len();
+        let title = if count == 1 {
+            "1 transcript segment".to_string()
+        } else {
+            format!("{count} transcript segments")
+        };
+        let impact_summary = if count == 1 {
+            "This selected transcript segment will be permanently removed from the note.".to_string()
+        } else {
+            format!(
+                "These {count} selected transcript segments will be permanently removed from the note."
+            )
+        };
+        Self {
+            target: DeleteTarget::TranscriptSegments(segment_ids),
+            title,
+            impact_summary: Some(impact_summary),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_speaker_sample(path: std::path::PathBuf, label: String) -> Self {
+        Self {
+            target: DeleteTarget::SpeakerSample(path),
+            title: if label.trim().is_empty() {
+                "voice clip".to_string()
+            } else {
+                label
+            },
+            impact_summary: Some(
+                "This saved voice clip file will be permanently removed from disk.".to_string(),
+            ),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_standalone_event(event_id: i64, title: String) -> Self {
+        Self {
+            target: DeleteTarget::StandaloneEvent(event_id),
+            title: if title.trim().is_empty() {
+                "Untitled event".to_string()
+            } else {
+                title
+            },
+            impact_summary: Some(
+                "This calendar event will be permanently removed.".to_string(),
+            ),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn new_dictionary_entry(entry_id: i64, term: String) -> Self {
+        Self {
+            target: DeleteTarget::DictionaryEntry(entry_id),
+            title: if term.trim().is_empty() {
+                "Dictionary entry".to_string()
+            } else {
+                term
+            },
+            impact_summary: Some(
+                "This term will be permanently removed from your personal dictionary.".to_string(),
+            ),
+            progress: 0.0,
+            closing: false,
+        }
+    }
+
+    pub fn heading(&self) -> &'static str {
+        match &self.target {
+            DeleteTarget::Meeting(_) => "Delete note",
+            DeleteTarget::Speaker(_) => "Delete speaker",
+            DeleteTarget::Space(_) => "Delete space",
+            DeleteTarget::Folder(_) => "Delete folder",
+            DeleteTarget::TranscriptSegments(ids) => {
+                if ids.len() == 1 {
+                    "Delete transcript segment"
+                } else {
+                    "Delete transcript segments"
+                }
+            }
+            DeleteTarget::SpeakerSample(_) => "Delete voice clip",
+            DeleteTarget::StandaloneEvent(_) => "Delete event",
+            DeleteTarget::DictionaryEntry(_) => "Delete dictionary entry",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match &self.target {
+            DeleteTarget::Meeting(_) => format!(
+                "Are you sure you want to delete “{}”? This note and its transcript will be permanently removed.",
+                self.title
+            ),
+            DeleteTarget::Speaker(_) => format!(
+                "Are you sure you want to delete “{}”? This speaker and all of their saved voice clips will be permanently removed.",
+                self.title
+            ),
+            DeleteTarget::Space(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete “{}”? This space and all of its folders and notes will be permanently removed.",
+                    self.title
+                ),
+            },
+            DeleteTarget::Folder(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete “{}”? This folder will be permanently removed, while its meeting notes will remain in the parent space.",
+                    self.title
+                ),
+            },
+            DeleteTarget::TranscriptSegments(ids) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete {}? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete {} selected transcript {}? This cannot be undone.",
+                    ids.len(),
+                    if ids.len() == 1 {
+                        "segment"
+                    } else {
+                        "segments"
+                    }
+                ),
+            },
+            DeleteTarget::SpeakerSample(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete “{}”? This saved voice clip file will be permanently removed from disk.",
+                    self.title
+                ),
+            },
+            DeleteTarget::StandaloneEvent(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete “{}”? This calendar event will be permanently removed.",
+                    self.title
+                ),
+            },
+            DeleteTarget::DictionaryEntry(_) => match &self.impact_summary {
+                Some(summary) => format!(
+                    "Are you sure you want to delete “{}”? {summary}",
+                    self.title
+                ),
+                None => format!(
+                    "Are you sure you want to delete “{}”? This term will be permanently removed from your personal dictionary.",
+                    self.title
+                ),
+            },
         }
     }
 }
@@ -1496,10 +1720,7 @@ pub fn render_delete_confirm_modal(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(rem(14.5))
                                     .text_color(rgba(t.text_primary))
-                                    .child(match modal.target {
-                                        DeleteTarget::Meeting(_) => "Delete note",
-                                        DeleteTarget::Speaker(_) => "Delete speaker",
-                                    }),
+                                    .child(modal.heading()),
                             )
                             .child(
                                 div()
@@ -1560,16 +1781,7 @@ pub fn render_delete_confirm_modal(
                             .text_size(rem(13.))
                             .line_height(rem(18.5))
                             .text_color(rgba(t.text_secondary))
-                            .child(match modal.target {
-                                DeleteTarget::Meeting(_) => format!(
-                                    "Are you sure you want to delete “{}”? This note and its transcript will be permanently removed.",
-                                    modal.title
-                                ),
-                                DeleteTarget::Speaker(_) => format!(
-                                    "Are you sure you want to delete “{}”? This speaker and all of their saved voice clips will be permanently removed.",
-                                    modal.title
-                                ),
-                            }),
+                            .child(modal.message()),
                     )
                     // Footer buttons
                     .child(
@@ -1682,7 +1894,7 @@ pub fn render_delete_confirm_modal(
                     ),
             ),
     )
-    .with_priority(1050)
+    .with_priority(DELETE_CONFIRM_MODAL_PRIORITY)
     .into_any_element()
 }
 

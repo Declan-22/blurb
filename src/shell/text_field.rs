@@ -472,6 +472,7 @@ pub fn render_text_field_content(
         .flex()
         .flex_row()
         .items_center()
+        // ALLOW_LEFT_MOUSE_DOWN(text-caret): place text caret and start drag selection on press
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             on_mouse_down(
                 ev.position.x.as_f32(),

@@ -6,6 +6,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::chrome::TOP_BAR_HEIGHT;
 use super::menu::{Menu, MenuItem, default_menus};
 use super::root::RootView;
@@ -81,6 +82,7 @@ impl AppMenu {
             .rounded(rem(10.))
             .shadow(vec![t.shadow_lg()])
             .opacity(opacity)
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside app menu panel from dismissing menu
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move({
                 let root = self.root.clone();
@@ -170,7 +172,7 @@ impl AppMenu {
                     .detach();
                 }
             })
-            .on_mouse_down(MouseButton::Left, {
+            .on_clickable({
                 let root = self.root.clone();
                 move |_, _, cx| {
                     let _ = root.update(cx, |root, cx| {
@@ -219,6 +221,7 @@ fn render_submenu(
         .rounded(rem(10.))
         .shadow(vec![t.shadow_sm()])
         .opacity(opacity)
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside submenu panel from dismissing menu
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_move({
             let root = root.clone();
@@ -287,7 +290,7 @@ fn render_item(
                         });
                     }
                 })
-                .on_click(move |_, window, cx| {
+                .on_clickable(move |_, window, cx| {
                     window.dispatch_action(action.boxed_clone(), cx);
                     let _ = root.update(cx, |root, cx| root.close_menu(cx));
                 })

@@ -16,6 +16,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::tooltip::render_anchored_tooltip;
@@ -564,13 +565,12 @@ pub fn render_collection_page(
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.border_color(rgba(t.border_strong)))
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     move |_, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
                                                             r.toggle_icon_picker(cx)
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -596,13 +596,12 @@ pub fn render_collection_page(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     move |_, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
                                                             r.toggle_icon_picker(cx)
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -695,7 +694,7 @@ pub fn render_collection_page(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
@@ -703,7 +702,6 @@ pub fn render_collection_page(
                                                 folder_id, cx,
                                             )
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .child(if fl.description.trim().is_empty() {
@@ -750,13 +748,12 @@ pub fn render_collection_page(
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.border_color(rgba(t.border_strong)))
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     move |_, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
                                                             r.toggle_icon_picker(cx)
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -782,13 +779,12 @@ pub fn render_collection_page(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     move |_, _, cx| {
                                                         let _ = root.update(cx, |r, cx| {
                                                             r.toggle_icon_picker(cx)
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -994,13 +990,12 @@ pub fn render_collection_page(
                             });
                         })
                     })
-                    .on_mouse_down(MouseButton::Left, {
+                    .on_clickable({
                         let root = root.clone();
                         move |_, _, cx| {
                             let _ = root.update(cx, |r, cx| {
                                 r.open_or_focus(TabTarget::Meeting(mid), cx)
                             });
-                            cx.stop_propagation();
                         }
                     })
                     .child(
@@ -1112,11 +1107,10 @@ pub fn render_collection_page(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_c.update(cx, |r, cx| {
                                                 r.open_delete_meeting_modal(mid, cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()
@@ -1193,9 +1187,8 @@ fn render_new_note_button(
                 r.animate_fade("col-add-notes", if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| r.create_and_open_meeting(cx));
-            cx.stop_propagation();
         })
         .child(
             svg()
@@ -1258,6 +1251,7 @@ fn render_icon_customizer(
             .flex()
             .flex_col()
             .gap(rem(7.))
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside icon customizer popover from closing it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // 20 compact squircle color chips (2 rows x 10) identical to Rename modal
             .child(
@@ -1312,7 +1306,7 @@ fn render_icon_customizer(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_c.update(cx, |r, cx| {
                                                 r.set_custom_icon(
                                                     is_space,
@@ -1322,7 +1316,6 @@ fn render_icon_customizer(
                                                     cx,
                                                 )
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .when(is_sel, |el| {
                                             el.child(
@@ -1372,7 +1365,7 @@ fn render_icon_customizer(
                                         0x00000000
                                     }))
                                     .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.set_custom_icon(
                                                 is_space,
@@ -1382,7 +1375,6 @@ fn render_icon_customizer(
                                                 cx,
                                             )
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .child(
                                         svg()
@@ -1570,12 +1562,11 @@ pub fn render_models_page(
                                                 }
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_mf_c.update(cx, |r, cx| {
                                                 r.dismiss_toolbar_tooltip("models-folder-btn", cx);
                                                 r.open_models_folder(cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()
@@ -1768,13 +1759,12 @@ fn render_model_section(
                             });
                         })
                         .when(downloaded, |el| {
-                            el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            el.on_clickable(move |_, _, cx| {
                                 let _ = root_row.update(cx, |r, cx| match kind {
                                     ModelSectionKind::Asr => r.set_selected_asr(id_str, cx),
                                     ModelSectionKind::Llm => r.set_selected_llm(id_str, cx),
                                     ModelSectionKind::Diarize => {}
                                 });
-                                cx.stop_propagation();
                             })
                         })
                         .flex()
@@ -1914,25 +1904,21 @@ fn render_model_section(
                                                             }
                                                         });
                                                     })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_act_c.update(cx, |r, cx| {
-                                                                r.dismiss_toolbar_tooltip(
-                                                                    &act_key_c,
-                                                                    cx,
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_act_c.update(cx, |r, cx| {
+                                                            r.dismiss_toolbar_tooltip(
+                                                                &act_key_c,
+                                                                cx,
+                                                            );
+                                                            if downloaded {
+                                                                r.uninstall_model(id_str, cx);
+                                                            } else {
+                                                                r.start_model_download(
+                                                                    id_str, cx,
                                                                 );
-                                                                if downloaded {
-                                                                    r.uninstall_model(id_str, cx);
-                                                                } else {
-                                                                    r.start_model_download(
-                                                                        id_str, cx,
-                                                                    );
-                                                                }
-                                                            });
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                            }
+                                                        });
+                                                    })
                                                     .child(
                                                         svg()
                                                             .data(if downloaded {

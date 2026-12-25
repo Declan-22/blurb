@@ -3,6 +3,7 @@
 
 use gpui::{AnyElement, App, MouseButton, WeakEntity, Window, div, prelude::*, px, rgba};
 
+use super::ClickableControl;
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y, SEPARATOR_HEIGHT};
 use super::root::RootView;
 use crate::theme::{Theme, WEIGHT_MEDIUM, rem, with_alpha};
@@ -74,6 +75,7 @@ pub fn render_context_menu(
         .rounded(rem(10.))
         .shadow(vec![t.shadow_lg()])
         .opacity(opacity)
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside context menu panel from dismissing backdrop
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
@@ -134,9 +136,8 @@ pub fn render_context_menu(
                                 root.animate_fade(&fade_key, target, cx);
                             });
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        .on_clickable(move |_, window, cx| {
                             on_click(window, cx);
-                            cx.stop_propagation();
                         });
                 }
 
@@ -153,6 +154,7 @@ pub fn render_context_menu(
         .bottom(px(0.))
         .left(px(0.))
         .right(px(0.))
+        // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss context menu on outside click
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             dismiss_left(window, cx);
         })

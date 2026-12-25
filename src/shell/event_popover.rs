@@ -6,6 +6,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::calendar_ui::EventModalState;
 use super::overlay_manager::EventPopoverControl;
 use super::root::RootView;
@@ -88,6 +89,7 @@ pub fn render_event_popover(
             .id("event-popover-catcher")
             .absolute()
             .inset_0()
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): save and dismiss event popover on outside click
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 // Click outside saves & closes cleanly (just like Notion)
                 let _ = root_bg.update(cx, |r, cx| r.save_event_modal(cx));
@@ -126,6 +128,7 @@ pub fn render_event_popover(
                     .flex()
                     .flex_col()
                     .gap(rem(8.))
+                    // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside popover card from triggering outside catcher
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -202,7 +205,7 @@ pub fn render_event_popover(
                                             .font_family(FONT_UI)
                                             .text_size(rem(12.))
                                             .text_color(rgba(t.text_muted))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_now.update(cx, |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.range_mode = false;
@@ -210,7 +213,6 @@ pub fn render_event_popover(
                                                     }
                                                     cx.notify();
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child("Now"),
                                     )
@@ -234,14 +236,13 @@ pub fn render_event_popover(
                                                 },
                                             )
                                             .hover(|s| s.bg(rgba(t.bg_hover)))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_prev.update(cx, |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.shift_month(-1);
                                                     }
                                                     cx.notify();
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child(
                                                 svg()
@@ -271,14 +272,13 @@ pub fn render_event_popover(
                                                 },
                                             )
                                             .hover(|s| s.bg(rgba(t.bg_hover)))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_next.update(cx, |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.shift_month(1);
                                                     }
                                                     cx.notify();
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child(
                                                 svg()
@@ -398,14 +398,13 @@ pub fn render_event_popover(
                                             })
                                             .text_size(rem(12.5))
                                             .text_color(rgba(fg))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_d.update(cx, |r, cx| {
                                                     if let Some(m) = r.event_modal.as_mut() {
                                                         m.pick_date(cell_date);
                                                     }
                                                     cx.notify();
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child(cell_date.day().to_string())
                                     }),
@@ -497,7 +496,7 @@ pub fn render_event_popover(
                             .font_family(FONT_UI)
                             .text_size(rem(12.5))
                             .text_color(rgba(t.text_secondary))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_clickable(move |_, _, cx| {
                                 let _ = root_clear.update(cx, |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         m.has_date = false;
@@ -507,7 +506,6 @@ pub fn render_event_popover(
                                     }
                                     r.save_event_modal(cx);
                                 });
-                                cx.stop_propagation();
                             })
                             .child("Clear"),
                     ),
@@ -577,7 +575,7 @@ fn render_date_time_pill(
                             .font_family(FONT_MONO)
                             .text_size(rem(11.))
                             .text_color(rgba(t.text_muted))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_clickable(move |_, _, cx| {
                                 let _ = root_dec.update(cx, |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         if is_start {
@@ -588,7 +586,6 @@ fn render_date_time_pill(
                                     }
                                     cx.notify();
                                 });
-                                cx.stop_propagation();
                             })
                             .child("−"),
                     )
@@ -618,7 +615,7 @@ fn render_date_time_pill(
                             .font_family(FONT_MONO)
                             .text_size(rem(11.))
                             .text_color(rgba(t.text_muted))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_clickable(move |_, _, cx| {
                                 let _ = root_inc.update(cx, |r, cx| {
                                     if let Some(m) = r.event_modal.as_mut() {
                                         if is_start {
@@ -629,7 +626,6 @@ fn render_date_time_pill(
                                     }
                                     cx.notify();
                                 });
-                                cx.stop_propagation();
                             })
                             .child("+"),
                     ),
@@ -664,9 +660,8 @@ fn render_toggle_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| on_toggle(r, cx));
-            cx.stop_propagation();
         })
         .child(
             div()

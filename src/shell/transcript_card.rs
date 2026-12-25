@@ -16,6 +16,7 @@ use gpui::{
     canvas, deferred, div, prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
@@ -158,6 +159,7 @@ pub fn render_transcript_rail(
                 });
             }
         })
+        // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open transcript popovers on rail canvas press
         .on_mouse_down(MouseButton::Left, {
             let root = root.clone();
             move |_, _, cx| {
@@ -191,6 +193,7 @@ pub fn render_transcript_rail(
                         .flex_row()
                         .items_center()
                         .when(slide > 0.01, |box_el| {
+                            // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus transcript rail search input on press
                             box_el.cursor_text().on_mouse_down(MouseButton::Left, {
                                 let root = root.clone();
                                 move |_, _, cx| {
@@ -230,14 +233,13 @@ pub fn render_transcript_rail(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.dismiss_toolbar_tooltip("tr-search", cx);
                                             r.toggle_transcript_search(cx);
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .child(
@@ -362,7 +364,7 @@ pub fn render_transcript_rail(
                                                             });
                                                         }
                                                     })
-                                                    .on_mouse_down(MouseButton::Left, {
+                                                    .on_clickable({
                                                         let root = root.clone();
                                                         move |_, _, cx| {
                                                             let _ = root.update(cx, |r, cx| {
@@ -372,7 +374,6 @@ pub fn render_transcript_rail(
                                                                 );
                                                                 r.copy_transcript(cx);
                                                             });
-                                                            cx.stop_propagation();
                                                         }
                                                     })
                                                     .child(
@@ -421,7 +422,7 @@ pub fn render_transcript_rail(
                                                             });
                                                         }
                                                     })
-                                                    .on_mouse_down(MouseButton::Left, {
+                                                    .on_clickable({
                                                         let root = root.clone();
                                                         move |_, _, cx| {
                                                             let _ = root.update(cx, |r, cx| {
@@ -431,7 +432,6 @@ pub fn render_transcript_rail(
                                                                 );
                                                                 r.toggle_transcript(cx);
                                                             });
-                                                            cx.stop_propagation();
                                                         }
                                                     })
                                                     .child(
@@ -792,6 +792,7 @@ pub fn render_transcript_rail(
                                                         );
                                                     });
                                                 })
+                                                // ALLOW_LEFT_MOUSE_DOWN(drag): begin transcript rail scrollbar drag
                                                 .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                                                     let click_y = ev.position.y.as_f32();
                                                     let local_y = click_y - track_top_screen;
@@ -901,7 +902,7 @@ pub fn render_transcript_rail(
                                                                     );
                                                                 }
                                                             })
-                                                            .on_mouse_down(MouseButton::Left, {
+                                                            .on_clickable({
                                                                 let root = root.clone();
                                                                 move |_, _, cx| {
                                                                     let _ = root.update(
@@ -916,7 +917,6 @@ pub fn render_transcript_rail(
                                                                             );
                                                                         },
                                                                     );
-                                                                    cx.stop_propagation();
                                                                 }
                                                             })
                                                             .child(
@@ -1008,7 +1008,7 @@ pub fn render_transcript_rail(
                                                                     );
                                                                 }
                                                             })
-                                                            .on_mouse_down(MouseButton::Left, {
+                                                            .on_clickable({
                                                                 let root = root.clone();
                                                                 move |_, _, cx| {
                                                                     let _ = root.update(
@@ -1023,7 +1023,6 @@ pub fn render_transcript_rail(
                                                                             );
                                                                         },
                                                                     );
-                                                                    cx.stop_propagation();
                                                                 }
                                                             })
                                                             .child(
@@ -1088,6 +1087,7 @@ pub fn render_transcript_rail(
                 .left_0()
                 .w(px(7.))
                 .cursor_ew_resize()
+                // ALLOW_LEFT_MOUSE_DOWN(drag): begin transcript rail left-edge resize drag
                 .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                     let _ = root_rs.update(cx, |r, cx| {
                         r.begin_transcript_resize_drag(ev.position.x.as_f32(), cx);
@@ -1335,6 +1335,7 @@ fn render_audio_settings_popover(
         .shadow(vec![t.shadow_lg()])
         .opacity(opacity)
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent audio settings popover press from dismissing backdrop
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(content);
 
@@ -1410,6 +1411,7 @@ fn render_model_picker_popover(
         .opacity(opacity)
         .flex()
         .flex_col()
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent model picker popover press from dismissing backdrop
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
@@ -1448,12 +1450,11 @@ fn render_model_picker_popover(
                 .items_center()
                 .justify_between()
                 .gap(rem(6.))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root.update(cx, |r, cx| {
                         r.set_selected_asr(id_str, cx);
                         r.close_transcript_popovers(cx);
                     });
-                    cx.stop_propagation();
                 })
                 .child(
                     div()
@@ -1515,14 +1516,13 @@ fn render_model_picker_popover(
                 .font_family(FONT_UI)
                 .font_weight(WEIGHT_MEDIUM)
                 .text_color(rgba(t.text_secondary))
-                .on_mouse_down(MouseButton::Left, {
+                .on_clickable({
                     let root = root.clone();
                     move |_, _, cx| {
                         let _ = root.update(cx, |r, cx| {
                             r.close_transcript_popovers(cx);
                             r.open_or_focus(crate::persist::TabTarget::Models, cx);
                         });
-                        cx.stop_propagation();
                     }
                 })
                 .child("Manage models…"),
@@ -1561,9 +1561,8 @@ fn render_device_row(
         .items_center()
         .justify_between()
         .gap(rem(6.))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             on_click(cx);
-            cx.stop_propagation();
         })
         .child(
             div()
@@ -1657,6 +1656,7 @@ pub fn render_recording_settings_modal(
         .shadow(vec![t.shadow_lg()])
         .opacity(p)
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent recording settings modal press from dismissing backdrop
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             smooth_scroll_wrapper(
@@ -1793,12 +1793,11 @@ pub fn render_recording_settings_modal(
                 .items_center()
                 .justify_between()
                 .gap(rem(6.))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root.update(cx, |r, cx| {
                         r.set_selected_asr(id_str, cx);
                         r.close_transcript_popovers(cx);
                     });
-                    cx.stop_propagation();
                 })
                 .child(
                     div()
@@ -2028,14 +2027,13 @@ pub fn render_transcript_header_actions(
                                                 });
                                             }
                                         })
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.dismiss_toolbar_tooltip("tr-diarize", cx);
                                                     r.toggle_diarize_menu(cx);
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -2080,13 +2078,12 @@ pub fn render_transcript_header_actions(
                                             }
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_c.update(cx, |r, cx| {
                                             r.dismiss_toolbar_tooltip("tr-diarize", cx);
                                             r.close_diarize_menu(cx);
                                             r.toggle_diarization_enabled(cx);
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .child(
                                         svg()
@@ -2137,6 +2134,7 @@ pub fn render_transcript_header_actions(
                                             .flex()
                                             .flex_col()
                                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent diarize popover press from dismissing backdrop
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -2174,7 +2172,7 @@ pub fn render_transcript_header_actions(
                                                             });
                                                         }
                                                     })
-                                                    .on_mouse_down(MouseButton::Left, {
+                                                    .on_clickable({
                                                         let root = root.clone();
                                                         move |_, _, cx| {
                                                             let _ = root.update(cx, |r, cx| {
@@ -2182,7 +2180,6 @@ pub fn render_transcript_header_actions(
                                                                     cx,
                                                                 );
                                                             });
-                                                            cx.stop_propagation();
                                                         }
                                                     })
                                                     .child(
@@ -2288,21 +2285,17 @@ pub fn render_transcript_header_actions(
                                                                                 );
                                                                             }
                                                                         })
-                                                                        .on_mouse_down(
-                                                                            MouseButton::Left,
-                                                                            {
-                                                                                let root = root.clone();
-                                                                                move |_, _, cx| {
-                                                                                    let _ = root.update(
-                                                                                        cx,
-                                                                                        |r, cx| {
-                                                                                            r.toggle_diarize_count_editor(cx);
-                                                                                        },
-                                                                                    );
-                                                                                    cx.stop_propagation();
-                                                                                }
-                                                                            },
-                                                                        )
+                                                                        .on_clickable({
+                                                                            let root = root.clone();
+                                                                            move |_, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.toggle_diarize_count_editor(cx);
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
                                                                         .child(cnt_label),
                                                                 )
                                                                 .child(
@@ -2387,24 +2380,20 @@ pub fn render_transcript_header_actions(
                                                                                 );
                                                                             }
                                                                         })
-                                                                        .on_mouse_down(
-                                                                            MouseButton::Left,
-                                                                            {
-                                                                                let root = root.clone();
-                                                                                move |_, _, cx| {
-                                                                                    let _ = root.update(
-                                                                                        cx,
-                                                                                        |r, cx| {
-                                                                                            r.step_meeting_expected_speakers(
-                                                                                                -1,
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
-                                                                                    cx.stop_propagation();
-                                                                                }
-                                                                            },
-                                                                        )
+                                                                        .on_clickable({
+                                                                            let root = root.clone();
+                                                                            move |_, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.step_meeting_expected_speakers(
+                                                                                            -1,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
                                                                         .child("−"),
                                                                 )
                                                                 // Editable number box
@@ -2435,6 +2424,7 @@ pub fn render_transcript_header_actions(
                                                                                 t_copy.text_primary
                                                                             },
                                                                         ))
+                                                                        // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus expected speaker count text input on press
                                                                         .on_mouse_down(
                                                                             MouseButton::Left,
                                                                             {
@@ -2510,24 +2500,20 @@ pub fn render_transcript_header_actions(
                                                                                 );
                                                                             }
                                                                         })
-                                                                        .on_mouse_down(
-                                                                            MouseButton::Left,
-                                                                            {
-                                                                                let root = root.clone();
-                                                                                move |_, _, cx| {
-                                                                                    let _ = root.update(
-                                                                                        cx,
-                                                                                        |r, cx| {
-                                                                                            r.step_meeting_expected_speakers(
-                                                                                                1,
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
-                                                                                    cx.stop_propagation();
-                                                                                }
-                                                                            },
-                                                                        )
+                                                                        .on_clickable({
+                                                                            let root = root.clone();
+                                                                            move |_, _, cx| {
+                                                                                let _ = root.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.step_meeting_expected_speakers(
+                                                                                            1,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        })
                                                                         .child("+"),
                                                                 ),
                                                         ),
@@ -2615,20 +2601,16 @@ pub fn render_transcript_header_actions(
                                                                         );
                                                                     });
                                                             })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_c.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            r.toggle_meeting_restricted_speaker(
-                                                                                sid, cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_c.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        r.toggle_meeting_restricted_speaker(
+                                                                            sid, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .flex_1()
@@ -2720,6 +2702,7 @@ pub fn render_transcript_header_actions(
                 .flex_row()
                 .items_center()
                 .when(slide > 0.01, |box_el| {
+                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus transcript page search input on press
                     box_el.cursor_text().on_mouse_down(MouseButton::Left, {
                         let root = root.clone();
                         move |_, _, cx| {
@@ -2754,14 +2737,13 @@ pub fn render_transcript_header_actions(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
                                     r.dismiss_toolbar_tooltip("tr-search", cx);
                                     r.toggle_transcript_search(cx);
                                 });
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -2912,14 +2894,13 @@ pub fn render_transcript_header_actions(
                                     });
                                 }
                             })
-                            .on_mouse_down(MouseButton::Left, {
+                            .on_clickable({
                                 let root = root.clone();
                                 move |_, _, cx| {
                                     let _ = root.update(cx, |r, cx| {
                                         r.dismiss_toolbar_tooltip("tr-copy", cx);
                                         r.toggle_copy_menu(cx);
                                     });
-                                    cx.stop_propagation();
                                 }
                             })
                             .child(
@@ -2967,7 +2948,7 @@ pub fn render_transcript_header_actions(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
@@ -2975,7 +2956,6 @@ pub fn render_transcript_header_actions(
                                     r.close_copy_menu(cx);
                                     r.copy_active_view(cx);
                                 });
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -3048,6 +3028,7 @@ pub fn render_transcript_header_actions(
                                 .opacity(menu_eased)
                                 .flex()
                                 .flex_col()
+                                // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent copy options menu press from dismissing backdrop
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
                                 })
@@ -3093,7 +3074,7 @@ pub fn render_transcript_header_actions(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_c.update(cx, |r, cx| {
                                                 r.close_copy_menu(cx);
                                                 if is_raw_opt {
@@ -3102,7 +3083,6 @@ pub fn render_transcript_header_actions(
                                                     r.copy_active_view_formatted(cx);
                                                 }
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             div()
@@ -3165,7 +3145,7 @@ pub fn render_transcript_header_actions(
                                                         }
                                                     });
                                                 })
-                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                .on_clickable(move |_, _, cx| {
                                                     let _ = root_sc.update(cx, |r, cx| {
                                                         r.dismiss_toolbar_tooltip(
                                                             "tr-copy-make-default",
@@ -3173,7 +3153,6 @@ pub fn render_transcript_header_actions(
                                                         );
                                                         r.set_copy_default_raw(is_raw_opt, cx);
                                                     });
-                                                    cx.stop_propagation();
                                                 })
                                                 .child(
                                                     svg()
@@ -3976,11 +3955,10 @@ pub fn render_transcript_page(
                                             );
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_c.update(cx, |r, cx| {
                                             r.toggle_segment_selected(seg_id, cx);
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .when(chk_val > 0.01, |el| {
                                         el.child(
@@ -4007,11 +3985,10 @@ pub fn render_transcript_page(
                         .border_2()
                         .border_color(rgba(bubble_border))
                         .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        .on_clickable(move |_, _, cx| {
                             let _ = root_bub_click.update(cx, |r, cx| {
                                 r.toggle_segment_selected(seg_id, cx);
                             });
-                            cx.stop_propagation();
                         })
                         .font_family(FONT_UI)
                         .text_size(rem(13.5))
@@ -4174,6 +4151,7 @@ pub fn render_transcript_selection_pill(
                 .flex_row()
                 .items_center()
                 .gap(rem(3.))
+                // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent selection pill press from reaching canvas backdrop
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // 0. Assign / Merge Speakers (shown when 1+ desktop bubbles are selected)
                 .when(has_desktop_selected, |pill| {
@@ -4200,13 +4178,12 @@ pub fn render_transcript_selection_pill(
                                     });
                                 }
                             })
-                            .on_mouse_down(MouseButton::Left, {
+                            .on_clickable({
                                 let root = root.clone();
                                 move |_, _, cx| {
                                     let _ = root.update(cx, |r, cx| {
                                         r.open_speaker_merge_modal(cx);
                                     });
-                                    cx.stop_propagation();
                                 }
                             })
                             .child(
@@ -4246,11 +4223,10 @@ pub fn render_transcript_selection_pill(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| r.copy_selected_segments(cx));
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -4289,13 +4265,12 @@ pub fn render_transcript_selection_pill(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
                                     r.open_delete_selected_segments_modal(cx)
                                 });
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -4330,11 +4305,10 @@ pub fn render_transcript_selection_pill(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| r.clear_selected_segments(cx));
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -4411,7 +4385,7 @@ pub fn render_transcript_jump_pill(
                         r.animate_fade("tr-jump-hov", if *hovered { 1.0 } else { 0.0 }, cx);
                     });
                 })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root_c.update(cx, |r, cx| {
                         if to_top {
                             r.jump_transcript_to_top(cx);
@@ -4419,7 +4393,6 @@ pub fn render_transcript_jump_pill(
                             r.jump_transcript_to_bottom(cx);
                         }
                     });
-                    cx.stop_propagation();
                 })
                 .child(
                     svg()

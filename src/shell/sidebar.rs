@@ -8,6 +8,7 @@ use gpui::{
     deferred, div, point, prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
@@ -173,14 +174,13 @@ pub fn render_sidebar(
                                 });
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, {
+                        .on_clickable({
                             let root = root.clone();
                             move |_, _, cx| {
                                 let _ = root.update(cx, |r, cx| {
                                     r.dismiss_toolbar_tooltip("sb-add-space", cx);
                                     r.open_create_space_modal(cx);
                                 });
-                                cx.stop_propagation();
                             }
                         })
                         .child(
@@ -301,13 +301,12 @@ pub fn render_sidebar(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.open_or_focus(TabTarget::Space(space_id), cx)
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Right, {
@@ -339,13 +338,12 @@ pub fn render_sidebar(
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.toggle_space_collapsed(space_id, cx)
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         // Space icon fades out on hover as rotating chevron fades in
@@ -443,22 +441,22 @@ pub fn render_sidebar(
                                                         });
                                                     }
                                                 })
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     let more_key = more_key.clone();
                                                     move |ev, _, cx| {
+                                                        let pos = ev.position();
                                                         let _ = root.update(cx, |r, cx| {
                                                             r.dismiss_toolbar_tooltip(
                                                                 &more_key, cx,
                                                             );
                                                             r.toggle_sidebar_item_menu(
                                                                 SidebarMenuTarget::Space(space_id),
-                                                                ev.position.x.as_f32(),
-                                                                ev.position.y.as_f32(),
+                                                                pos.x.as_f32(),
+                                                                pos.y.as_f32(),
                                                                 cx,
                                                             );
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -524,7 +522,7 @@ pub fn render_sidebar(
                                                         });
                                                     }
                                                 })
-                                                .on_mouse_down(MouseButton::Left, {
+                                                .on_clickable({
                                                     let root = root.clone();
                                                     let add_f_key = add_f_key.clone();
                                                     move |_, _, cx| {
@@ -534,7 +532,6 @@ pub fn render_sidebar(
                                                             );
                                                             r.open_create_folder_modal(space_id, cx);
                                                         });
-                                                        cx.stop_propagation();
                                                     }
                                                 })
                                                 .child(
@@ -624,13 +621,12 @@ pub fn render_sidebar(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.open_or_focus(TabTarget::Folder(fid), cx)
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Right, {
@@ -711,20 +707,20 @@ pub fn render_sidebar(
                                                 });
                                             }
                                         })
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             let f_more_key = f_more_key.clone();
                                             move |ev, _, cx| {
+                                                let pos = ev.position();
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.dismiss_toolbar_tooltip(&f_more_key, cx);
                                                     r.toggle_sidebar_item_menu(
                                                         SidebarMenuTarget::Folder(fid),
-                                                        ev.position.x.as_f32(),
-                                                        ev.position.y.as_f32(),
+                                                        pos.x.as_f32(),
+                                                        pos.y.as_f32(),
                                                         cx,
                                                     );
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -837,6 +833,7 @@ pub fn render_sidebar_item_menu(
         .opacity(opacity)
         .flex()
         .flex_col()
+        // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside sidebar menu panel from dismissing backdrop
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
@@ -873,14 +870,13 @@ pub fn render_sidebar_item_menu(
                         });
                     }
                 })
-                .on_mouse_down(MouseButton::Left, {
+                .on_clickable({
                     let root = root.clone();
                     move |_, _, cx| {
                         let _ = root.update(cx, |r, cx| {
                             r.close_sidebar_item_menu(cx);
                             r.open_create_folder_modal(space_id, cx);
                         });
-                        cx.stop_propagation();
                     }
                 })
                 .child(
@@ -937,7 +933,7 @@ pub fn render_sidebar_item_menu(
                         });
                     }
                 })
-                .on_mouse_down(MouseButton::Left, {
+                .on_clickable({
                     let root = root.clone();
                     let target = menu.target;
                     move |_, _, cx| {
@@ -950,7 +946,6 @@ pub fn render_sidebar_item_menu(
                                 }
                             }
                         });
-                        cx.stop_propagation();
                     }
                 })
                 .child(
@@ -995,7 +990,7 @@ pub fn render_sidebar_item_menu(
                         });
                     }
                 })
-                .on_mouse_down(MouseButton::Left, {
+                .on_clickable({
                     let root = root.clone();
                     let target = menu.target;
                     move |_, _, cx| {
@@ -1010,7 +1005,6 @@ pub fn render_sidebar_item_menu(
                                 }
                             }
                         });
-                        cx.stop_propagation();
                     }
                 })
                 .child(
@@ -1037,6 +1031,7 @@ pub fn render_sidebar_item_menu(
             .occlude()
             .absolute()
             .inset_0()
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss sidebar item menu on outside click
             .on_mouse_down(MouseButton::Left, {
                 let root = root.clone();
                 move |_, _, cx| {
@@ -1088,9 +1083,8 @@ fn render_nav_row(
                 r.animate_fade(fade_key, if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             on_click(cx);
-            cx.stop_propagation();
         })
         .child(
             svg()

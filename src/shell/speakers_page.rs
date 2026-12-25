@@ -14,6 +14,7 @@ use gpui::{
     rgba, svg,
 };
 
+use super::ClickableControl;
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use crate::diarize::SpeakerSampleFile;
@@ -84,6 +85,7 @@ pub fn render_speakers_page(
         .h_full()
         .overflow_y_scroll()
         .bg(rgba(t.bg_canvas))
+        // ALLOW_LEFT_MOUSE_DOWN(backdrop): clicking canvas closes the open speaker voice clips popover
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root_bg_close.update(cx, |r, cx| {
                 r.close_speaker_clips_popover(cx);
@@ -152,11 +154,10 @@ pub fn render_speakers_page(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_add.update(cx, |r, cx| {
                                                 r.open_create_speaker_modal(cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()
@@ -256,14 +257,13 @@ pub fn render_speakers_page(
                                                         );
                                                     });
                                                 })
-                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                .on_clickable(move |_, _, cx| {
                                                     let _ = root_dl.update(cx, |r, cx| {
                                                         r.start_model_download(
                                                             WESPEAKER_RESNET34_ID,
                                                             cx,
                                                         );
                                                     });
-                                                    cx.stop_propagation();
                                                 })
                                                 .child("Download"),
                                         )
@@ -475,11 +475,10 @@ fn render_speaker_row(
                 r.animate_fade(&row_key, if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root_row_click.update(cx, |r, cx| {
                 r.toggle_speaker_clips_popover(sp_id, cx);
             });
-            cx.stop_propagation();
         })
         // 30x30 icon / initial badge (exact match to note list)
         .child(
@@ -568,11 +567,10 @@ fn render_speaker_row(
                                         );
                                     });
                                 })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_clickable(move |_, _, cx| {
                                     let _ = root_clips_c.update(cx, |r, cx| {
                                         r.toggle_speaker_clips_popover(sp_id, cx);
                                     });
-                                    cx.stop_propagation();
                                 })
                                 .child(
                                     svg()
@@ -613,11 +611,10 @@ fn render_speaker_row(
                                 r.animate_fade(&edit_key, if *hovered { 1.0 } else { 0.0 }, cx);
                             });
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        .on_clickable(move |_, _, cx| {
                             let _ = root_edit_c.update(cx, |r, cx| {
                                 r.open_edit_speaker_modal(sp_id, cx);
                             });
-                            cx.stop_propagation();
                         })
                         .child(
                             svg()
@@ -644,11 +641,10 @@ fn render_speaker_row(
                                 r.animate_fade(&del_key, if *hovered { 1.0 } else { 0.0 }, cx);
                             });
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        .on_clickable(move |_, _, cx| {
                             let _ = root_del_c.update(cx, |r, cx| {
                                 r.open_delete_speaker_modal(sp_id, cx);
                             });
-                            cx.stop_propagation();
                         })
                         .child(
                             svg()
@@ -724,6 +720,7 @@ fn render_voice_clips_popover(
             .flex()
             .flex_col()
             .gap(rem(8.))
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside voice clips popover from closing it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             // Top bar: either live recording controls OR 50/50 Mic & Desktop record buttons
@@ -832,11 +829,10 @@ fn render_voice_clips_popover(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_cancel_c.update(cx, |r, cx| {
                                                 r.cancel_speaker_enroll(cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child("Cancel"),
                                 )
@@ -870,11 +866,10 @@ fn render_voice_clips_popover(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_save_c.update(cx, |r, cx| {
                                                 r.finish_speaker_enroll(cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .when(save_fade > 0.005, |b| {
                                             b.child(
@@ -930,7 +925,7 @@ fn render_voice_clips_popover(
                                             );
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_mic_c.update(cx, |r, cx| {
                                             r.start_speaker_enroll(
                                                 sp_id,
@@ -938,7 +933,6 @@ fn render_voice_clips_popover(
                                                 cx,
                                             );
                                         });
-                                        cx.stop_propagation();
                                     })
                             })
                             .flex()
@@ -983,7 +977,7 @@ fn render_voice_clips_popover(
                                             );
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_desk_c.update(cx, |r, cx| {
                                             r.start_speaker_enroll(
                                                 sp_id,
@@ -991,7 +985,6 @@ fn render_voice_clips_popover(
                                                 cx,
                                             );
                                         });
-                                        cx.stop_propagation();
                                     })
                             })
                             .flex()
@@ -1135,12 +1128,11 @@ fn render_voice_clip_row(
                         r.animate_fade(&play_key, if *hovered { 1.0 } else { 0.0 }, cx);
                     });
                 })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let p = play_path.clone();
                     let _ = root_play_c.update(cx, |r, cx| {
                         r.toggle_play_speaker_sample(p, cx);
                     });
-                    cx.stop_propagation();
                 })
                 .child(
                     svg()
@@ -1206,12 +1198,11 @@ fn render_voice_clip_row(
                                 r.animate_fade(&del_key, if *hovered { 1.0 } else { 0.0 }, cx);
                             });
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        .on_clickable(move |_, _, cx| {
                             let p = del_path.clone();
                             let _ = root_del_c.update(cx, |r, cx| {
                                 r.open_delete_speaker_sample_modal(p, cx);
                             });
-                            cx.stop_propagation();
                         })
                         .child(
                             svg()

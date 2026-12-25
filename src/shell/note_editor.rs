@@ -13,6 +13,7 @@ use gpui::{
     deferred, div, fill, point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
+use super::ClickableControl;
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::root::RootView;
 use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
@@ -1422,6 +1423,7 @@ pub fn render_block_editor(
                     .flex_row()
                     .items_start()
                     .cursor_text()
+                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in heading block
                     .on_mouse_down(MouseButton::Left, on_block_down)
                     .on_mouse_move(on_block_move)
                     .child(
@@ -1448,6 +1450,7 @@ pub fn render_block_editor(
                     .flex_row()
                     .items_start()
                     .cursor_text()
+                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in subheading block
                     .on_mouse_down(MouseButton::Left, on_block_down)
                     .on_mouse_move(on_block_move)
                     .child(
@@ -1488,6 +1491,7 @@ pub fn render_block_editor(
                         .items_start()
                         .gap(rem(9.))
                         .cursor_text()
+                        // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in checklist block
                         .on_mouse_down(MouseButton::Left, on_block_down)
                         .on_mouse_move(on_block_move)
                         .child(
@@ -1516,13 +1520,12 @@ pub fn render_block_editor(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.toggle_note_checkbox(idx, cx)
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .child(
@@ -1567,6 +1570,7 @@ pub fn render_block_editor(
                         .items_center()
                         .gap(rem(2.))
                         .cursor_text()
+                        // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in event block
                         .on_mouse_down(MouseButton::Left, on_block_down)
                         .on_mouse_move(on_block_move);
 
@@ -1608,13 +1612,12 @@ pub fn render_block_editor(
                                         });
                                     }
                                 })
-                                .on_mouse_down(MouseButton::Left, {
+                                .on_clickable({
                                     let root = root.clone();
                                     move |_, _, cx| {
                                         let _ = root.update(cx, |r, cx| {
                                             r.toggle_note_checkbox(idx, cx)
                                         });
-                                        cx.stop_propagation();
                                     }
                                 })
                                 .child(
@@ -1669,6 +1672,7 @@ pub fn render_block_editor(
                                 .flex_row()
                                 .items_center()
                                 .cursor_text()
+                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus trailing text caret after event chip
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     let _ = root_trail.update(cx, |r, cx| {
                                         r.focus_event_trailing(idx, cx);
@@ -1707,6 +1711,7 @@ pub fn render_block_editor(
                     .items_start()
                     .gap(rem(9.))
                     .cursor_text()
+                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in bullet block
                     .on_mouse_down(MouseButton::Left, on_block_down)
                     .on_mouse_move(on_block_move)
                     .child(
@@ -1740,6 +1745,7 @@ pub fn render_block_editor(
                     .flex_row()
                     .items_center()
                     .cursor_text()
+                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start drag selection in paragraph block
                     .on_mouse_down(MouseButton::Left, on_block_down)
                     .on_mouse_move(on_block_move)
                     .child(text_with_caret)
@@ -1807,6 +1813,7 @@ fn render_slash_menu(
             .shadow(vec![t.shadow_lg()])
             .flex()
             .flex_col()
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside slash menu from closing it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items.iter().enumerate().map(|(i, cmd)| {
                 let cmd = *cmd;
@@ -1830,11 +1837,10 @@ fn render_slash_menu(
                     .items_center()
                     .justify_between()
                     .gap(rem(8.))
-                    .on_mouse_down(MouseButton::Left, {
+                    .on_clickable({
                         let root = root.clone();
                         move |_, _, cx| {
                             let _ = root.update(cx, |r, cx| r.execute_slash_command(cmd, cx));
-                            cx.stop_propagation();
                         }
                     })
                     .child(
@@ -1901,6 +1907,7 @@ fn render_speaker_picker(
             .border_color(rgba(t.border_color))
             .shadow(vec![t.shadow_lg()])
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside speaker picker from closing it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 smooth_scroll_wrapper(
@@ -1937,12 +1944,11 @@ fn render_speaker_picker(
                     .items_center()
                     .justify_between()
                     .gap(rem(8.))
-                    .on_mouse_down(MouseButton::Left, {
+                    .on_clickable({
                         let root = root.clone();
                         let name = sp_name.clone();
                         move |_, _, cx| {
                             let _ = root.update(cx, |r, cx| r.insert_speaker_chip(&name, cx));
-                            cx.stop_propagation();
                         }
                     })
                     .child(
@@ -2160,9 +2166,8 @@ fn render_speaker_chip(
                 r.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| r.open_speaker_from_chip(&name_owned, cx));
-            cx.stop_propagation();
         })
         .when_some(icon, |el, ic| {
             el.child(
@@ -3162,6 +3167,7 @@ pub fn render_enhanced_view(
                             .cursor_text()
                             .flex()
                             .flex_row()
+                            // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced heading block
                             .on_mouse_down(MouseButton::Left, on_down)
                             .on_mouse_move(on_move)
                             .child(text_el)
@@ -3174,6 +3180,7 @@ pub fn render_enhanced_view(
                             .cursor_text()
                             .flex()
                             .flex_row()
+                            // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced subheading block
                             .on_mouse_down(MouseButton::Left, on_down)
                             .on_mouse_move(on_move)
                             .child(text_el)
@@ -3195,6 +3202,7 @@ pub fn render_enhanced_view(
                                 .pr(rem(6.))
                                 .rounded(rem(6.))
                                 .cursor_text()
+                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced checklist block
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
@@ -3225,13 +3233,12 @@ pub fn render_enhanced_view(
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.toggle_enhanced_checkbox(idx, cx);
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -3302,6 +3309,7 @@ pub fn render_enhanced_view(
                                 .pr(rem(6.))
                                 .rounded(rem(6.))
                                 .cursor_text()
+                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced event block
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
@@ -3333,13 +3341,12 @@ pub fn render_enhanced_view(
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.toggle_enhanced_checkbox(idx, cx);
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -3428,6 +3435,7 @@ pub fn render_enhanced_view(
                                 .pr(rem(6.))
                                 .rounded(rem(6.))
                                 .cursor_text()
+                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced bullet block
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
@@ -3493,6 +3501,7 @@ pub fn render_enhanced_view(
                                 .cursor_text()
                                 .flex()
                                 .flex_row()
+                                // ALLOW_LEFT_MOUSE_DOWN(text-caret): start text selection in enhanced paragraph block
                                 .on_mouse_down(MouseButton::Left, on_down)
                                 .on_mouse_move(on_move)
                                 .when(grounded.is_some(), |el| {
@@ -3615,11 +3624,10 @@ fn render_event_chip(
                 r.animate_fade(&key_h, if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| {
                 r.open_event_modal_for_current_note_block(block_idx, is_enhanced, cx);
             });
-            cx.stop_propagation();
         })
         .child(
             div()

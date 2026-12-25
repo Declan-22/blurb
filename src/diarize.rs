@@ -1807,13 +1807,26 @@ pub fn speaker_samples_dir(speaker_id: i64) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("speakers").join(speaker_id.to_string()))
 }
 
+fn ensure_speaker_samples_dir(speaker_id: i64) -> std::io::Result<PathBuf> {
+    let dir = speaker_samples_dir(speaker_id);
+    crate::persist::ensure_private_dir(&dir)?;
+    if let Some(speakers_dir) = dir.parent() {
+        crate::persist::harden_dir_permissions(speakers_dir);
+        if let Some(komma_dir) = speakers_dir.parent()
+            && dirs::data_dir().is_some_and(|base| base.join("komma") == komma_dir)
+        {
+            crate::persist::harden_dir_permissions(komma_dir);
+        }
+    }
+    Ok(dir)
+}
+
 /// Save a 16 kHz mono 16-bit PCM WAV clip for a speaker profile.
 pub fn save_speaker_sample_wav(speaker_id: i64, samples: &[f32]) -> Option<PathBuf> {
     if samples.len() < SAMPLE_RATE / 4 {
         return None;
     }
-    let dir = speaker_samples_dir(speaker_id);
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = ensure_speaker_samples_dir(speaker_id).ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1840,7 +1853,7 @@ pub fn save_speaker_sample_wav(speaker_id: i64, samples: &[f32]) -> Option<PathB
         let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         out.extend_from_slice(&clamped.to_le_bytes());
     }
-    std::fs::write(&path, out).ok()?;
+    crate::persist::write_private_file(&path, &out).ok()?;
     Some(path)
 }
 
@@ -1890,10 +1903,9 @@ pub fn move_speaker_samples(from_speaker_id: i64, to_speaker_id: i64) -> usize {
     let Ok(entries) = std::fs::read_dir(&src_dir) else {
         return 0;
     };
-    let dst_dir = speaker_samples_dir(to_speaker_id);
-    if std::fs::create_dir_all(&dst_dir).is_err() {
+    let Ok(dst_dir) = ensure_speaker_samples_dir(to_speaker_id) else {
         return 0;
-    }
+    };
     let mut moved = 0usize;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1911,9 +1923,14 @@ pub fn move_speaker_samples(from_speaker_id: i64, to_speaker_id: i64) -> usize {
         if dst.exists() {
             dst = dst_dir.join(format!("merged_{}_{}.wav", ts, i));
         }
-        if std::fs::rename(&path, &dst).is_ok()
-            || (std::fs::copy(&path, &dst).is_ok() && std::fs::remove_file(&path).is_ok())
-        {
+        let relocated = if std::fs::rename(&path, &dst).is_ok() {
+            crate::persist::harden_file_permissions(&dst);
+            true
+        } else {
+            crate::persist::copy_private_file(&path, &dst).is_ok()
+                && std::fs::remove_file(&path).is_ok()
+        };
+        if relocated {
             moved += 1;
         }
     }
@@ -2530,5 +2547,121 @@ mod tests {
             player2.is_finished(),
             "background thread should mark invalid WAV playback as finished"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn save_and_move_speaker_samples_enforce_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let tmp_root = std::env::temp_dir().join(format!(
+            "komma_diarize_perm_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).expect("create temp XDG_DATA_HOME");
+        // SAFETY: serialized by TEST_ENV_LOCK across all tests modifying XDG_DATA_HOME.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &tmp_root);
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 1. Fresh save creates komma/, speakers/, speakers/42/ as 0700 and WAV as 0600.
+            let wav_path = save_speaker_sample_wav(42, &vec![0.1_f32; 8000])
+                .expect("save speaker sample wav");
+            for dir in [
+                tmp_root.join("komma"),
+                tmp_root.join("komma").join("speakers"),
+                tmp_root.join("komma").join("speakers").join("42"),
+            ] {
+                let mode = std::fs::metadata(&dir)
+                    .expect("stat dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "{dir:?} should be 0700, got {mode:o}");
+            }
+            let wav_mode = std::fs::metadata(&wav_path)
+                .expect("stat wav")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(wav_mode, 0o600, "{wav_path:?} should be 0600, got {wav_mode:o}");
+
+            // 2. Pre-existing 0755 dirs & 0644 clip are tightened when saving/moving.
+            std::fs::set_permissions(
+                tmp_root.join("komma"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("loosen komma dir");
+            std::fs::set_permissions(
+                tmp_root.join("komma").join("speakers"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("loosen speakers dir");
+            std::fs::set_permissions(&wav_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen wav");
+
+            let moved = move_speaker_samples(42, 99);
+            assert_eq!(moved, 1);
+
+            for dir in [
+                tmp_root.join("komma"),
+                tmp_root.join("komma").join("speakers"),
+                tmp_root.join("komma").join("speakers").join("99"),
+            ] {
+                let mode = std::fs::metadata(&dir)
+                    .expect("stat moved dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "{dir:?} should be 0700, got {mode:o}");
+            }
+            let moved_files = list_speaker_samples(99);
+            assert_eq!(moved_files.len(), 1);
+            let moved_mode = std::fs::metadata(&moved_files[0].path)
+                .expect("stat moved wav")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                moved_mode, 0o600,
+                "moved wav should be tightened to 0600, got {moved_mode:o}"
+            );
+
+            // 3. Verify copy_private_file produces 0600 even from a 0644 source.
+            let loose_src = tmp_root.join("loose.wav");
+            std::fs::write(&loose_src, b"RIFFtest").expect("write loose src");
+            std::fs::set_permissions(&loose_src, std::fs::Permissions::from_mode(0o644))
+                .expect("set loose src 0644");
+            let private_dst = tmp_root.join("private.wav");
+            crate::persist::copy_private_file(&loose_src, &private_dst)
+                .expect("copy_private_file");
+            let dst_mode = std::fs::metadata(&private_dst)
+                .expect("stat private dst")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dst_mode, 0o600, "copied file should be 0600, got {dst_mode:o}");
+        }));
+
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

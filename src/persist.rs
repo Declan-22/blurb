@@ -169,6 +169,122 @@ pub struct TabRecord {
 const STARTUP_VACUUM_PAGES: usize = 200;
 const SHUTDOWN_VACUUM_PAGES: usize = 200;
 
+#[cfg(unix)]
+pub(crate) fn harden_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn harden_dir_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+pub(crate) fn harden_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn harden_file_permissions(_path: &Path) {}
+
+/// Creates `path` (and any missing parents) with owner-only `0o700` permissions on Unix,
+/// and tightens permissions on `path` if it already exists.
+pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        harden_dir_permissions(path);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Pre-creates `path` with owner-only `0o600` permissions on Unix when absent,
+/// and tightens permissions if it already exists.
+pub(crate) fn ensure_private_file_exists(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        harden_file_permissions(path);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Writes `contents` to `path` with owner-only `0o600` permissions on Unix.
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)?;
+        harden_file_permissions(path);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+    }
+}
+
+/// Copies `src` to `dst` with owner-only `0o600` permissions on Unix.
+pub(crate) fn copy_private_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dst)?;
+        if let Err(err) = std::io::copy(&mut reader, &mut writer) {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            return Err(err);
+        }
+        harden_file_permissions(dst);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+fn harden_db_file_permissions(db_path: &Path) {
+    harden_file_permissions(db_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        if sidecar_path.exists() {
+            harden_file_permissions(sidecar_path);
+        }
+    }
+}
+
 /// Moves legacy `blurb.db` (plus any `-wal`/`-shm` sidecars) to `komma.db` when upgrading.
 fn migrate_legacy_db_files(dir: &Path) {
     let db_path = dir.join("komma.db");
@@ -197,25 +313,30 @@ impl Drop for Store {
 
 impl Store {
     pub fn open_default() -> Self {
-        let dir = dirs::data_dir()
-            .map(|d| {
-                let new_dir = d.join("komma");
-                let old_dir = d.join("blurb");
-                if !new_dir.exists() && old_dir.exists() {
-                    let _ = std::fs::rename(&old_dir, &new_dir);
-                }
-                new_dir
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = if let Some(d) = dirs::data_dir() {
+            let new_dir = d.join("komma");
+            let old_dir = d.join("blurb");
+            if !new_dir.exists() && old_dir.exists() {
+                let _ = std::fs::rename(&old_dir, &new_dir);
+            }
+            let _ = ensure_private_dir(&new_dir);
+            new_dir
+        } else {
+            PathBuf::from(".")
+        };
         migrate_legacy_db_files(&dir);
         let db_path = dir.join("komma.db");
         Self::open_at(&db_path)
     }
 
     pub(crate) fn open_at(db_path: impl AsRef<Path>) -> Self {
-        let conn = rusqlite::Connection::open(db_path.as_ref()).expect("open komma db");
-        Self::from_connection(conn)
+        let db_path = db_path.as_ref();
+        ensure_private_file_exists(db_path);
+        harden_db_file_permissions(db_path);
+        let conn = rusqlite::Connection::open(db_path).expect("open komma db");
+        let store = Self::from_connection(conn);
+        harden_db_file_permissions(db_path);
+        store
     }
 
     #[cfg(test)]
@@ -2017,5 +2138,173 @@ mod tests {
 
         assert_eq!(rec1.speaker_names, vec!["Carol", "Bob", "Alice"]);
         assert_eq!(rec2.speaker_names, vec!["Alice", "Bob"]);
+    }
+
+    #[cfg(unix)]
+    fn with_temp_xdg_data_home<F: FnOnce(&Path)>(label: &str, f: F) {
+        let _guard = crate::models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "komma_persist_perm_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).expect("create temp XDG_DATA_HOME");
+        // SAFETY: serialized by TEST_ENV_LOCK across all tests modifying XDG_DATA_HOME.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &tmp_root);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&tmp_root)));
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_default_creates_owner_only_dir_and_db_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_xdg_data_home("fresh", |xdg_root| {
+            let store = Store::open_default();
+            let komma_dir = xdg_root.join("komma");
+            let db_path = komma_dir.join("komma.db");
+
+            let dir_mode = std::fs::metadata(&komma_dir)
+                .expect("stat komma dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = std::fs::metadata(&db_path)
+                .expect("stat komma.db")
+                .permissions()
+                .mode()
+                & 0o777;
+
+            assert_eq!(dir_mode, 0o700, "komma dir should be 0700, got {dir_mode:o}");
+            assert_eq!(db_mode, 0o600, "komma.db should be 0600, got {db_mode:o}");
+
+            // Trigger a write so WAL/SHM sidecars are active and check their permissions if present.
+            let _ = store.create_speaker("PermCheck", 0, &[], 1);
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = komma_dir.join(format!("komma.db{suffix}"));
+                if sidecar.exists() {
+                    let sidecar_mode = std::fs::metadata(&sidecar)
+                        .expect("stat sidecar")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(
+                        sidecar_mode & 0o077,
+                        0,
+                        "{sidecar:?} should have no group/other bits, got {sidecar_mode:o}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_default_tightens_existing_and_migrated_legacy_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_xdg_data_home("legacy_tighten", |xdg_root| {
+            // Simulate an older `blurb/` installation with world-readable 0755/0644 modes.
+            let legacy_dir = xdg_root.join("blurb");
+            std::fs::create_dir_all(&legacy_dir).expect("create legacy blurb dir");
+            std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("set legacy dir 0755");
+            let legacy_db = legacy_dir.join("blurb.db");
+            {
+                let conn = rusqlite::Connection::open(&legacy_db).expect("create legacy db");
+                conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+                    .expect("init legacy db");
+            }
+            std::fs::set_permissions(&legacy_db, std::fs::Permissions::from_mode(0o644))
+                .expect("set legacy db 0644");
+
+            let _store = Store::open_default();
+
+            let komma_dir = xdg_root.join("komma");
+            let db_path = komma_dir.join("komma.db");
+            let dir_mode = std::fs::metadata(&komma_dir)
+                .expect("stat komma dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = std::fs::metadata(&db_path)
+                .expect("stat komma.db")
+                .permissions()
+                .mode()
+                & 0o777;
+
+            assert_eq!(dir_mode, 0o700, "migrated komma dir should be tightened to 0700");
+            assert_eq!(db_mode, 0o600, "migrated komma.db should be tightened to 0600");
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = komma_dir.join(format!("komma.db{suffix}"));
+                if sidecar.exists() {
+                    let mode = std::fs::metadata(&sidecar)
+                        .expect("stat sidecar")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600, "sidecar {sidecar:?} should be 0600");
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_at_tightens_existing_db_and_sidecars_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDb::new("tighten_open_at");
+        {
+            let conn = rusqlite::Connection::open(&tmp.path).expect("create db");
+            conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x INT); INSERT INTO t VALUES (1);")
+                .expect("seed db");
+        }
+        std::fs::set_permissions(&tmp.path, std::fs::Permissions::from_mode(0o644))
+            .expect("set db 0644");
+        for suffix in ["-wal", "-shm"] {
+            let p = tmp.dir.join(format!("komma.db{suffix}"));
+            if p.exists() {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
+                    .expect("set sidecar 0644");
+            }
+        }
+
+        let _store = Store::open_at(&tmp.path);
+        let db_mode = std::fs::metadata(&tmp.path)
+            .expect("stat db")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let p = tmp.dir.join(format!("komma.db{suffix}"));
+            if p.exists() {
+                let mode = std::fs::metadata(&p)
+                    .expect("stat sidecar")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
     }
 }

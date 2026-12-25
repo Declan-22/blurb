@@ -26,7 +26,7 @@ pub fn run() {
         let saved_scale = store
             .get("ui.scale")
             .and_then(|v| v.parse::<f32>().ok())
-            .map(|s| s.clamp(0.85, 1.25))
+            .map(crate::shell::settings_modal::clamp_ui_scale)
             .unwrap_or(1.0);
 
         cx.open_window(

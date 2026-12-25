@@ -776,6 +776,7 @@ fn render_nodes(
     color: u32,
     bold: bool,
     depth: usize,
+    wrappable: bool,
 ) -> AnyElement {
     if depth > MAX_MATH_DEPTH {
         return div().into_any_element();
@@ -784,17 +785,18 @@ fn render_nodes(
         .iter()
         .map(|n| render_node(n, size_rem, color, bold, depth))
         .collect();
-    build_row_element(children)
+    build_row_element(children, wrappable)
 }
 
 #[inline(never)]
-fn build_row_element(children: Vec<AnyElement>) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .children(children)
-        .into_any_element()
+fn build_row_element(children: Vec<AnyElement>, wrappable: bool) -> AnyElement {
+    let row = div().flex().flex_row().items_center().min_w(px(0.));
+    let row = if wrappable {
+        row.flex_wrap().max_w_full()
+    } else {
+        row
+    };
+    row.children(children).into_any_element()
 }
 
 #[inline(never)]
@@ -920,7 +922,6 @@ fn render_node(
             .text_size(rem(size_rem))
             .line_height(rem(lh))
             .text_color(rgba(color))
-            .whitespace_nowrap()
             .child(s.clone())
             .into_any_element(),
         MathNode::Roman(s) => div()
@@ -929,10 +930,9 @@ fn render_node(
             .text_size(rem(size_rem))
             .line_height(rem(lh))
             .text_color(rgba(color))
-            .whitespace_nowrap()
             .child(s.clone())
             .into_any_element(),
-        MathNode::Bold(inner) => render_nodes(inner, size_rem, color, true, depth + 1),
+        MathNode::Bold(inner) => render_nodes(inner, size_rem, color, true, depth + 1, true),
         MathNode::Op(s) => div()
             .px(rem((size_rem * 0.22).max(2.0)))
             .font_family(FONT_SERIF)
@@ -940,7 +940,6 @@ fn render_node(
             .text_size(rem(size_rem))
             .line_height(rem(lh))
             .text_color(rgba(color))
-            .whitespace_nowrap()
             .child(s.clone())
             .into_any_element(),
         MathNode::Punct(s) => div()
@@ -949,15 +948,14 @@ fn render_node(
             .text_size(rem(size_rem))
             .line_height(rem(lh))
             .text_color(rgba(color))
-            .whitespace_nowrap()
             .child(s.clone())
             .into_any_element(),
         MathNode::Space(w) => div().w(rem(*w)).flex_shrink_0().into_any_element(),
-        MathNode::Group(inner) => render_nodes(inner, size_rem, color, bold, depth + 1),
+        MathNode::Group(inner) => render_nodes(inner, size_rem, color, bold, depth + 1, true),
         MathNode::Frac { num, den } => {
             let sub_sz = (size_rem * 0.80).max(9.5);
-            let num_el = render_nodes(num, sub_sz, color, bold, depth + 1);
-            let den_el = render_nodes(den, sub_sz, color, bold, depth + 1);
+            let num_el = render_nodes(num, sub_sz, color, bold, depth + 1, false);
+            let den_el = render_nodes(den, sub_sz, color, bold, depth + 1, false);
             build_frac_element(num_el, den_el, color)
         }
         MathNode::Script { base, sub, sup } => {
@@ -965,28 +963,43 @@ fn render_node(
             let base_el = render_node(base, size_rem, color, bold, depth + 1);
             let sup_el = sup
                 .as_ref()
-                .map(|sup_nodes| render_nodes(sup_nodes, script_sz, color, bold, depth + 1));
+                .map(|sup_nodes| render_nodes(sup_nodes, script_sz, color, bold, depth + 1, false));
             let sub_el = sub
                 .as_ref()
-                .map(|sub_nodes| render_nodes(sub_nodes, script_sz, color, bold, depth + 1));
+                .map(|sub_nodes| render_nodes(sub_nodes, script_sz, color, bold, depth + 1, false));
             build_script_element(base_el, sup_el, sub_el, size_rem)
         }
         MathNode::Sqrt { index, body } => {
             let idx_sz = (size_rem * 0.65).max(8.0);
             let idx_el = index
                 .as_ref()
-                .map(|idx_nodes| render_nodes(idx_nodes, idx_sz, color, bold, depth + 1));
-            let body_el = render_nodes(body, size_rem * 0.95, color, bold, depth + 1);
+                .map(|idx_nodes| render_nodes(idx_nodes, idx_sz, color, bold, depth + 1, false));
+            let body_el = render_nodes(body, size_rem * 0.95, color, bold, depth + 1, false);
             build_sqrt_element(idx_el, body_el, size_rem, lh, color)
         }
     }
 }
 
+fn hash_math_latex(latex: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in latex.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Renders a standalone centered display equation (`$$ ... $$`).
+/// Wraps across operator/group boundaries and scrolls horizontally if a single atomic
+/// expression exceeds the available column width.
 pub fn render_display_math(latex: &str, text_color: u32, t: &Theme) -> AnyElement {
     let nodes = cached_parse_math(latex);
+    let scroll_id = gpui::ElementId::Name(format!("display-math-{:016x}", hash_math_latex(latex)).into());
     div()
+        .id(scroll_id)
         .w_full()
+        .min_w(px(0.))
+        .max_w_full()
         .my(rem(6.))
         .py(rem(9.))
         .px(rem(14.))
@@ -994,25 +1007,38 @@ pub fn render_display_math(latex: &str, text_color: u32, t: &Theme) -> AnyElemen
         .bg(rgba(t.bg_sunken))
         .border_1()
         .border_color(rgba(t.border_subtle))
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_center()
-        .children(nodes.iter().map(|n| render_node(n, 15.5, text_color, false, 0)))
+        .overflow_x_scroll()
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .children(nodes.iter().map(|n| render_node(n, 15.5, text_color, false, 0))),
+        )
         .into_any_element()
 }
 
-/// Renders an inline math expression (`$ ... $`) sized to sit naturally inside prose or bullets.
+/// Renders an inline math expression (`$ ... $`) sized to sit naturally inside prose or bullets
+/// and wrap cleanly at operator and group boundaries on narrow or zoomed viewports.
 pub fn render_inline_math(latex: &str, base_size_rem: f32, text_color: u32) -> AnyElement {
     let nodes = cached_parse_math(latex);
     div()
         .px(rem(1.5))
+        .max_w_full()
+        .min_w(px(0.))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .flex_shrink_0()
-        .child(render_nodes(&nodes, base_size_rem + 0.5, text_color, false, 0))
+        .children(
+            nodes
+                .iter()
+                .map(|n| render_node(n, base_size_rem + 0.5, text_color, false, 0)),
+        )
         .into_any_element()
 }
 
@@ -1295,5 +1321,24 @@ mod tests {
             node = MathNode::Group(vec![node]);
         }
         let _ = render_node(&node, 14.0, 0, false, 0);
+    }
+
+    #[test]
+    fn long_inline_and_display_math_render_without_panic() {
+        let t = Theme::light();
+        let long_inline = r"a + b + c + d + e + f = \alpha_1 + \beta_2 + \gamma_3 + (x_1 + x_2 + x_3)";
+        let _ = render_inline_math(long_inline, 14.0, t.text_primary);
+        let _ = render_text_with_math(
+            &format!("Prose before ${long_inline}$ and prose after."),
+            &[],
+            0,
+            false,
+            t.text_primary,
+            "",
+            &t,
+        );
+
+        let wide_display = r"\frac{a_1 + a_2 + a_3 + a_4 + a_5 + a_6}{b_1 + b_2 + b_3 + b_4 + b_5 + b_6} = \sqrt{x^2 + y^2 + z^2 + w^2}";
+        let _ = render_display_math(wide_display, t.text_primary, &t);
     }
 }

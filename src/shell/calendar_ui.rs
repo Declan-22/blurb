@@ -236,13 +236,16 @@ impl EventModalState {
     }
 }
 
-/// Estimate the exact height (in rem) of the Home events body from already-filtered day events.
-pub fn compute_day_events_height(day_events: &[&HomeEventItem]) -> f32 {
+/// Maximum visible height (in rem) for the Home events list before it scrolls vertically.
+pub const HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM: f32 = 340.0;
+
+/// Compute the full unclipped height (in rem) of all events scheduled for a day.
+pub fn compute_day_events_raw_height(day_events: &[&HomeEventItem]) -> f32 {
     if day_events.is_empty() {
         return 46.0;
     }
     let mut h = 0.0_f32;
-    for (i, item) in day_events.iter().take(5).enumerate() {
+    for (i, item) in day_events.iter().enumerate() {
         if i > 0 {
             h += 7.0;
         }
@@ -253,13 +256,19 @@ pub fn compute_day_events_height(day_events: &[&HomeEventItem]) -> f32 {
     h
 }
 
-/// Estimate the exact height (in rem) of the Home events body so the outer container
+/// Estimate the visible height (in rem) of the Home events body from already-filtered day events.
+/// Days with more events than fit in `HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM` scroll vertically so
+/// every event remains reachable without silent truncation.
+pub fn compute_day_events_height(day_events: &[&HomeEventItem]) -> f32 {
+    compute_day_events_raw_height(day_events).min(HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM)
+}
+
+/// Estimate the visible height (in rem) of the Home events body so the outer container
 /// smoothly slides its height up or down when switching days or weeks.
 pub fn compute_home_events_height(selected_date: NaiveDate, scheduled: &[HomeEventItem]) -> f32 {
     let day_events: Vec<&HomeEventItem> = scheduled
         .iter()
         .filter(|e| e.schedule.as_ref().is_some_and(|s| s.occurs_on(selected_date)))
-        .take(5)
         .collect();
     compute_day_events_height(&day_events)
 }
@@ -336,7 +345,9 @@ pub fn render_home_coming_up(
     let next_wk_hov = fades.get("home-wk-next").copied().unwrap_or(0.0);
     let slide_k = fades.get("home-wk-slide").copied().unwrap_or(1.0);
     let is_sliding = slide_k < 0.995 && prev_week_start.is_some();
-    let target_ev_h = compute_day_events_height(&day_events);
+    let raw_ev_h = compute_day_events_raw_height(&day_events);
+    let target_ev_h = raw_ev_h.min(HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM);
+    let needs_scroll = raw_ev_h > HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM;
     let anim_ev_h = fades.get("home-ev-h").copied().unwrap_or(target_ev_h);
 
     let root_today = root.clone();
@@ -345,9 +356,6 @@ pub fn render_home_coming_up(
     let root_prev_wk_h = root.clone();
     let root_next_wk = root.clone();
     let root_next_wk_h = root.clone();
-
-    let fade_color = t.bg_canvas;
-    let bottom_fade_h = if day_events.is_empty() { 34.0 } else { 56.0 };
 
     div()
         .w_full()
@@ -510,7 +518,9 @@ pub fn render_home_coming_up(
                                     let edge_bg = t.bg_hover;
                                     let mut viewport = div()
                                         .relative()
-                                        .w(rem(strip_w))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .max_w(rem(strip_w))
                                         .h(rem(strip_h))
                                         .overflow_hidden();
 
@@ -522,8 +532,8 @@ pub fn render_home_coming_up(
                                                     .absolute()
                                                     .top_0()
                                                     .left(rem(out_x))
-                                                    .w(rem(strip_w))
-                                                    .px(rem(16.))
+                                                    .w_full()
+                                                    .px(rem(8.))
                                                     .child(render_week_days_row(
                                                         &t_copy,
                                                         root.clone(),
@@ -543,8 +553,8 @@ pub fn render_home_coming_up(
                                                 .absolute()
                                                 .top_0()
                                                 .left(rem(in_x))
-                                                .w(rem(strip_w))
-                                                .px(rem(16.))
+                                                .w_full()
+                                                .px(rem(8.))
                                                 .child(render_week_days_row(
                                                     &t_copy,
                                                     root.clone(),
@@ -560,8 +570,8 @@ pub fn render_home_coming_up(
                                     } else {
                                         viewport = viewport.child(
                                             div()
-                                                .w(rem(strip_w))
-                                                .px(rem(16.))
+                                                .w_full()
+                                                .px(rem(8.))
                                                 .child(render_week_days_row(
                                                     &t_copy,
                                                     root.clone(),
@@ -709,18 +719,21 @@ pub fn render_home_coming_up(
                                 ),
                         ),
                 )
-                // Smoothly height-animated event cards below the week strip
+                // Smoothly height-animated, vertically scrollable event cards below the week strip
                 .child(
                     div()
+                        .id("home-events-list-scroll")
                         .w_full()
                         .min_w(px(0.))
                         .h(rem(anim_ev_h))
-                        .overflow_hidden()
+                        .when(needs_scroll, |el| {
+                            el.overflow_y_scroll()
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        })
                         .child({
                             let mut list = div()
                                 .w_full()
                                 .min_w(px(0.))
-                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap(rem(7.));
@@ -751,7 +764,7 @@ pub fn render_home_coming_up(
                                         ),
                                 );
                             } else {
-                                for (idx, item) in day_events.iter().take(5).enumerate() {
+                                for (idx, item) in day_events.iter().enumerate() {
                                     list = list.child(render_home_event_row(
                                         &t_copy,
                                         root.clone(),
@@ -764,20 +777,6 @@ pub fn render_home_coming_up(
                             }
                             list
                         }),
-                )
-                // Smooth GPU linear gradient fade melting the bottom of the Upcoming card into bg_canvas
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(-1.))
-                        .h(rem(bottom_fade_h))
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(rgba(fade_color & 0xffffff00), 0.0),
-                            gpui::linear_color_stop(rgba(fade_color), 1.0),
-                        )),
                 ),
         )
         .into_any_element()
@@ -855,7 +854,9 @@ fn render_week_days_row(
 
             div()
                 .id(day_key)
-                .w(rem(38.))
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(rem(38.))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -889,7 +890,8 @@ fn render_week_days_row(
                 )
                 .child(
                     div()
-                        .w(rem(34.))
+                        .w_full()
+                        .max_w(rem(34.))
                         .h(rem(26.))
                         .rounded(rem(99.))
                         .bg(rgba(with_alpha(t.bg_elevated, pill_alpha)))
@@ -1503,6 +1505,7 @@ pub fn render_event_modal(
             .occlude()
             .absolute()
             .inset_0()
+            .p(px(16.))
             .bg(rgba(with_alpha(
                 0x000000ff,
                 (if t.is_dark() { 0.22 } else { 0.12 }) * p,
@@ -1520,7 +1523,11 @@ pub fn render_event_modal(
             .child(
                 div()
                     .id("event-modal-card")
-                    .w(rem(660.))
+                    .w_full()
+                    .max_w(rem(660.))
+                    .max_h_full()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
                     .rounded(rem(16.))
                     .bg(rgba(t.bg_canvas))
                     .border_1()
@@ -1536,12 +1543,14 @@ pub fn render_event_modal(
                     .child(
                         div()
                             .w_full()
+                            .flex_shrink_0()
                             .px(rem(18.))
                             .py(rem(14.))
                             .border_b_1()
                             .border_color(rgba(t.border_subtle))
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(rem(10.))
                             .child(
@@ -1651,24 +1660,34 @@ pub fn render_event_modal(
                                     ),
                             ),
                     )
-                    // Body: Left Calendar + Time controls | Right Live Day Timeline (Image 2)
+                    // Body: Left Calendar + Time controls | Right Live Day Timeline (vertically scrollable + wraps on narrow viewports)
                     .child(
                         div()
+                            .id("event-modal-body-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
                             .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_stretch()
-                            // Left column: Month picker + Date Range + Time controls
+                            .overflow_y_scroll()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
-                                    .w(rem(330.))
-                                    .flex_shrink_0()
-                                    .p(rem(16.))
-                                    .border_r_1()
-                                    .border_color(rgba(t.border_subtle))
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .gap(rem(12.))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_stretch()
+                                    // Left column: Month picker + Date Range + Time controls
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(rem(260.))
+                                            .max_w_full()
+                                            .p(rem(16.))
+                                            .border_r_1()
+                                            .border_color(rgba(t.border_subtle))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rem(12.))
                                     // Month navigation + Range toggle
                                     .child(
                                         div()
@@ -2129,7 +2148,8 @@ pub fn render_event_modal(
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(0.))
+                                    .min_w(rem(240.))
+                                    .max_w_full()
                                     .p(rem(16.))
                                     .bg(rgba(t.bg_canvas))
                                     .flex()
@@ -2177,19 +2197,23 @@ pub fn render_event_modal(
                                         290.0,
                                     )),
                             ),
+                        ),
                     )
                     // Footer bar
                     .child(
                         div()
                             .w_full()
+                            .flex_shrink_0()
                             .px(rem(18.))
                             .py(rem(12.))
                             .border_t_1()
                             .border_color(rgba(t.border_subtle))
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(rem(8.))
                             .child(
                                 div()
                                     .flex()
@@ -2537,5 +2561,31 @@ mod tests {
         // Full-week span should set all 7 days to true.
         let full_week = vec![make_event(7, Some("2026-12-15..2027-01-05"), None)];
         assert_eq!(compute_week_event_presence(week_start, &full_week), [true; 7]);
+    }
+
+    #[test]
+    fn home_events_beyond_five_grow_raw_height_and_bound_scroll_viewport() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let events: Vec<HomeEventItem> = (1..=8)
+            .map(|i| make_event(i, Some(&format!("2026-12-24 {:02}:00", 8 + i)), Some("Work")))
+            .collect();
+        let five: Vec<&HomeEventItem> = events.iter().take(5).collect();
+        let eight: Vec<&HomeEventItem> = events.iter().collect();
+
+        let raw_five = compute_day_events_raw_height(&five);
+        let raw_eight = compute_day_events_raw_height(&eight);
+        assert!(
+            raw_eight > raw_five,
+            "raw height must include events past 5 (five={raw_five}, eight={raw_eight})"
+        );
+        assert!(raw_eight > HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM);
+        assert_eq!(
+            compute_day_events_height(&eight),
+            HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM
+        );
+        assert_eq!(
+            compute_home_events_height(day, &events),
+            HOME_EVENTS_MAX_VISIBLE_HEIGHT_REM
+        );
     }
 }

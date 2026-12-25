@@ -1069,6 +1069,17 @@ impl RootView {
         on_home && home_events_dirty
     }
 
+    /// Decide whether a 32 ms enhancement polling tick should trigger `cx.notify()`.
+    /// Only notify while actively viewing the enhancing meeting's `Enhanced` tab or when
+    /// the session settles (`finished`), avoiding redundant redraws on unrelated views.
+    pub(crate) fn should_notify_enhancement_tick(
+        is_active: bool,
+        view_mode: NoteViewMode,
+        finished: bool,
+    ) -> bool {
+        finished || (is_active && view_mode == NoteViewMode::Enhanced)
+    }
+
     fn commit_placeholder_title_if_empty(&mut self) {
         let Some(mid) = self.active_meeting_id else {
             return;
@@ -6351,11 +6362,12 @@ impl RootView {
         cx.notify();
 
         // Poll streamed tokens, live stage logs & shimmer animation frames without blocking GPUI
+        let initial_viewing_enhanced = self.view_mode == NoteViewMode::Enhanced;
         cx.spawn(async move |this, cx| {
             const PREVIEW_THROTTLE: Duration = Duration::from_millis(120);
             let mut preview_dirty = false;
             let mut last_preview_at: Option<Instant> = None;
-            let mut was_active_meeting = true;
+            let mut was_viewing_enhanced = initial_viewing_enhanced;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(32))
@@ -6367,8 +6379,9 @@ impl RootView {
                         };
                         let target_mid = session.meeting_id;
                         let is_active = root.active_meeting_id == Some(target_mid);
+                        let is_viewing_enhanced =
+                            is_active && root.view_mode == NoteViewMode::Enhanced;
                         let events = session.drain_events();
-                        let had_events = !events.is_empty();
                         let mut finished = false;
                         for ev in events {
                             match ev {
@@ -6382,7 +6395,6 @@ impl RootView {
                                     {
                                         m.enhanced_notes.push_str(&tok);
                                         preview_dirty = true;
-                                        root.mark_home_events_dirty();
                                     }
                                 }
                                 EnhanceEvent::Finished(final_md) => {
@@ -6420,14 +6432,24 @@ impl RootView {
                                 }
                                 EnhanceEvent::Error(err) => {
                                     root.enhance_status = Some(err);
+                                    if root
+                                        .meetings
+                                        .iter()
+                                        .find(|m| m.id == target_mid)
+                                        .is_some_and(|m| !m.enhanced_notes.is_empty())
+                                    {
+                                        root.mark_home_events_dirty();
+                                    }
                                     finished = true;
                                 }
                             }
                         }
 
-                        // If the user switched back to the enhancing meeting, ensure we flush
-                        // the normalized preview on the next eligible tick.
-                        if !finished && is_active && !was_active_meeting {
+                        // If the user switched to (or back to) the enhancing meeting's Enhanced
+                        // view mid-stream, clear the throttle timer and flush the normalized
+                        // preview immediately on this tick.
+                        if !finished && is_viewing_enhanced && !was_viewing_enhanced {
+                            last_preview_at = None;
                             if root
                                 .meetings
                                 .iter()
@@ -6437,12 +6459,11 @@ impl RootView {
                                 preview_dirty = true;
                             }
                         }
-                        was_active_meeting = is_active;
+                        was_viewing_enhanced = is_viewing_enhanced;
 
-                        let mut rebuilt_preview = false;
                         if !finished
                             && preview_dirty
-                            && is_active
+                            && is_viewing_enhanced
                             && last_preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_THROTTLE)
                         {
                             if let Some(m) = root.meetings.iter().find(|m| m.id == target_mid) {
@@ -6453,17 +6474,17 @@ impl RootView {
                                 root.enhanced_doc = NoteDoc::from_enhanced_markdown(&preview);
                                 preview_dirty = false;
                                 last_preview_at = Some(Instant::now());
-                                rebuilt_preview = true;
                             }
                         }
 
                         if finished {
                             root.enhance_session = None;
                         }
-                        if had_events
-                            || rebuilt_preview
-                            || (is_active && root.view_mode == NoteViewMode::Enhanced)
-                        {
+                        if Self::should_notify_enhancement_tick(
+                            is_active,
+                            root.view_mode,
+                            finished,
+                        ) {
                             cx.notify();
                         }
                         !finished
@@ -13927,6 +13948,201 @@ mod tests {
         assert!(
             !render_body.contains("let items: Vec<MeetingRecord>"),
             "Regression: Space and Folder views must borrow Vec<&MeetingRecord> without cloning"
+        );
+    }
+
+    #[test]
+    fn enhancement_tick_notify_predicate_gates_off_view_redraws() {
+        // Active meeting on Enhanced view always notifies (for streaming tokens and shimmer).
+        assert!(RootView::should_notify_enhancement_tick(
+            true,
+            NoteViewMode::Enhanced,
+            false
+        ));
+        // Active meeting on MyNotes or Transcript does not notify mid-stream.
+        assert!(!RootView::should_notify_enhancement_tick(
+            true,
+            NoteViewMode::MyNotes,
+            false
+        ));
+        assert!(!RootView::should_notify_enhancement_tick(
+            true,
+            NoteViewMode::Transcript,
+            false
+        ));
+        // Non-active meeting (Home, Space, Folder, or another meeting) does not notify mid-stream.
+        assert!(!RootView::should_notify_enhancement_tick(
+            false,
+            NoteViewMode::Enhanced,
+            false
+        ));
+        assert!(!RootView::should_notify_enhancement_tick(
+            false,
+            NoteViewMode::MyNotes,
+            false
+        ));
+        assert!(!RootView::should_notify_enhancement_tick(
+            false,
+            NoteViewMode::Transcript,
+            false
+        ));
+        // Settled states (Finished / Error) always notify regardless of active view.
+        for is_active in [false, true] {
+            for mode in [
+                NoteViewMode::MyNotes,
+                NoteViewMode::Enhanced,
+                NoteViewMode::Transcript,
+            ] {
+                assert!(RootView::should_notify_enhancement_tick(
+                    is_active, mode, true
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn regression_streaming_tokens_do_not_dirty_home_events_or_notify_off_view() {
+        let src = include_str!("root.rs");
+        let fn_start = src
+            .find("fn begin_enhancement_session(")
+            .expect("begin_enhancement_session must exist");
+        let fn_end = src[fn_start..]
+            .find("pub fn stop_active_recording(")
+            .map(|offset| fn_start + offset)
+            .expect("stop_active_recording must follow begin_enhancement_session");
+        let fn_body = &src[fn_start..fn_end];
+
+        let token_start = fn_body
+            .find("EnhanceEvent::Token(")
+            .expect("EnhanceEvent::Token arm must exist");
+        let finished_start = fn_body[token_start..]
+            .find("EnhanceEvent::Finished(")
+            .map(|offset| token_start + offset)
+            .expect("EnhanceEvent::Finished arm must follow Token arm");
+        let token_arm = &fn_body[token_start..finished_start];
+        assert!(
+            !token_arm.contains("mark_home_events_dirty"),
+            "Regression: EnhanceEvent::Token must not call mark_home_events_dirty()"
+        );
+
+        let error_start = fn_body[finished_start..]
+            .find("EnhanceEvent::Error(")
+            .map(|offset| finished_start + offset)
+            .expect("EnhanceEvent::Error arm must exist");
+        let error_arm = &fn_body[error_start..];
+        assert!(
+            error_arm.contains("mark_home_events_dirty"),
+            "Regression: EnhanceEvent::Error must call mark_home_events_dirty() when partial notes exist"
+        );
+
+        assert!(
+            !fn_body.contains("had_events"),
+            "Regression: begin_enhancement_session must not trigger cx.notify() via had_events"
+        );
+        assert!(
+            fn_body.contains("Self::should_notify_enhancement_tick("),
+            "Regression: begin_enhancement_session must gate cx.notify() via should_notify_enhancement_tick"
+        );
+        assert!(
+            fn_body.contains("&& preview_dirty\n                            && is_viewing_enhanced"),
+            "Regression: streaming preview rebuild must be gated on is_viewing_enhanced"
+        );
+    }
+
+    #[test]
+    fn streaming_background_tokens_avoid_collection_cache_recomputes_and_home_dirtying() {
+        use crate::shell::pages::{CollectionCacheKey, CollectionDisplayCache};
+
+        let mut meetings: Vec<MeetingRecord> = (1..=64)
+            .map(|i| MeetingRecord {
+                id: i,
+                space_id: 1,
+                folder_id: None,
+                title: format!("Meeting {i}"),
+                created_at: 1_766_500_000 - i * 3600,
+                participants: "Alice".to_string(),
+                participant_count: 1,
+                raw_notes: if i == 1 {
+                    String::new()
+                } else {
+                    format!("Raw notes for meeting {i}")
+                },
+                enhanced_notes: if i == 1 {
+                    String::new()
+                } else {
+                    format!("## Summary\nNotes for meeting {i}")
+                },
+                template_id: String::new(),
+                restricted_speaker_ids: Vec::new(),
+                expected_speakers: None,
+                speaker_names: if i == 1 {
+                    Vec::new()
+                } else {
+                    vec!["Alice".to_string()]
+                },
+                first_transcript_text: "Hello team.".to_string(),
+            })
+            .collect();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let mut cache = CollectionDisplayCache::new();
+        let mut meetings_rev: u64 = 1;
+        let mut home_events_dirty = false;
+
+        // Prime cache on Home before streaming tokens arrive (after session start cleared enhanced_notes).
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, meetings_rev, today);
+        }
+        let initial_recomputes = cache.entry_recomputes;
+        let initial_rebuilds = cache.layout_rebuilds;
+
+        // Simulate 50 background streaming token ticks while viewing Home / Space / Folder.
+        for tick in 0..50 {
+            meetings[0]
+                .enhanced_notes
+                .push_str(&format!("token-{tick} "));
+            // Per-token streaming must NOT dirty home events or bump meetings_rev.
+            assert!(!RootView::should_notify_enhancement_tick(
+                false,
+                NoteViewMode::Enhanced,
+                false
+            ));
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, meetings_rev, today);
+        }
+
+        assert!(!home_events_dirty);
+        assert_eq!(
+            cache.entry_recomputes, initial_recomputes,
+            "streaming tokens must not trigger CollectionDisplayCache entry recomputes"
+        );
+        assert_eq!(
+            cache.layout_rebuilds, initial_rebuilds,
+            "streaming tokens must not trigger CollectionDisplayCache layout rebuilds"
+        );
+
+        // On settlement (Finished / Cancel / Error with partial text), mark_home_events_dirty bumps rev once.
+        meetings[0].enhanced_notes = "Final enhanced notes\n- Action item".to_string();
+        home_events_dirty = true;
+        meetings_rev = meetings_rev.wrapping_add(1);
+        assert!(RootView::should_notify_enhancement_tick(
+            false,
+            NoteViewMode::Enhanced,
+            true
+        ));
+        assert!(RootView::should_refresh_home_events(true, home_events_dirty));
+
+        {
+            let refs: Vec<&MeetingRecord> = meetings.iter().collect();
+            cache.ensure_fresh(CollectionCacheKey::Home, &refs, meetings_rev, today);
+        }
+        assert_eq!(cache.entry_recomputes, initial_recomputes + 1);
+        assert_eq!(cache.layout_rebuilds, initial_rebuilds + 1);
+        assert!(
+            cache
+                .entry(1)
+                .is_some_and(|e| e.subtitle.contains("Final enhanced notes"))
         );
     }
 

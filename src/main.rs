@@ -10,6 +10,7 @@ mod filled_icons;
 mod icons;
 mod models;
 mod persist;
+mod reduced_motion;
 mod shell;
 mod theme;
 mod transcribe;

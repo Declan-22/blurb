@@ -15,6 +15,7 @@ use super::smooth_scroll::{SmoothScrollId, smooth_scroll_wrapper};
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::icons::ICON_TRASH;
 use crate::persist::DictionaryEntry;
+use crate::reduced_motion::ReduceMotionMode;
 use crate::theme::{FONT_MONO, FONT_UI, Theme, ThemeMode, lerp_rgb, rem, with_alpha};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,14 @@ const TRAY_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 	</g>
 </svg>"#;
 
+const REDUCE_MOTION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<circle cx="15.5" cy="12" r="5" />
+		<path d="M8.5 7.5a5 5 0 0 0 0 9M4 9.5a3 3 0 0 0 0 5" />
+	</g>
+</svg>"#;
+
 const DICTIONARY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
@@ -109,6 +118,7 @@ pub fn render_settings_modal(
     ui_scale: f32,
     hide_tab_bar: bool,
     close_to_tray: bool,
+    reduce_motion_mode: ReduceMotionMode,
     dictionary: &[DictionaryEntry],
     dict_scroll: &ScrollHandle,
     dict_term: &TextFieldState,
@@ -174,6 +184,15 @@ pub fn render_settings_modal(
             .unwrap_or(if close_to_tray { 1.0 } else { 0.0 }),
     );
     let root_close_tray = root.clone();
+    let root_motion_sys = root.clone();
+    let root_motion_sys_h = root.clone();
+    let root_motion_on = root.clone();
+    let root_motion_on_h = root.clone();
+    let root_motion_off = root.clone();
+    let root_motion_off_h = root.clone();
+    let motion_sys_hov = fades.get("settings-motion-hov-system").copied().unwrap_or(0.0);
+    let motion_on_hov = fades.get("settings-motion-hov-on").copied().unwrap_or(0.0);
+    let motion_off_hov = fades.get("settings-motion-hov-off").copied().unwrap_or(0.0);
 
     let root_bg = root.clone();
     let root_light = root.clone();
@@ -1202,7 +1221,6 @@ pub fn render_settings_modal(
                                             .id("settings-row-close-tray")
                                             .px(rem(14.))
                                             .py(rem(12.))
-                                            .rounded_b(rem(15.))
                                             .flex()
                                             .flex_row()
                                             .flex_wrap()
@@ -1335,6 +1353,229 @@ pub fn render_settings_modal(
                                                                 0xffffffff,
                                                                 close_tray_pos,
                                                             ))),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(rem(14.))
+                                            .child(render_dashed_divider(t.border_color, 4.0, 4.0)),
+                                    )
+                                    // Row 5: Reduce motion (System / On / Off)
+                                    .child(
+                                        div()
+                                            .id("settings-row-reduce-motion")
+                                            .px(rem(14.))
+                                            .py(rem(12.))
+                                            .rounded_b(rem(15.))
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(rem(10.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(rem(140.))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(10.))
+                                                    .child(
+                                                        div()
+                                                            .w(rem(30.))
+                                                            .h(rem(30.))
+                                                            .rounded(rem(9.))
+                                                            .bg(rgba(t.bg_sunken))
+                                                            .border_1()
+                                                            .border_color(rgba(t.border_subtle))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                svg()
+                                                                    .data(REDUCE_MOTION_SVG)
+                                                                    .w(rem(16.))
+                                                                    .h(rem(16.))
+                                                                    .text_color(rgba(
+                                                                        t.text_secondary,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_center()
+                                                            .child(
+                                                                div()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_size(rem(13.))
+                                                                    .line_height(rem(15.))
+                                                                    .text_color(rgba(
+                                                                        t.text_primary,
+                                                                    ))
+                                                                    .child("Reduce motion"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(FONT_UI)
+                                                                    .text_size(rem(11.5))
+                                                                    .line_height(rem(13.))
+                                                                    .text_color(rgba(t.text_muted))
+                                                                    .child(
+                                                                        "Disable animations and smooth scrolling.",
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(rem(28.))
+                                                    .p(rem(2.))
+                                                    .rounded(rem(9.))
+                                                    .bg(rgba(t.bg_canvas))
+                                                    .border_1()
+                                                    .border_color(rgba(t.border_subtle))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(rem(2.))
+                                                    .children(
+                                                        [
+                                                            (
+                                                                "settings-motion-system",
+                                                                "settings-motion-hov-system",
+                                                                "System",
+                                                                ReduceMotionMode::System,
+                                                                SettingsModalControl::ReduceMotionSystem,
+                                                                motion_sys_hov,
+                                                                root_motion_sys,
+                                                                root_motion_sys_h,
+                                                            ),
+                                                            (
+                                                                "settings-motion-on",
+                                                                "settings-motion-hov-on",
+                                                                "On",
+                                                                ReduceMotionMode::On,
+                                                                SettingsModalControl::ReduceMotionOn,
+                                                                motion_on_hov,
+                                                                root_motion_on,
+                                                                root_motion_on_h,
+                                                            ),
+                                                            (
+                                                                "settings-motion-off",
+                                                                "settings-motion-hov-off",
+                                                                "Off",
+                                                                ReduceMotionMode::Off,
+                                                                SettingsModalControl::ReduceMotionOff,
+                                                                motion_off_hov,
+                                                                root_motion_off,
+                                                                root_motion_off_h,
+                                                            ),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(
+                                                            |(
+                                                                id,
+                                                                hov_key,
+                                                                label,
+                                                                opt_mode,
+                                                                ctrl,
+                                                                hov,
+                                                                root_click,
+                                                                root_hov,
+                                                            )| {
+                                                                let selected =
+                                                                    reduce_motion_mode == opt_mode;
+                                                                let is_focused =
+                                                                    focused_control == Some(ctrl);
+                                                                div()
+                                                                    .id(id)
+                                                                    .h_full()
+                                                                    .px(rem(9.))
+                                                                    .rounded(rem(7.))
+                                                                    .bg(rgba(if selected {
+                                                                        t.bg_elevated
+                                                                    } else {
+                                                                        with_alpha(
+                                                                            t.bg_hover,
+                                                                            hov * 0.7,
+                                                                        )
+                                                                    }))
+                                                                    .when(selected, |el| {
+                                                                        el.shadow(vec![t.shadow_sm()])
+                                                                    })
+                                                                    .when(is_focused, |el| {
+                                                                        el.border(px(1.5))
+                                                                            .border_color(rgba(
+                                                                                t.accent,
+                                                                            ))
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .font_family(FONT_UI)
+                                                                    .font_weight(if selected {
+                                                                        FontWeight::MEDIUM
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .text_size(rem(12.))
+                                                                    .text_color(rgba(if selected {
+                                                                        t.text_primary
+                                                                    } else {
+                                                                        lerp_rgb(
+                                                                            t.text_muted,
+                                                                            t.text_secondary,
+                                                                            hov,
+                                                                        )
+                                                                    }))
+                                                                    .on_hover(
+                                                                        move |hovered, _, cx| {
+                                                                            let _ = root_hov.update(
+                                                                                cx,
+                                                                                |r, cx| {
+                                                                                    r.animate_fade(
+                                                                                        hov_key,
+                                                                                        if *hovered {
+                                                                                            1.0
+                                                                                        } else {
+                                                                                            0.0
+                                                                                        },
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    )
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        move |_, _, cx| {
+                                                                            let _ =
+                                                                                root_click.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.set_reduce_motion_mode(
+                                                                                            opt_mode,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
+                                                                    .child(label)
+                                                            },
+                                                        ),
                                                     ),
                                             ),
                                     ),

@@ -47,6 +47,7 @@ pub fn run() {
                     cx.observe_window_activation(window, |root, window, cx| {
                         if window.is_window_active() {
                             root.refresh_model_readiness(cx);
+                            root.refresh_os_reduced_motion(cx);
                         }
                     })
                     .detach();

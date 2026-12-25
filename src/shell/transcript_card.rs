@@ -3469,6 +3469,26 @@ pub fn compute_sticky_timestamp_from_marks(
     Some((active.seg_idx, active.label.clone(), active.is_mic, pin_y))
 }
 
+/// Compute the effective transcript column width in `rem` from the scroll container width
+/// (falling back to viewport width on the first layout frame), accounting for horizontal
+/// column padding (`56rem * 2 = 112rem`) and clamping to `[160.0, max_col_w_rem]`.
+pub(crate) fn effective_transcript_col_w_rem(
+    scroll_w_px: f32,
+    viewport_w_px: f32,
+    scale: f32,
+    max_col_w_rem: f32,
+) -> f32 {
+    let safe_scale = scale.max(0.5);
+    let container_w_px = if scroll_w_px > 1.0 {
+        scroll_w_px
+    } else {
+        viewport_w_px
+    };
+    let avail_rem = (container_w_px / safe_scale) - 112.0;
+    let upper = max_col_w_rem.max(160.0);
+    avail_rem.clamp(160.0, upper)
+}
+
 /// Full-page Transcript tab body rendered directly inside the centered note column.
 /// Virtualized: only builds GPUI elements for bubbles overlapping the visible viewport (+overscan).
 #[allow(clippy::too_many_arguments)]
@@ -3488,6 +3508,7 @@ pub fn render_transcript_page(
     live_bubble_size: (f32, f32),
     live_bubble_target: &std::cell::Cell<(f32, f32)>,
     scroll_handle: &ScrollHandle,
+    col_w_rem: f32,
     layout_cache: &TranscriptLayoutCache,
     row_heights: Rc<RefCell<TranscriptRowHeights>>,
     pinned_ts_idx: Option<usize>,
@@ -3499,10 +3520,10 @@ pub fn render_transcript_page(
     let has_query = !search_query.is_empty();
 
     let mic_bubble_bg = t.accent_bg;
-    let col_w = 610.0_f32;
     let line_h_rem = 19.5_f32;
     let min_bubble_w = 48.0_f32;
     let min_bubble_h = line_h_rem + 16.0; // 1 line (19.5) + py(8) * 2 = 35.5
+    let col_w = col_w_rem.max(min_bubble_w + 24.0);
 
     // Compute exact target (width, height) for the live streaming bubble (hugs text up to 560px)
     let live_ch = if is_recording {
@@ -3998,8 +4019,9 @@ pub fn render_transcript_page(
 
             let bubble_body: AnyElement = if let Some(txt) = partial_opt {
                 div()
-                    .w(rem(target_inner_w))
-                    .flex_shrink_0()
+                    .w_full()
+                    .max_w(rem(target_inner_w))
+                    .min_w(px(0.))
                     .flex()
                     .flex_row()
                     .flex_wrap()
@@ -4028,12 +4050,14 @@ pub fn render_transcript_page(
             el.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .flex()
                     .flex_row()
                     .justify_start()
                     .child(
                         div()
                             .w(rem(display_w))
+                            .max_w_full()
                             .h(rem(display_h))
                             .overflow_hidden()
                             .px(rem(10.))
@@ -4565,5 +4589,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn effective_transcript_col_w_rem_adapts_to_narrow_viewports_and_200_scale() {
+        // Wide window at 100% scale caps cleanly at max_col_w_rem (610)
+        assert_eq!(effective_transcript_col_w_rem(900.0, 1200.0, 1.0, 610.0), 610.0);
+        // 200% scale on 1200px scroll container: 1200/2 - 112 = 488 rem (< 610)
+        assert_eq!(effective_transcript_col_w_rem(1200.0, 1200.0, 2.0, 610.0), 488.0);
+        // 200% scale on narrow 760px window: 760/2 - 112 = 268 rem
+        assert_eq!(effective_transcript_col_w_rem(760.0, 760.0, 2.0, 610.0), 268.0);
+        // First-frame fallback when scroll_w_px == 0 uses viewport_w_px
+        assert_eq!(effective_transcript_col_w_rem(0.0, 760.0, 2.0, 610.0), 268.0);
+        // Ultra-narrow viewport clamps to minimum safe column width (160 rem)
+        assert_eq!(effective_transcript_col_w_rem(400.0, 400.0, 2.0, 610.0), 160.0);
     }
 }

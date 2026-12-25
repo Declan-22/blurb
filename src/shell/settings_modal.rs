@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, deferred, div, prelude::*, px,
-    rgba, svg,
+    AnyElement, FontWeight, MouseButton, ScrollHandle, WeakEntity, Window, deferred, div,
+    prelude::*, px, rgba, svg,
 };
 
 use super::overlay_manager::SettingsModalControl;
@@ -30,7 +30,17 @@ pub enum DictField {
     Aliases,
 }
 
-pub const UI_SCALE_STEPS: &[f32] = &[0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.25];
+pub const UI_SCALE_STEPS: &[f32] = &[
+    0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.25, 1.35, 1.50, 1.75, 2.00,
+];
+pub const UI_SCALE_MIN: f32 = UI_SCALE_STEPS[0];
+pub const UI_SCALE_MAX: f32 = UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1];
+
+/// Clamp a persisted or requested UI scale factor to the supported `UI_SCALE_STEPS` range.
+#[inline]
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+}
 
 const APPEARANCE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -109,8 +119,13 @@ pub fn render_settings_modal(
     focused_control: Option<SettingsModalControl>,
     progress: f32,
     fades: &HashMap<String, f32>,
+    window: &Window,
 ) -> AnyElement {
     let p = progress.clamp(0.0, 1.0);
+    let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
+    let vp = window.viewport_size();
+    let avail_w_rem = ((vp.width.as_f32() - 32.0).max(200.0)) / scale;
+    let stacked_nav = avail_w_rem < 520.0;
     let is_dark = mode == ThemeMode::Dark;
     let scale_pct = (ui_scale * 100.0).round() as i32;
     let can_dec = ui_scale > UI_SCALE_STEPS[0] + 0.005;
@@ -196,6 +211,7 @@ pub fn render_settings_modal(
             .occlude()
             .absolute()
             .inset_0()
+            .p(px(16.))
             .bg(rgba(with_alpha(
                 0x000000ff,
                 (if t.is_dark() { 0.22 } else { 0.12 }) * p,
@@ -213,8 +229,13 @@ pub fn render_settings_modal(
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(rem(700.))
-                    .h(rem(440.))
+                    .w_full()
+                    .max_w(rem(700.))
+                    .h_full()
+                    .max_h(rem(440.))
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden()
                     .rounded(rem(20.))
                     .bg(rgba(t.bg_canvas))
                     .border_1()
@@ -222,12 +243,13 @@ pub fn render_settings_modal(
                     .opacity(p)
                     .p(rem(4.))
                     .flex()
-                    .flex_row()
+                    .when(stacked_nav, |el| el.flex_col())
+                    .when(!stacked_nav, |el| el.flex_row())
                     .gap(rem(4.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    // Full-height left sidebar styled identically to the main app sidebar
+                    // Navigation sidebar (vertical on wide viewports, horizontal wrapping bar on narrow/zoomed viewports)
                     .child({
                         let is_app = active_tab == SettingsTab::Appearance;
                         let is_dict = active_tab == SettingsTab::Dictionary;
@@ -238,17 +260,28 @@ pub fn render_settings_modal(
                         let root_dict_h = root.clone();
                         let root_dict_c = root.clone();
                         div()
-                            .w(rem(176.))
-                            .h_full()
-                            .flex_shrink_0()
+                            .when(stacked_nav, |el| {
+                                el.w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(rem(4.))
+                            })
+                            .when(!stacked_nav, |el| {
+                                el.w(rem(176.))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rem(2.))
+                            })
                             .rounded(rem(16.))
                             .bg(rgba(t.bg_sunken))
                             .border_1()
                             .border_color(rgba(t.border_subtle))
                             .p(rem(4.))
-                            .flex()
-                            .flex_col()
-                            .gap(rem(2.))
                             .child(
                                 div()
                                     .id("settings-nav-appearance")
@@ -372,86 +405,94 @@ pub fn render_settings_modal(
                                     ),
                             )
                     })
-                    // Right content area
+                    // Right content area (vertically scrollable when content exceeds modal bounds)
                     .child(if let Some(panel) = dict_panel {
                         panel
                     } else {
                         div()
+                            .id("settings-appearance-scroll")
                             .flex_1()
                             .min_w(px(0.))
-                            .h_full()
-                            .p(rem(14.))
-                            .flex()
-                            .flex_col()
-                            .gap(rem(8.))
-                            .child(
-                                div()
-                                    .pl(rem(10.))
-                                    .font_family(FONT_UI)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_size(rem(13.))
-                                    .text_color(rgba(t.text_muted))
-                                    .child("Appearance"),
-                            )
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .w_full()
-                                    .rounded(rem(16.))
-                                    .bg(rgba(t.bg_elevated))
-                                    .border_1()
-                                    .border_color(rgba(t.border_color))
-                                    .overflow_hidden()
+                                    .p(rem(14.))
                                     .flex()
                                     .flex_col()
-                                    // Row 1: Theme
+                                    .gap(rem(8.))
                                     .child(
                                         div()
-                                            .id("settings-row-theme")
-                                            .px(rem(14.))
-                                            .py(rem(12.))
-                                            .rounded_t(rem(15.))
+                                            .pl(rem(10.))
+                                            .font_family(FONT_UI)
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_size(rem(13.))
+                                            .text_color(rgba(t.text_muted))
+                                            .child("Appearance"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .rounded(rem(16.))
                                             .bg(rgba(t.bg_elevated))
+                                            .border_1()
+                                            .border_color(rgba(t.border_color))
+                                            .overflow_hidden()
                                             .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(rem(12.))
+                                            .flex_col()
+                                            // Row 1: Theme
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
+                                                    .id("settings-row-theme")
+                                                    .px(rem(14.))
+                                                    .py(rem(12.))
+                                                    .rounded_t(rem(15.))
+                                                    .bg(rgba(t.bg_elevated))
                                                     .flex()
                                                     .flex_row()
+                                                    .flex_wrap()
                                                     .items_center()
+                                                    .justify_between()
                                                     .gap(rem(10.))
                                                     .child(
                                                         div()
-                                                            .w(rem(30.))
-                                                            .h(rem(30.))
-                                                            .rounded(rem(8.))
-                                                            .bg(rgba(t.bg_canvas))
-                                                            .border_1()
-                                                            .border_color(rgba(t.border_subtle))
-                                                            .flex_shrink_0()
+                                                            .flex_1()
+                                                            .min_w(rem(140.))
                                                             .flex()
+                                                            .flex_row()
                                                             .items_center()
-                                                            .justify_center()
+                                                            .gap(rem(10.))
                                                             .child(
-                                                                svg()
-                                                                    .data(THEME_SVG)
-                                                                    .w(rem(16.))
-                                                                    .h(rem(16.))
-                                                                    .text_color(rgba(
-                                                                        t.text_secondary,
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .h(rem(30.))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .justify_center()
+                                                                div()
+                                                                    .w(rem(30.))
+                                                                    .h(rem(30.))
+                                                                    .rounded(rem(8.))
+                                                                    .bg(rgba(t.bg_canvas))
+                                                                    .border_1()
+                                                                    .border_color(rgba(t.border_subtle))
+                                                                    .flex_shrink_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(
+                                                                        svg()
+                                                                            .data(THEME_SVG)
+                                                                            .w(rem(16.))
+                                                                            .h(rem(16.))
+                                                                            .text_color(rgba(
+                                                                                t.text_secondary,
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.))
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .justify_center()
                                                             .child(
                                                                 div()
                                                                     .font_family(FONT_UI)
@@ -701,13 +742,14 @@ pub fn render_settings_modal(
                                             .bg(rgba(t.bg_elevated))
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
-                                            .gap(rem(12.))
+                                            .gap(rem(10.))
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .min_w(px(0.))
+                                                    .min_w(rem(140.))
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
@@ -736,7 +778,8 @@ pub fn render_settings_modal(
                                                     )
                                                     .child(
                                                         div()
-                                                            .h(rem(30.))
+                                                            .flex_1()
+                                                            .min_w(px(0.))
                                                             .flex()
                                                             .flex_col()
                                                             .justify_center()
@@ -1014,17 +1057,17 @@ pub fn render_settings_modal(
                                             .id("settings-row-hide-tabs")
                                             .px(rem(14.))
                                             .py(rem(12.))
-                                            .rounded_b(rem(15.))
                                             .bg(rgba(t.bg_elevated))
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
-                                            .gap(rem(12.))
+                                            .gap(rem(10.))
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .min_w(px(0.))
+                                                    .min_w(rem(140.))
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
@@ -1053,7 +1096,8 @@ pub fn render_settings_modal(
                                                     )
                                                     .child(
                                                         div()
-                                                            .h(rem(30.))
+                                                            .flex_1()
+                                                            .min_w(px(0.))
                                                             .flex()
                                                             .flex_col()
                                                             .justify_center()
@@ -1158,13 +1202,17 @@ pub fn render_settings_modal(
                                             .id("settings-row-close-tray")
                                             .px(rem(14.))
                                             .py(rem(12.))
+                                            .rounded_b(rem(15.))
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
-                                            .gap(rem(12.))
+                                            .gap(rem(10.))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w(rem(140.))
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
@@ -1193,10 +1241,11 @@ pub fn render_settings_modal(
                                                     )
                                                     .child(
                                                         div()
-                                                            .h(rem(30.))
+                                                            .flex_1()
+                                                            .min_w(px(0.))
                                                             .flex()
                                                             .flex_col()
-                                                            .justify_between()
+                                                            .justify_center()
                                                             .child(
                                                                 div()
                                                                     .font_family(FONT_UI)
@@ -1289,8 +1338,9 @@ pub fn render_settings_modal(
                                                     ),
                                             ),
                                     ),
-                            )
-                            .into_any_element()
+                            ),
+                        )
+                        .into_any_element()
                     }),
             ),
     )
@@ -1378,9 +1428,12 @@ fn render_dictionary_tab(
     let root_term_m = root.clone();
 
     div()
+        .id("settings-dict-panel-scroll")
         .flex_1()
         .min_w(px(0.))
-        .h_full()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .p(rem(14.))
         .flex()
         .flex_col()
@@ -1525,20 +1578,21 @@ fn render_dictionary_tab(
                         .w_full()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(rem(6.))
-                        .child(render_input(
+                        .child(div().flex_1().min_w(rem(130.)).child(render_input(
                             "dict-input-hint",
                             DictField::Hint,
                             dict_hint,
                             "Context hint (optional)",
-                        ))
-                        .child(render_input(
+                        )))
+                        .child(div().flex_1().min_w(rem(130.)).child(render_input(
                             "dict-input-aliases",
                             DictField::Aliases,
                             dict_aliases,
                             "Sounds like (comma-separated)",
-                        )),
+                        ))),
                 ),
         )
         // Saved terms list card
@@ -1547,7 +1601,7 @@ fn render_dictionary_tab(
                 .id("settings-dict-list")
                 .track_scroll(dict_scroll)
                 .flex_1()
-                .min_h(px(0.))
+                .min_h(rem(120.))
                 .w_full()
                 .rounded(rem(16.))
                 .bg(rgba(t.bg_elevated))
@@ -1723,3 +1777,35 @@ fn render_dictionary_tab(
         )
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_scale_steps_span_85_to_200_percent_monotonically() {
+        assert_eq!(UI_SCALE_MIN, 0.85);
+        assert_eq!(UI_SCALE_MAX, 2.00);
+        assert!(UI_SCALE_STEPS.contains(&1.00));
+        assert!(UI_SCALE_STEPS.contains(&1.50));
+        assert!(UI_SCALE_STEPS.contains(&2.00));
+        for pair in UI_SCALE_STEPS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "UI_SCALE_STEPS must be strictly increasing: {:?}",
+                pair
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_ui_scale_preserves_values_up_to_200_percent() {
+        assert_eq!(clamp_ui_scale(0.50), 0.85);
+        assert_eq!(clamp_ui_scale(0.85), 0.85);
+        assert_eq!(clamp_ui_scale(1.00), 1.00);
+        assert_eq!(clamp_ui_scale(1.50), 1.50);
+        assert_eq!(clamp_ui_scale(2.00), 2.00);
+        assert_eq!(clamp_ui_scale(2.50), 2.00);
+    }
+}
+

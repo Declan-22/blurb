@@ -50,9 +50,11 @@ pub fn render_event_popover(
 
     // Clamp popover inside the window viewport near the anchored `@date` chip
     let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
-    let pop_w = 264.0 * scale;
-    let pop_h = if show_end_row { 420.0 } else { 382.0 } * scale;
     let vp = window.viewport_size();
+    let max_w_px = (vp.width.as_f32() - 24.0).max(200.0);
+    let max_h_px = (vp.height.as_f32() - 56.0).max(200.0);
+    let pop_w = (264.0 * scale).min(max_w_px);
+    let pop_h = (if show_end_row { 420.0 } else { 382.0 } * scale).min(max_h_px);
     let (left_px, top_px) = if let Some((ax, ay)) = state.anchor {
         let lx = ax.clamp(12.0, (vp.width.as_f32() - pop_w - 12.0).max(12.0));
         let ty = if ay + pop_h + 12.0 > vp.height.as_f32() {
@@ -98,6 +100,10 @@ pub fn render_event_popover(
                     .left(px(left_px))
                     .top(px(top_px))
                     .w(rem(264.))
+                    .max_w(px(max_w_px))
+                    .max_h(px(max_h_px))
+                    .overflow_y_scroll()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .rounded(rem(12.))
                     .bg(rgba(t.bg_canvas))
                     .border_1()

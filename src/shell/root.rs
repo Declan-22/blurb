@@ -44,7 +44,7 @@ use super::pages::{
     CollectionDisplayCache, CollectionKind, render_collection_page, render_models_page,
 };
 use super::settings_modal::{
-    DictField, SettingsTab, UI_SCALE_STEPS, render_settings_modal,
+    DictField, SettingsTab, UI_SCALE_STEPS, clamp_ui_scale, render_settings_modal,
 };
 use super::sidebar::{
     SIDEBAR_WIDTH, SidebarItemMenu, SidebarMenuTarget, render_sidebar, render_sidebar_item_menu,
@@ -55,8 +55,9 @@ use super::text_field::TextFieldState;
 use super::transcript_card::{
     DEFAULT_TRANSCRIPT_RAIL_WIDTH, MAX_TRANSCRIPT_RAIL_WIDTH, MIN_TRANSCRIPT_RAIL_WIDTH,
     TranscriptLayoutCache, TranscriptRowHeights, compute_sticky_timestamp_from_marks,
-    render_live_waveform, render_recording_settings_modal, render_transcript_header_actions,
-    render_transcript_jump_pill, render_transcript_page, render_transcript_selection_pill,
+    effective_transcript_col_w_rem, render_live_waveform, render_recording_settings_modal,
+    render_transcript_header_actions, render_transcript_jump_pill, render_transcript_page,
+    render_transcript_selection_pill,
 };
 use super::tooltip::render_anchored_tooltip;
 use crate::diarize::{
@@ -785,7 +786,7 @@ impl RootView {
         let ui_scale = store
             .get("ui.scale")
             .and_then(|v| v.parse::<f32>().ok())
-            .map(|s| s.clamp(0.85, 1.25))
+            .map(clamp_ui_scale)
             .unwrap_or(1.0);
         let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
         let close_to_tray = store.get("ui.close_to_tray").as_deref() != Some("0");
@@ -2708,7 +2709,7 @@ impl RootView {
     }
 
     pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        let clamped = scale.clamp(UI_SCALE_STEPS[0], UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1]);
+        let clamped = clamp_ui_scale(scale);
         self.ui_scale = clamped;
         self.invalidate_note_block_layout();
         self.store.set("ui.scale", &format!("{clamped:.2}"));
@@ -10807,12 +10808,18 @@ impl RootView {
                 let _scroll_vp_top = self.meeting_scroll.bounds().origin.y.as_f32();
                 // Refresh transcript layout/search/timestamp cache once per frame before computing
                 // sticky timestamp and rendering the virtualized transcript page.
+                let effective_transcript_col_w = effective_transcript_col_w_rem(
+                    self.meeting_scroll.bounds().size.width.as_f32(),
+                    window.viewport_size().width.as_f32(),
+                    scale,
+                    self.note_col_width,
+                );
                 if self.view_mode == NoteViewMode::Transcript {
                     self.transcript_layout_cache.borrow_mut().ensure_fresh(
                         &self.segments,
                         self.transcript_segments_gen,
                         &self.transcript_search_query,
-                        self.note_col_width,
+                        effective_transcript_col_w,
                         &mut self.transcript_row_heights.borrow_mut(),
                     );
                 }
@@ -10972,6 +10979,7 @@ impl RootView {
                                                 self.live_bubble_size,
                                                 &self.live_bubble_target,
                                                 &self.meeting_scroll,
+                                                effective_transcript_col_w,
                                                 &cache,
                                                 self.transcript_row_heights.clone(),
                                                 pinned_ts_idx,
@@ -12443,6 +12451,7 @@ impl Render for RootView {
                     vis_ctrl,
                     settings_modal_progress,
                     &self.fades,
+                    window,
                 ))
             })
             .when_some(self.speaker_merge_modal.as_ref(), |el, modal| {

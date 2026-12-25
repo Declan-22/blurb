@@ -8,6 +8,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::overlay_manager::{CreateModalControl, DeleteModalControl, SpeakerMergeControl};
 use super::root::RootView;
@@ -536,6 +537,7 @@ pub fn render_create_modal(
             .flex()
             .items_center()
             .justify_center()
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss create modal on outside press
             .on_mouse_down(MouseButton::Left, {
                 let root = root.clone();
                 move |_, _, cx| {
@@ -558,6 +560,7 @@ pub fn render_create_modal(
                     .flex()
                     .flex_col()
                     .gap(rem(8.))
+                    // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open modal sub-popovers on card press and stop propagation to modal backdrop
                     .on_mouse_down(MouseButton::Left, {
                         let root = root.clone();
                         move |_, _, cx| {
@@ -614,12 +617,11 @@ pub fn render_create_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ =
                                                 root.update(cx, |r, cx| r.close_create_modal(cx));
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child(
@@ -676,6 +678,7 @@ pub fn render_create_modal(
                                     .items_center()
                                     .gap(rem(7.))
                                     .cursor_text()
+                                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): focus modal name text input on press
                                     .on_mouse_down(MouseButton::Left, {
                                         let root = root.clone();
                                         move |_, _, cx| {
@@ -712,13 +715,12 @@ pub fn render_create_modal(
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, {
+                                            .on_clickable({
                                                 let root = root.clone();
                                                 move |_, _, cx| {
                                                     let _ = root.update(cx, |r, cx| {
                                                         r.toggle_modal_icon_picker(cx)
                                                     });
-                                                    cx.stop_propagation();
                                                 }
                                             })
                                             .child(
@@ -930,13 +932,12 @@ pub fn render_create_modal(
                                                 });
                                             }
                                         })
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.toggle_modal_space_dropdown(cx)
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -1054,13 +1055,12 @@ pub fn render_create_modal(
                                                 });
                                             }
                                         })
-                                        .on_mouse_down(MouseButton::Left, {
+                                        .on_clickable({
                                             let root = root.clone();
                                             move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.toggle_modal_template_dropdown(cx)
                                                 });
-                                                cx.stop_propagation();
                                             }
                                         })
                                         .child(
@@ -1162,12 +1162,11 @@ pub fn render_create_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ =
                                                 root.update(cx, |r, cx| r.close_create_modal(cx));
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child("Cancel"),
@@ -1217,14 +1216,13 @@ pub fn render_create_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             if can_submit {
                                                 let _ = root
                                                     .update(cx, |r, cx| r.submit_create_modal(cx));
                                             }
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child(submit_label),
@@ -1295,6 +1293,7 @@ fn render_icon_color_popover(
             .flex()
             .flex_col()
             .gap(rem(7.))
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent icon popover press from reaching modal card
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Compact squircle color chips (11 speaker colors or 2x10 tag colors)
             .child(
@@ -1357,11 +1356,10 @@ fn render_icon_color_popover(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_c.update(cx, |r, cx| {
                                                 r.set_modal_color(idx, cx)
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .when(is_sel, |el| {
                                             el.child(
@@ -1422,11 +1420,10 @@ fn render_icon_color_popover(
                                                 el.border_1().border_color(rgba(t_copy.accent))
                                             })
                                             .hover(|s| s.bg(rgba(t_copy.bg_hover)))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root.update(cx, |r, cx| {
                                                     r.set_modal_icon(&icon_name, cx)
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child(
                                                 svg()
@@ -1474,6 +1471,7 @@ fn render_space_dropdown(
             .opacity(progress.clamp(0.0, 1.0))
             .flex()
             .flex_col()
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent space dropdown press from reaching modal card
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(spaces.iter().enumerate().map(|(i, sp)| {
                 let sid = sp.id;
@@ -1509,9 +1507,8 @@ fn render_space_dropdown(
                             r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
                         });
                     })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    .on_clickable(move |_, _, cx| {
                         let _ = root_c.update(cx, |r, cx| r.set_modal_space(sid, cx));
-                        cx.stop_propagation();
                     })
                     .child(
                         div()
@@ -1574,6 +1571,7 @@ fn render_template_dropdown(
             .opacity(progress.clamp(0.0, 1.0))
             .flex()
             .flex_col()
+            // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent template dropdown press from reaching modal card
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(NOTE_TEMPLATES.iter().enumerate().map(|(i, tpl)| {
                 let tid = tpl.id;
@@ -1609,9 +1607,8 @@ fn render_template_dropdown(
                             r.animate_fade(&opt_key, if *hovered { 1.0 } else { 0.0 }, cx);
                         });
                     })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    .on_clickable(move |_, _, cx| {
                         let _ = root_c.update(cx, |r, cx| r.set_modal_template(tid, cx));
-                        cx.stop_propagation();
                     })
                     .child(
                         div()
@@ -1683,6 +1680,7 @@ pub fn render_delete_confirm_modal(
             .flex()
             .items_center()
             .justify_center()
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss delete confirmation modal on outside press
             .on_mouse_down(MouseButton::Left, {
                 let root = root.clone();
                 move |_, _, cx| {
@@ -1705,6 +1703,7 @@ pub fn render_delete_confirm_modal(
                     .flex()
                     .flex_col()
                     .gap(rem(8.))
+                    // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent delete modal card press from dismissing backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
@@ -1755,12 +1754,11 @@ pub fn render_delete_confirm_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ =
                                                 root.update(cx, |r, cx| r.close_delete_modal(cx));
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child(
@@ -1839,12 +1837,11 @@ pub fn render_delete_confirm_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ =
                                                 root.update(cx, |r, cx| r.close_delete_modal(cx));
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child("Cancel"),
@@ -1880,13 +1877,12 @@ pub fn render_delete_confirm_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ = root.update(cx, |r, cx| {
                                                 r.confirm_delete_modal(cx);
                                             });
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child("Delete"),
@@ -2295,6 +2291,7 @@ pub fn render_speaker_merge_modal(
                     }
                 }
             })
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss speaker merge modal on outside press
             .on_mouse_down(MouseButton::Left, {
                 let root = root.clone();
                 move |_, _, cx| {
@@ -2316,6 +2313,7 @@ pub fn render_speaker_merge_modal(
                     .flex()
                     .flex_col()
                     .gap(rem(12.))
+                    // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent speaker merge modal card press from dismissing backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header + speaker breakdown chips (count badge in front with accent border bg)
                     .child(
@@ -2371,13 +2369,12 @@ pub fn render_speaker_merge_modal(
                                                     });
                                                 }
                                             })
-                                            .on_mouse_down(MouseButton::Left, {
+                                            .on_clickable({
                                                 let root = root.clone();
                                                 move |_, _, cx| {
                                                     let _ = root.update(cx, |r, cx| {
                                                         r.close_speaker_merge_modal(cx);
                                                     });
-                                                    cx.stop_propagation();
                                                 }
                                             })
                                             .child(
@@ -2582,18 +2579,14 @@ pub fn render_speaker_merge_modal(
                                                             );
                                                         });
                                                     })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_c.update(cx, |r, cx| {
-                                                                r.set_speaker_merge_target(
-                                                                    SpeakerMergeTarget::NewSpeaker,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_c.update(cx, |r, cx| {
+                                                            r.set_speaker_merge_target(
+                                                                SpeakerMergeTarget::NewSpeaker,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
                                                     .child(
                                                         div()
                                                             .w(rem(22.))
@@ -2679,18 +2672,14 @@ pub fn render_speaker_merge_modal(
                                                             );
                                                         });
                                                     })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_c.update(cx, |r, cx| {
-                                                                r.set_speaker_merge_target(
-                                                                    SpeakerMergeTarget::Unknown,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_c.update(cx, |r, cx| {
+                                                            r.set_speaker_merge_target(
+                                                                SpeakerMergeTarget::Unknown,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
                                                     .child(
                                                         div()
                                                             .w(rem(22.))
@@ -2785,20 +2774,16 @@ pub fn render_speaker_merge_modal(
                                                                 );
                                                             });
                                                         })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, _, cx| {
-                                                                let _ = root_c.update(cx, |r, cx| {
-                                                                    r.set_speaker_merge_target(
-                                                                        SpeakerMergeTarget::SavedSpeaker(
-                                                                            sp_id,
-                                                                        ),
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                                cx.stop_propagation();
-                                                            },
-                                                        )
+                                                        .on_clickable(move |_, _, cx| {
+                                                            let _ = root_c.update(cx, |r, cx| {
+                                                                r.set_speaker_merge_target(
+                                                                    SpeakerMergeTarget::SavedSpeaker(
+                                                                        sp_id,
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        })
                                                         .child(
                                                             div()
                                                                 .w(rem(22.))
@@ -2928,22 +2913,17 @@ pub fn render_speaker_merge_modal(
                                                                     );
                                                                 });
                                                             })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ =
-                                                                        root_c.update(cx, |r, cx| {
-                                                                            r.set_speaker_merge_target(
-                                                                                SpeakerMergeTarget::TranscriptSpeaker {
-                                                                                    label: lbl_c.clone(),
-                                                                                    color_idx: cidx,
-                                                                                },
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_c.update(cx, |r, cx| {
+                                                                    r.set_speaker_merge_target(
+                                                                        SpeakerMergeTarget::TranscriptSpeaker {
+                                                                            label: lbl_c.clone(),
+                                                                            color_idx: cidx,
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .w(rem(22.))
@@ -3064,6 +3044,7 @@ pub fn render_speaker_merge_modal(
                                                         );
                                                     });
                                                 })
+                                                // ALLOW_LEFT_MOUSE_DOWN(drag): begin speaker merge list scrollbar drag
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     move |ev, _, cx| {
@@ -3241,11 +3222,10 @@ pub fn render_speaker_merge_modal(
                                                     );
                                                 });
                                             })
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_c.update(cx, |r, cx| {
                                                     r.set_speaker_merge_scope(scope_val, cx);
                                                 });
-                                                cx.stop_propagation();
                                             })
                                             .child(
                                                 div()
@@ -3344,13 +3324,12 @@ pub fn render_speaker_merge_modal(
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, {
+                                    .on_clickable({
                                         let root = root.clone();
                                         move |_, _, cx| {
                                             let _ = root.update(cx, |r, cx| {
                                                 r.close_speaker_merge_modal(cx);
                                             });
-                                            cx.stop_propagation();
                                         }
                                     })
                                     .child("Cancel"),
@@ -3391,13 +3370,12 @@ pub fn render_speaker_merge_modal(
                                                     });
                                                 }
                                             })
-                                            .on_mouse_down(MouseButton::Left, {
+                                            .on_clickable({
                                                 let root = root.clone();
                                                 move |_, _, cx| {
                                                     let _ = root.update(cx, |r, cx| {
                                                         r.confirm_speaker_merge_modal(cx);
                                                     });
-                                                    cx.stop_propagation();
                                                 }
                                             })
                                     })

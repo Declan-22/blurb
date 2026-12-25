@@ -9,6 +9,7 @@ use gpui::{
     prelude::*, px, rgba, size as gpui_size, svg,
 };
 
+use super::ClickableControl;
 use super::root::RootView;
 use super::text_field::{TextFieldState, render_text_field_content};
 use crate::events::{EventSchedule, EventSource, HomeEventItem, format_12h};
@@ -414,11 +415,10 @@ pub fn render_home_coming_up(
                                     );
                                 });
                             })
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_clickable(move |_, _, cx| {
                                 let _ = root_today.update(cx, |r, cx| {
                                     r.set_home_calendar_date(today, cx);
                                 });
-                                cx.stop_propagation();
                             })
                             .child("Today"),
                     )
@@ -493,11 +493,10 @@ pub fn render_home_coming_up(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_prev_wk.update(cx, |r, cx| {
                                                 r.shift_home_calendar_day(-7, cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()
@@ -699,11 +698,10 @@ pub fn render_home_coming_up(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_next_wk.update(cx, |r, cx| {
                                                 r.shift_home_calendar_day(7, cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()
@@ -868,11 +866,10 @@ fn render_week_days_row(
                                 r.animate_fade(&day_key_h, if *hovered { 1.0 } else { 0.0 }, cx);
                             });
                         })
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        .on_clickable(move |_, _, cx| {
                             let _ = root_d.update(cx, |r, cx| {
                                 r.set_home_calendar_date(d, cx);
                             });
-                            cx.stop_propagation();
                         })
                 })
                 .child(
@@ -998,7 +995,7 @@ fn render_home_event_row(
                 r.animate_fade(&row_key_h, if *hovered { 1.0 } else { 0.0 }, cx);
             });
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| match &src_open {
                 EventSource::NoteBlock { meeting_id, .. } => {
                     r.open_or_focus(TabTarget::Meeting(*meeting_id), cx);
@@ -1014,7 +1011,6 @@ fn render_home_event_row(
                     );
                 }
             });
-            cx.stop_propagation();
         })
         // Left indicator: folder/space color chip aligned with the event name line
         .child(
@@ -1282,7 +1278,7 @@ fn render_day_timeline(
             blk = blk
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(with_alpha(t.accent, 0.24))))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root_c.update(cx, |r, cx| match &src {
                         EventSource::NoteBlock { meeting_id, .. } => {
                             r.open_or_focus(TabTarget::Meeting(*meeting_id), cx);
@@ -1298,7 +1294,6 @@ fn render_day_timeline(
                             );
                         }
                     });
-                    cx.stop_propagation();
                 });
         }
         grid = grid.child(blk);
@@ -1516,6 +1511,7 @@ pub fn render_event_modal(
             .flex()
             .items_center()
             .justify_center()
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): clicking outside event modal closes it
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let _ = root_bg.update(cx, |r, cx| r.close_event_modal(cx));
                 cx.stop_propagation();
@@ -1536,6 +1532,7 @@ pub fn render_event_modal(
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside event modal card from closing it
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -1624,14 +1621,13 @@ pub fn render_event_modal(
                                     } else {
                                         t.text_muted
                                     }))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_chk_tog.update(cx, |r, cx| {
                                             if let Some(m) = r.event_modal.as_mut() {
                                                 m.checkable = !m.checkable;
                                             }
                                             cx.notify();
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .child("Checkbox"),
                             )
@@ -1646,10 +1642,9 @@ pub fn render_event_modal(
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(t.bg_hover)))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ =
                                             root_close.update(cx, |r, cx| r.close_event_modal(cx));
-                                        cx.stop_propagation();
                                     })
                                     .child(
                                         svg()
@@ -1712,23 +1707,19 @@ pub fn render_event_modal(
                                                             .justify_center()
                                                             .cursor_pointer()
                                                             .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_prev_m.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            if let Some(m) =
-                                                                                r.event_modal.as_mut()
-                                                                            {
-                                                                                m.shift_month(-1);
-                                                                            }
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_prev_m.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        if let Some(m) =
+                                                                            r.event_modal.as_mut()
+                                                                        {
+                                                                            m.shift_month(-1);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(
                                                                 svg()
                                                                     .data(CHEVRON_LEFT_SVG)
@@ -1756,23 +1747,19 @@ pub fn render_event_modal(
                                                             .justify_center()
                                                             .cursor_pointer()
                                                             .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_next_m.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            if let Some(m) =
-                                                                                r.event_modal.as_mut()
-                                                                            {
-                                                                                m.shift_month(1);
-                                                                            }
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_next_m.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        if let Some(m) =
+                                                                            r.event_modal.as_mut()
+                                                                        {
+                                                                            m.shift_month(1);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(
                                                                 svg()
                                                                     .data(CHEVRON_RIGHT_SVG)
@@ -1809,23 +1796,19 @@ pub fn render_event_modal(
                                                     } else {
                                                         t.text_muted
                                                     }))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_range.update(cx, |r, cx| {
-                                                                if let Some(m) =
-                                                                    r.event_modal.as_mut()
-                                                                {
-                                                                    m.range_mode = !m.range_mode;
-                                                                    if !m.range_mode {
-                                                                        m.end_date = None;
-                                                                    }
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_range.update(cx, |r, cx| {
+                                                            if let Some(m) =
+                                                                r.event_modal.as_mut()
+                                                            {
+                                                                m.range_mode = !m.range_mode;
+                                                                if !m.range_mode {
+                                                                    m.end_date = None;
                                                                 }
-                                                                cx.notify();
-                                                            });
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
                                                     .child("Range"),
                                             ),
                                     )
@@ -1926,25 +1909,21 @@ pub fn render_event_modal(
                                                             })
                                                             .text_size(rem(12.))
                                                             .text_color(rgba(fg))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_d.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            if let Some(m) =
-                                                                                r.event_modal.as_mut()
-                                                                            {
-                                                                                m.pick_date(
-                                                                                    cell_date,
-                                                                                );
-                                                                            }
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_d.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        if let Some(m) =
+                                                                            r.event_modal.as_mut()
+                                                                        {
+                                                                            m.pick_date(
+                                                                                cell_date,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(cell_date.day().to_string())
                                                     }),
                                                 )
@@ -2046,28 +2025,24 @@ pub fn render_event_modal(
                                                             } else {
                                                                 t.text_muted
                                                             }))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_time_tog.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            if let Some(m) =
-                                                                                r.event_modal.as_mut()
-                                                                            {
-                                                                                m.has_time =
-                                                                                    !m.has_time;
-                                                                                if m.has_time {
-                                                                                    m.has_date =
-                                                                                        true;
-                                                                                }
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_time_tog.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        if let Some(m) =
+                                                                            r.event_modal.as_mut()
+                                                                        {
+                                                                            m.has_time =
+                                                                                !m.has_time;
+                                                                            if m.has_time {
+                                                                                m.has_date =
+                                                                                    true;
                                                                             }
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(if state.has_time {
                                                                 "Timed"
                                                             } else {
@@ -2118,25 +2093,21 @@ pub fn render_event_modal(
                                                                 .font_family(FONT_UI)
                                                                 .text_size(rem(11.5))
                                                                 .text_color(rgba(t.text_muted))
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    move |_, _, cx| {
-                                                                        let _ = root_et_tog.update(
-                                                                            cx,
-                                                                            |r, cx| {
-                                                                                if let Some(m) = r
-                                                                                    .event_modal
-                                                                                    .as_mut()
-                                                                                {
-                                                                                    m.has_end_time =
-                                                                                        true;
-                                                                                }
-                                                                                cx.notify();
-                                                                            },
-                                                                        );
-                                                                        cx.stop_propagation();
-                                                                    },
-                                                                )
+                                                                .on_clickable(move |_, _, cx| {
+                                                                    let _ = root_et_tog.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            if let Some(m) = r
+                                                                                .event_modal
+                                                                                .as_mut()
+                                                                            {
+                                                                                m.has_end_time =
+                                                                                    true;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                })
                                                                 .child("+ End time")
                                                                 .into_any_element()
                                                         }),
@@ -2237,15 +2208,11 @@ pub fn render_event_modal(
                                                 .font_family(FONT_UI)
                                                 .text_size(rem(12.))
                                                 .text_color(rgba(t.text_secondary))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        let _ = root_open_note.update(cx, |r, cx| {
-                                                            r.open_event_modal_source_note(cx);
-                                                        });
-                                                        cx.stop_propagation();
-                                                    },
-                                                )
+                                                .on_clickable(move |_, _, cx| {
+                                                    let _ = root_open_note.update(cx, |r, cx| {
+                                                        r.open_event_modal_source_note(cx);
+                                                    });
+                                                })
                                                 .child("Open note"),
                                         )
                                     })
@@ -2263,21 +2230,17 @@ pub fn render_event_modal(
                                                 .font_family(FONT_UI)
                                                 .text_size(rem(12.))
                                                 .text_color(rgba(t.text_muted))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        let _ = root_clear.update(cx, |r, cx| {
-                                                            if let Some(m) = r.event_modal.as_mut()
-                                                            {
-                                                                m.has_date = false;
-                                                                m.has_time = false;
-                                                                m.end_date = None;
-                                                            }
-                                                            r.save_event_modal(cx);
-                                                        });
-                                                        cx.stop_propagation();
-                                                    },
-                                                )
+                                                .on_clickable(move |_, _, cx| {
+                                                    let _ = root_clear.update(cx, |r, cx| {
+                                                        if let Some(m) = r.event_modal.as_mut()
+                                                        {
+                                                            m.has_date = false;
+                                                            m.has_time = false;
+                                                            m.end_date = None;
+                                                        }
+                                                        r.save_event_modal(cx);
+                                                    });
+                                                })
                                                 .child("Clear date"),
                                         )
                                     })
@@ -2295,15 +2258,11 @@ pub fn render_event_modal(
                                                 .font_family(FONT_UI)
                                                 .text_size(rem(12.))
                                                 .text_color(rgba(t.error))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        let _ = root_del.update(cx, |r, cx| {
-                                                            r.open_delete_event_modal(cx);
-                                                        });
-                                                        cx.stop_propagation();
-                                                    },
-                                                )
+                                                .on_clickable(move |_, _, cx| {
+                                                    let _ = root_del.update(cx, |r, cx| {
+                                                        r.open_delete_event_modal(cx);
+                                                    });
+                                                })
                                                 .child("Delete"),
                                         )
                                     }),
@@ -2327,10 +2286,9 @@ pub fn render_event_modal(
                                             .font_family(FONT_UI)
                                             .text_size(rem(12.5))
                                             .text_color(rgba(t.text_secondary))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_cancel
                                                     .update(cx, |r, cx| r.close_event_modal(cx));
-                                                cx.stop_propagation();
                                             })
                                             .child("Cancel"),
                                     )
@@ -2349,10 +2307,9 @@ pub fn render_event_modal(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(rem(12.5))
                                             .text_color(rgba(0xFFFFFFff))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            .on_clickable(move |_, _, cx| {
                                                 let _ = root_save
                                                     .update(cx, |r, cx| r.save_event_modal(cx));
-                                                cx.stop_propagation();
                                             })
                                             .child("Save"),
                                     ),
@@ -2387,9 +2344,8 @@ fn render_quick_pill(
         .font_family(FONT_UI)
         .text_size(rem(11.))
         .text_color(rgba(t.text_secondary))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |r, cx| on_click(r, cx));
-            cx.stop_propagation();
         })
         .child(label)
         .into_any_element()
@@ -2426,7 +2382,7 @@ fn render_time_stepper(
                 .font_family(FONT_MONO)
                 .text_size(rem(12.))
                 .text_color(rgba(t.text_muted))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root_dec.update(cx, |r, cx| {
                         if let Some(m) = r.event_modal.as_mut() {
                             if is_start {
@@ -2437,7 +2393,6 @@ fn render_time_stepper(
                         }
                         cx.notify();
                     });
-                    cx.stop_propagation();
                 })
                 .child("−"),
         )
@@ -2462,7 +2417,7 @@ fn render_time_stepper(
                 .font_family(FONT_MONO)
                 .text_size(rem(12.))
                 .text_color(rgba(t.text_muted))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_clickable(move |_, _, cx| {
                     let _ = root_inc.update(cx, |r, cx| {
                         if let Some(m) = r.event_modal.as_mut() {
                             if is_start {
@@ -2473,7 +2428,6 @@ fn render_time_stepper(
                         }
                         cx.notify();
                     });
-                    cx.stop_propagation();
                 })
                 .child("+"),
         )

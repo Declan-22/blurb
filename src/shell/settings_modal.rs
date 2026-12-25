@@ -8,6 +8,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::overlay_manager::SettingsModalControl;
 use super::render_dashed_divider;
 use super::root::RootView;
@@ -241,6 +242,7 @@ pub fn render_settings_modal(
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): clicking outside settings modal closes it
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let _ = root_bg.update(cx, |r, cx| r.close_settings(cx));
                 cx.stop_propagation();
@@ -265,6 +267,7 @@ pub fn render_settings_modal(
                     .when(stacked_nav, |el| el.flex_col())
                     .when(!stacked_nav, |el| el.flex_row())
                     .gap(rem(4.))
+                    // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): keep clicks inside settings modal card from closing it
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -331,11 +334,10 @@ pub fn render_settings_modal(
                                             );
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_app_c.update(cx, |r, cx| {
                                             r.set_settings_tab(SettingsTab::Appearance, cx);
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .child(
                                         svg()
@@ -392,11 +394,10 @@ pub fn render_settings_modal(
                                             );
                                         });
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    .on_clickable(move |_, _, cx| {
                                         let _ = root_dict_c.update(cx, |r, cx| {
                                             r.set_settings_tab(SettingsTab::Dictionary, cx);
                                         });
-                                        cx.stop_propagation();
                                     })
                                     .child(
                                         svg()
@@ -595,21 +596,17 @@ pub fn render_settings_modal(
                                                                     },
                                                                 );
                                                             })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_light.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            r.set_theme_mode(
-                                                                                ThemeMode::Light,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_light.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        r.set_theme_mode(
+                                                                            ThemeMode::Light,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .w(rem(28.))
@@ -690,21 +687,17 @@ pub fn render_settings_modal(
                                                                     },
                                                                 );
                                                             })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                move |_, _, cx| {
-                                                                    let _ = root_dark.update(
-                                                                        cx,
-                                                                        |r, cx| {
-                                                                            r.set_theme_mode(
-                                                                                ThemeMode::Dark,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                            .on_clickable(move |_, _, cx| {
+                                                                let _ = root_dark.update(
+                                                                    cx,
+                                                                    |r, cx| {
+                                                                        r.set_theme_mode(
+                                                                            ThemeMode::Dark,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .w(rem(28.))
@@ -876,20 +869,16 @@ pub fn render_settings_modal(
                                                                         },
                                                                     );
                                                                 })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    move |_, _, cx| {
-                                                                        let _ = root_reset.update(
-                                                                            cx,
-                                                                            |r, cx| {
-                                                                                r.set_ui_scale(
-                                                                                    1.0, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                        cx.stop_propagation();
-                                                                    },
-                                                                )
+                                                                .on_clickable(move |_, _, cx| {
+                                                                    let _ = root_reset.update(
+                                                                        cx,
+                                                                        |r, cx| {
+                                                                            r.set_ui_scale(
+                                                                                1.0, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
                                                                 .child("Reset"),
                                                         )
                                                     })
@@ -962,21 +951,17 @@ pub fn render_settings_modal(
                                                                                 );
                                                                         },
                                                                     )
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        move |_, _, cx| {
-                                                                            if can_dec {
-                                                                                let _ =
-                                                                                    root_dec.update(
-                                                                                        cx,
-                                                                                        |r, cx| {
-                                                                                            r.step_ui_scale(-1, cx);
-                                                                                        },
-                                                                                    );
-                                                                            }
-                                                                            cx.stop_propagation();
-                                                                        },
-                                                                    )
+                                                                    .on_clickable(move |_, _, cx| {
+                                                                        if can_dec {
+                                                                            let _ =
+                                                                                root_dec.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.step_ui_scale(-1, cx);
+                                                                                    },
+                                                                                );
+                                                                        }
+                                                                    })
                                                                     .child("−"),
                                                             )
                                                             .child(
@@ -1048,21 +1033,17 @@ pub fn render_settings_modal(
                                                                                 );
                                                                         },
                                                                     )
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        move |_, _, cx| {
-                                                                            if can_inc {
-                                                                                let _ =
-                                                                                    root_inc.update(
-                                                                                        cx,
-                                                                                        |r, cx| {
-                                                                                            r.step_ui_scale(1, cx);
-                                                                                        },
-                                                                                    );
-                                                                            }
-                                                                            cx.stop_propagation();
-                                                                        },
-                                                                    )
+                                                                    .on_clickable(move |_, _, cx| {
+                                                                        if can_inc {
+                                                                            let _ =
+                                                                                root_inc.update(
+                                                                                    cx,
+                                                                                    |r, cx| {
+                                                                                        r.step_ui_scale(1, cx);
+                                                                                    },
+                                                                                );
+                                                                        }
+                                                                    })
                                                                     .child("+"),
                                                             ),
                                                     ),
@@ -1178,21 +1159,17 @@ pub fn render_settings_modal(
                                                     }))
                                                     .flex_shrink_0()
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_hide_tabs.update(
-                                                                cx,
-                                                                |r, cx| {
-                                                                    r.set_hide_tab_bar(
-                                                                        !hide_tab_bar,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_hide_tabs.update(
+                                                            cx,
+                                                            |r, cx| {
+                                                                r.set_hide_tab_bar(
+                                                                    !hide_tab_bar,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    })
                                                     .child(
                                                         div()
                                                             .absolute()
@@ -1323,21 +1300,17 @@ pub fn render_settings_modal(
                                                     }))
                                                     .flex_shrink_0()
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, _, cx| {
-                                                            let _ = root_close_tray.update(
-                                                                cx,
-                                                                |r, cx| {
-                                                                    r.set_close_to_tray(
-                                                                        !close_to_tray,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
+                                                    .on_clickable(move |_, _, cx| {
+                                                        let _ = root_close_tray.update(
+                                                            cx,
+                                                            |r, cx| {
+                                                                r.set_close_to_tray(
+                                                                    !close_to_tray,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    })
                                                     .child(
                                                         div()
                                                             .absolute()
@@ -1557,22 +1530,18 @@ pub fn render_settings_modal(
                                                                             );
                                                                         },
                                                                     )
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        move |_, _, cx| {
-                                                                            let _ =
-                                                                                root_click.update(
-                                                                                    cx,
-                                                                                    |r, cx| {
-                                                                                        r.set_reduce_motion_mode(
-                                                                                            opt_mode,
-                                                                                            cx,
-                                                                                        );
-                                                                                    },
-                                                                                );
-                                                                            cx.stop_propagation();
-                                                                        },
-                                                                    )
+                                                                    .on_clickable(move |_, _, cx| {
+                                                                        let _ =
+                                                                            root_click.update(
+                                                                                cx,
+                                                                                |r, cx| {
+                                                                                    r.set_reduce_motion_mode(
+                                                                                        opt_mode,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                    })
                                                                     .child(label)
                                                             },
                                                         ),
@@ -1793,12 +1762,11 @@ fn render_dictionary_tab(
                                         );
                                     });
                                 })
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_clickable(move |_, _, cx| {
                                     if can_add {
                                         let _ = root_add_c
                                             .update(cx, |r, cx| r.submit_dictionary_entry(cx));
                                     }
-                                    cx.stop_propagation();
                                 })
                                 .child(
                                     svg()
@@ -1992,11 +1960,10 @@ fn render_dictionary_tab(
                                                 );
                                             });
                                         })
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_clickable(move |_, _, cx| {
                                             let _ = root_dc.update(cx, |r, cx| {
                                                 r.open_delete_dictionary_entry_modal(eid, cx);
                                             });
-                                            cx.stop_propagation();
                                         })
                                         .child(
                                             svg()

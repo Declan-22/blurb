@@ -10,6 +10,7 @@ use gpui::{
     prelude::*, px, rgba, svg,
 };
 
+use super::ClickableControl;
 use super::root::{NoteTab, RootView};
 use super::tooltip::render_anchored_tooltip;
 use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
@@ -254,6 +255,7 @@ impl gpui::RenderOnce for TopBar {
             .relative()
             .bg(rgba(top_bg))
             .window_control_area(WindowControlArea::Drag)
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): close open app menu when clicking on the titlebar drag area
             .on_mouse_down(MouseButton::Left, {
                 let root = self.root.clone();
                 move |_, _, cx| {
@@ -440,11 +442,10 @@ fn render_menu_button(
                 });
             }
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
                 root.dismiss_toolbar_tooltip("tb-menu", cx);
                 root.toggle_menu(cx);
-                cx.stop_propagation();
             });
         })
         .child(
@@ -501,11 +502,10 @@ fn render_sidebar_button(
                 });
             }
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
                 root.dismiss_toolbar_tooltip("tb-sidebar", cx);
                 root.toggle_sidebar(cx);
-                cx.stop_propagation();
             });
         })
         .child(
@@ -568,11 +568,10 @@ fn render_settings_button(
                 });
             }
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_clickable(move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
                 root.dismiss_toolbar_tooltip("tb-settings", cx);
                 root.toggle_settings(cx);
-                cx.stop_propagation();
             });
         })
         .child(
@@ -621,13 +620,9 @@ fn render_window_controls(
             .cursor_pointer()
             .hover(|s| s.bg(rgba(t.bg_hover)));
         #[cfg(not(target_os = "windows"))]
-        let el = el
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                on_press(window, cx);
-            });
+        let el = el.on_clickable(move |_, window, cx| {
+            on_press(window, cx);
+        });
         #[cfg(target_os = "windows")]
         let _ = on_press;
         el.child(content).into_any_element()
@@ -1091,6 +1086,7 @@ impl gpui::RenderOnce for TabBar {
                                                         });
                                                     }
                                                 })
+                                                // ALLOW_LEFT_MOUSE_DOWN(drag): begin tab drag reorder on press
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     {
@@ -1212,24 +1208,20 @@ impl gpui::RenderOnce for TabBar {
                                                                 },
                                                             );
                                                         })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            move |_, _, cx| {
-                                                                let _ = root_pin_click.update(
-                                                                    cx,
-                                                                    |root, cx| {
-                                                                        root.dismiss_toolbar_tooltip(
-                                                                            "tab-unpin",
-                                                                            cx,
-                                                                        );
-                                                                        root.toggle_pin_tab(
-                                                                            tab_id, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                cx.stop_propagation();
-                                                            },
-                                                        )
+                                                        .on_clickable(move |_, _, cx| {
+                                                            let _ = root_pin_click.update(
+                                                                cx,
+                                                                |root, cx| {
+                                                                    root.dismiss_toolbar_tooltip(
+                                                                        "tab-unpin",
+                                                                        cx,
+                                                                    );
+                                                                    root.toggle_pin_tab(
+                                                                        tab_id, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        })
                                                         .child(
                                                             svg()
                                                                 .data(TAB_PIN_ICON)
@@ -1364,24 +1356,20 @@ impl gpui::RenderOnce for TabBar {
                                                                         );
                                                                     }
                                                                 })
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    move |_, _, cx| {
-                                                                        let _ = root.update(
-                                                                            cx,
-                                                                            |root, cx| {
-                                                                                root.dismiss_toolbar_tooltip(
-                                                                                    "tab-close",
-                                                                                    cx,
-                                                                                );
-                                                                                root.close_tab_by_id(
-                                                                                    tab_id, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                        cx.stop_propagation();
-                                                                    },
-                                                                )
+                                                                .on_clickable(move |_, _, cx| {
+                                                                    let _ = root.update(
+                                                                        cx,
+                                                                        |root, cx| {
+                                                                            root.dismiss_toolbar_tooltip(
+                                                                                "tab-close",
+                                                                                cx,
+                                                                            );
+                                                                            root.close_tab_by_id(
+                                                                                tab_id, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
                                                                 .child(
                                                                     svg()
                                                                         .data(TAB_CLOSE_ICON)

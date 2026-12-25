@@ -6,11 +6,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, point, prelude::*, px, rgba, size, svg,
+    AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Render, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
+    prelude::*, px, rgba, size, svg,
 };
 
+use super::ClickableControl;
 use super::render_dashed_divider;
 use super::root::RootView;
 use crate::icons::ICON_STOP;
@@ -240,13 +241,9 @@ impl Render for TrayMenuView {
                     this.hovered_idx = if *hovered { Some(idx) } else { None };
                     cx.notify();
                 }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.dispatch(cmd.clone(), window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
+                .on_clickable(cx.listener(move |this, _, window, cx| {
+                    this.dispatch(cmd.clone(), window, cx);
+                }))
                 .child(
                     svg()
                         .data(icon)

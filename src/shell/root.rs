@@ -16,6 +16,7 @@ use gpui::{
     point, prelude::*, px, rgba, size as gpui_size, svg,
 };
 
+use super::ClickableControl;
 use super::calendar_ui::{
     EventModalState, compute_home_events_height, render_home_coming_up,
 };
@@ -10161,14 +10162,10 @@ impl RootView {
                                                     );
                                                 }
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dismiss_toolbar_tooltip("vtab-notes", cx);
-                                                    this.set_view_mode(NoteViewMode::MyNotes, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
+                                            .on_clickable(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_toolbar_tooltip("vtab-notes", cx);
+                                                this.set_view_mode(NoteViewMode::MyNotes, cx);
+                                            }))
                                             .child(
                                                 div()
                                                     .w(rem(28.))
@@ -10247,24 +10244,20 @@ impl RootView {
                                                     );
                                                 }
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dismiss_toolbar_tooltip(
-                                                        "vtab-enhanced",
+                                            .on_clickable(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_toolbar_tooltip(
+                                                    "vtab-enhanced",
+                                                    cx,
+                                                );
+                                                if this.view_mode == NoteViewMode::Enhanced {
+                                                    this.toggle_enhanced_menu(cx);
+                                                } else {
+                                                    this.set_view_mode(
+                                                        NoteViewMode::Enhanced,
                                                         cx,
                                                     );
-                                                    if this.view_mode == NoteViewMode::Enhanced {
-                                                        this.toggle_enhanced_menu(cx);
-                                                    } else {
-                                                        this.set_view_mode(
-                                                            NoteViewMode::Enhanced,
-                                                            cx,
-                                                        );
-                                                    }
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
+                                                }
+                                            }))
                                             .child(
                                                 div()
                                                     .w(rem(28.))
@@ -10369,20 +10362,16 @@ impl RootView {
                                                     );
                                                 }
                                             }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dismiss_toolbar_tooltip(
-                                                        "vtab-transcript",
-                                                        cx,
-                                                    );
-                                                    this.set_view_mode(
-                                                        NoteViewMode::Transcript,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
+                                            .on_clickable(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_toolbar_tooltip(
+                                                    "vtab-transcript",
+                                                    cx,
+                                                );
+                                                this.set_view_mode(
+                                                    NoteViewMode::Transcript,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(
                                                 div()
                                                     .w(rem(28.))
@@ -10470,13 +10459,9 @@ impl RootView {
                                             cx,
                                         );
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_folder_picker(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                    .on_clickable(cx.listener(|this, _, _, cx| {
+                                        this.toggle_folder_picker(cx);
+                                    }))
                                     .child(
                                         div()
                                             .w(rem(26.))
@@ -10568,13 +10553,9 @@ impl RootView {
                                             cx,
                                         );
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.cancel_enhancement(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                    .on_clickable(cx.listener(|this, _, _, cx| {
+                                        this.cancel_enhancement(cx);
+                                    }))
                                     .child(
                                         svg()
                                             .data(ICON_ENHANCE_STOP)
@@ -10627,13 +10608,9 @@ impl RootView {
                                             cx,
                                         );
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.start_enhancement(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                    .on_clickable(cx.listener(|this, _, _, cx| {
+                                        this.start_enhancement(cx);
+                                    }))
                                     .child(
                                         svg()
                                             .data(ENHANCE_NOW_SVG)
@@ -10742,17 +10719,13 @@ impl RootView {
                                                         }
                                                     },
                                                 ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.dismiss_toolbar_tooltip(
-                                                            "rec-audio-settings",
-                                                            cx,
-                                                        );
-                                                        this.toggle_audio_settings(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
+                                                .on_clickable(cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip(
+                                                        "rec-audio-settings",
+                                                        cx,
+                                                    );
+                                                    this.toggle_audio_settings(cx);
+                                                }))
                                                 .child(render_live_waveform(
                                                     self.audio_level,
                                                     t.success,
@@ -10824,17 +10797,13 @@ impl RootView {
                                                     }
                                                 },
                                             ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dismiss_toolbar_tooltip(
-                                                        "tb-play-stop",
-                                                        cx,
-                                                    );
-                                                    this.toggle_recording(cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
+                                            .on_clickable(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_toolbar_tooltip(
+                                                    "tb-play-stop",
+                                                    cx,
+                                                );
+                                                this.toggle_recording(cx);
+                                            }))
                                             .child(
                                                 svg()
                                                     .data(if is_recording {
@@ -10950,6 +10919,7 @@ impl RootView {
                                     .cursor_text()
                                     .flex()
                                     .items_center()
+                                    // ALLOW_LEFT_MOUSE_DOWN(text-caret): place caret and start selection drag in meeting title
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -11596,6 +11566,7 @@ impl RootView {
                 .opacity(eased)
                 .flex()
                 .flex_col()
+                // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent enhanced template menu press from dismissing via root backdrop
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(NOTE_TEMPLATES.iter().enumerate().map(|(ti, tpl)| {
                     let tid = tpl.id;
@@ -11631,17 +11602,13 @@ impl RootView {
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             this.animate_fade(&hov_key, if *hovered { 1.0 } else { 0.0 }, cx);
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if is_active {
-                                    this.close_enhanced_menu(cx);
-                                } else {
-                                    this.select_meeting_template(meeting_id, tid, cx);
-                                }
-                                cx.stop_propagation();
-                            }),
-                        )
+                        .on_clickable(cx.listener(move |this, _, _, cx| {
+                            if is_active {
+                                this.close_enhanced_menu(cx);
+                            } else {
+                                this.select_meeting_template(meeting_id, tid, cx);
+                            }
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -11699,16 +11666,12 @@ impl RootView {
                                             this.clear_toolbar_tooltip_hover("enh-regen", cx);
                                         }
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.dismiss_toolbar_tooltip("enh-regen", cx);
-                                            this.clear_fades_with_prefix("enh-menu-regen");
-                                            this.close_enhanced_menu(cx);
-                                            this.start_enhancement(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                    .on_clickable(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_toolbar_tooltip("enh-regen", cx);
+                                        this.clear_fades_with_prefix("enh-menu-regen");
+                                        this.close_enhanced_menu(cx);
+                                        this.start_enhancement(cx);
+                                    }))
                                     .child(
                                         svg()
                                             .data(ICON_REGENERATE)
@@ -11782,16 +11745,12 @@ impl RootView {
                     .flex_row()
                     .items_center()
                     .gap(rem(7.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.store.update_meeting_folder(meeting_id, sid, None);
-                            this.meetings = this.store.meetings();
-                            this.mark_home_events_dirty();
-                            this.close_folder_picker(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_clickable(cx.listener(move |this, _, _, cx| {
+                        this.store.update_meeting_folder(meeting_id, sid, None);
+                        this.meetings = this.store.meetings();
+                        this.mark_home_events_dirty();
+                        this.close_folder_picker(cx);
+                    }))
                     .child(
                         svg()
                             .data(icon_by_name(&sp.icon))
@@ -11840,16 +11799,12 @@ impl RootView {
                         .flex_row()
                         .items_center()
                         .gap(rem(7.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.store.update_meeting_folder(meeting_id, sid, Some(fid));
-                                this.meetings = this.store.meetings();
-                                this.mark_home_events_dirty();
-                                this.close_folder_picker(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
+                        .on_clickable(cx.listener(move |this, _, _, cx| {
+                            this.store.update_meeting_folder(meeting_id, sid, Some(fid));
+                            this.meetings = this.store.meetings();
+                            this.mark_home_events_dirty();
+                            this.close_folder_picker(cx);
+                        }))
                         .child(
                             svg()
                                 .data(icon_by_name(&f.icon))
@@ -11890,6 +11845,7 @@ impl RootView {
                 .opacity(fade.clamp(0.0, 1.0))
                 .flex()
                 .flex_col()
+                // ALLOW_LEFT_MOUSE_DOWN(propagation-guard): prevent folder picker menu press from dismissing via root backdrop
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(rows),
         )
@@ -12546,6 +12502,7 @@ impl Render for RootView {
                     this.end_tab_reorder(cx);
                 }),
             )
+            // ALLOW_LEFT_MOUSE_DOWN(backdrop): dismiss open menus and popovers on outside canvas press
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -12808,6 +12765,7 @@ impl Render for RootView {
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                                 this.update_autoscroll_cursor(ev.position, window, cx);
                             }))
+                            // ALLOW_LEFT_MOUSE_DOWN(backdrop): cancel middle-mouse autoscroll on left press
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -12927,13 +12885,9 @@ impl Render for RootView {
                                                 );
                                             },
                                         ))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.open_or_focus(TabTarget::Meeting(rec_id), cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
+                                        .on_clickable(cx.listener(move |this, _, _, cx| {
+                                            this.open_or_focus(TabTarget::Meeting(rec_id), cx);
+                                        }))
                                         .child(render_live_waveform(
                                             self.audio_level,
                                             t.success,
@@ -12985,17 +12939,13 @@ impl Render for RootView {
                                                         }
                                                     },
                                                 ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.dismiss_toolbar_tooltip(
-                                                            "sticky-rec-stop",
-                                                            cx,
-                                                        );
-                                                        this.stop_active_recording(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
+                                                .on_clickable(cx.listener(|this, _, _, cx| {
+                                                    this.dismiss_toolbar_tooltip(
+                                                        "sticky-rec-stop",
+                                                        cx,
+                                                    );
+                                                    this.stop_active_recording(cx);
+                                                }))
                                                 .child(
                                                     svg()
                                                         .data(STICKY_CLOSE_SVG)

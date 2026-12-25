@@ -414,17 +414,19 @@ fn strip_iso_tz_and_seconds(tp: &str) -> &str {
     let mut s = tp.trim();
     if let Some(stripped) = s.strip_suffix('Z').or_else(|| s.strip_suffix('z')) {
         s = stripped;
-    } else if s.len() >= 6 {
-        let tail = &s[s.len() - 6..];
-        let tb = tail.as_bytes();
-        if (tb[0] == b'+' || tb[0] == b'-')
-            && tb[1].is_ascii_digit()
-            && tb[2].is_ascii_digit()
-            && tb[3] == b':'
-            && tb[4].is_ascii_digit()
-            && tb[5].is_ascii_digit()
-        {
-            s = &s[..s.len() - 6];
+    } else {
+        let sb = s.as_bytes();
+        if sb.len() >= 6 {
+            let tb = &sb[sb.len() - 6..];
+            if (tb[0] == b'+' || tb[0] == b'-')
+                && tb[1].is_ascii_digit()
+                && tb[2].is_ascii_digit()
+                && tb[3] == b':'
+                && tb[4].is_ascii_digit()
+                && tb[5].is_ascii_digit()
+            {
+                s = &s[..sb.len() - 6];
+            }
         }
     }
     // Strip `.sss` fractional seconds if present
@@ -1315,5 +1317,125 @@ mod tests {
             Some("Renamed Space")
         );
         assert_eq!(scheduled[2].container_color, Some(7));
+    }
+
+    #[test]
+    fn strip_iso_tz_and_seconds_handles_multibyte_utf8_and_ascii_offsets() {
+        // Multi-byte UTF-8 characters spanning index `s.len() - 6` must not panic.
+        assert_eq!(strip_iso_tz_and_seconds("12:00\u{2013}13:00"), "12:00\u{2013}13:00");
+        assert_eq!(strip_iso_tz_and_seconds("12:00\u{2014}13:00"), "12:00\u{2014}13:00");
+        assert_eq!(strip_iso_tz_and_seconds("12:00\u{301c}13:00"), "12:00\u{301c}13:00");
+        assert_eq!(strip_iso_tz_and_seconds("12:00\u{1f389}abc"), "12:00\u{1f389}abc");
+        assert_eq!(strip_iso_tz_and_seconds("12:00\u{65e5}\u{672c}\u{8a9e}"), "12:00\u{65e5}\u{672c}\u{8a9e}");
+
+        // Existing ASCII ISO-8601 timezone offsets, fractional seconds, and `:SS` stripping keep identical behavior.
+        assert_eq!(strip_iso_tz_and_seconds("09:35:00Z"), "09:35");
+        assert_eq!(strip_iso_tz_and_seconds("09:35z"), "09:35");
+        assert_eq!(strip_iso_tz_and_seconds("09:35:00+00:00"), "09:35");
+        assert_eq!(strip_iso_tz_and_seconds("09:35:45.123-05:00"), "09:35");
+        assert_eq!(strip_iso_tz_and_seconds("09:35:00"), "09:35");
+    }
+
+    #[test]
+    fn schedule_parsers_do_not_panic_on_multibyte_utf8_time_ranges() {
+        let ref_date = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let t12 = NaiveTime::from_hms_opt(12, 0, 0);
+        let t13 = NaiveTime::from_hms_opt(13, 0, 0);
+
+        // En-dash range parses cleanly as 12:00 to 13:00.
+        let en_dash = EventSchedule::parse("2026-12-21 12:00\u{2013}13:00")
+            .expect("en-dash range should parse");
+        assert_eq!(en_dash.start_date, ref_date);
+        assert_eq!(en_dash.start_time, t12);
+        assert_eq!(en_dash.end_time, t13);
+
+        // Em-dash range parses cleanly as 12:00 to 13:00.
+        let em_dash = EventSchedule::parse("2026-12-21 12:00\u{2014}13:00")
+            .expect("em-dash range should parse");
+        assert_eq!(em_dash.start_date, ref_date);
+        assert_eq!(em_dash.start_time, t12);
+        assert_eq!(em_dash.end_time, t13);
+
+        // Wave-dash and arbitrary multi-byte suffixes do not panic; time safely degrades to None.
+        let wave_dash = EventSchedule::parse("2026-12-21 12:00\u{301c}13:00")
+            .expect("date part should still parse");
+        assert_eq!(wave_dash.start_date, ref_date);
+        assert_eq!(wave_dash.start_time, None);
+        assert_eq!(wave_dash.end_time, None);
+
+        let suffix = EventSchedule::parse("2026-12-21 12:00\u{1f389}abc")
+            .expect("date part should still parse");
+        assert_eq!(suffix.start_date, ref_date);
+        assert_eq!(suffix.start_time, None);
+
+        // `parse_event_line` handles en-dash, em-dash, and wave-dash without panicking.
+        let (_, title, sched, _) = parse_event_line("[2026-12-21 12:00\u{2013}13:00] Sync");
+        assert_eq!(title, "Sync");
+        assert_eq!(sched, Some(en_dash.clone()));
+
+        let (_, title_em, sched_em, _) = parse_event_line("[2026-12-21 12:00\u{2014}13:00] Review");
+        assert_eq!(title_em, "Review");
+        assert_eq!(sched_em, Some(em_dash));
+
+        let (_, title_wave, sched_wave, _) =
+            parse_event_line("[2026-12-21 12:00\u{301c}13:00] Sync");
+        assert_eq!(title_wave, "Sync");
+        assert_eq!(sched_wave, Some(wave_dash));
+
+        // `strip_trailing_schedule` handles en-dash and wave-dash without panicking.
+        let (clean, trailing_sched) =
+            strip_trailing_schedule("Prepare slides @{2026-12-21 12:00\u{2013}13:00}");
+        assert_eq!(clean, "Prepare slides");
+        assert_eq!(trailing_sched, Some(en_dash));
+
+        // `annotate_enhanced_markdown_dates` canonicalizes without panicking.
+        let annotated_wave = annotate_enhanced_markdown_dates(
+            "@event [2026-12-21 12:00\u{301c}13:00] Sync",
+            ref_date,
+        );
+        assert_eq!(annotated_wave, "@event [2026-12-21] Sync");
+
+        let annotated_en = annotate_enhanced_markdown_dates(
+            "@event [2026-12-21 12:00\u{2013}13:00] Sync",
+            ref_date,
+        );
+        assert_eq!(annotated_en, "@event [2026-12-21 12:00-13:00] Sync");
+
+        // `collect_scheduled_home_items` handles stored notes and standalone events with multi-byte UTF-8.
+        let spaces = vec![sample_space(1, "Work", 1)];
+        let meetings = vec![sample_meeting(
+            1,
+            1,
+            None,
+            "Unicode Note",
+            "@event [2026-12-21 12:00\u{2013}13:00] En-dash Sync\n@event [2026-12-21 12:00\u{2014}13:00] Em-dash Review",
+            "@event [2026-12-21 12:00\u{301c}13:00] Wave-dash Check\n@event [2026-12-21 12:00\u{1f389}abc] Emoji Suffix",
+        )];
+        let standalone = vec![StandaloneEventRecord {
+            id: 1,
+            title: "Standalone En-dash".to_string(),
+            schedule_tag: "2026-12-21 12:00\u{2013}13:00".to_string(),
+            checkable: false,
+            checked: false,
+            created_at: 1_766_500_000,
+        }];
+
+        let scheduled = collect_scheduled_home_items(&meetings, &standalone, &spaces, &[]);
+        assert_eq!(scheduled.len(), 5);
+        assert!(scheduled.iter().any(|item| item.title == "En-dash Sync"
+            && item.schedule.as_ref().and_then(|s| s.start_time) == t12
+            && item.schedule.as_ref().and_then(|s| s.end_time) == t13));
+        assert!(scheduled.iter().any(|item| item.title == "Em-dash Review"
+            && item.schedule.as_ref().and_then(|s| s.start_time) == t12
+            && item.schedule.as_ref().and_then(|s| s.end_time) == t13));
+        assert!(scheduled
+            .iter()
+            .any(|item| item.title == "Wave-dash Check" && item.schedule.as_ref().and_then(|s| s.start_time).is_none()));
+        assert!(scheduled
+            .iter()
+            .any(|item| item.title == "Emoji Suffix" && item.schedule.as_ref().and_then(|s| s.start_time).is_none()));
+        assert!(scheduled.iter().any(|item| item.title == "Standalone En-dash"
+            && item.schedule.as_ref().and_then(|s| s.start_time) == t12
+            && item.schedule.as_ref().and_then(|s| s.end_time) == t13));
     }
 }

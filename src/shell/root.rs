@@ -410,6 +410,57 @@ struct AutoScrollState {
     dragged: bool,
 }
 
+struct MeetingToolbarWidthCache {
+    scale_bits: u32,
+    scale_factor_bits: u32,
+    template_name: &'static str,
+    folder_label: String,
+    notes_txt_w: f32,
+    enh_txt_w: f32,
+    tr_txt_w: f32,
+    folder_txt_w: f32,
+}
+
+impl MeetingToolbarWidthCache {
+    fn get_or_measure(
+        slot: &RefCell<Option<Self>>,
+        scale: f32,
+        scale_factor: f32,
+        template_name: &'static str,
+        folder_label: &str,
+        measure: impl FnOnce() -> (f32, f32, f32, f32),
+    ) -> (f32, f32, f32, f32) {
+        let scale_bits = scale.to_bits();
+        let scale_factor_bits = scale_factor.to_bits();
+        if let Some(cached) = slot.borrow().as_ref() {
+            if cached.scale_bits == scale_bits
+                && cached.scale_factor_bits == scale_factor_bits
+                && cached.template_name == template_name
+                && cached.folder_label == folder_label
+            {
+                return (
+                    cached.notes_txt_w,
+                    cached.enh_txt_w,
+                    cached.tr_txt_w,
+                    cached.folder_txt_w,
+                );
+            }
+        }
+        let (notes_txt_w, enh_txt_w, tr_txt_w, folder_txt_w) = measure();
+        *slot.borrow_mut() = Some(Self {
+            scale_bits,
+            scale_factor_bits,
+            template_name,
+            folder_label: folder_label.to_string(),
+            notes_txt_w,
+            enh_txt_w,
+            tr_txt_w,
+            folder_txt_w,
+        });
+        (notes_txt_w, enh_txt_w, tr_txt_w, folder_txt_w)
+    }
+}
+
 pub struct RootView {
     pub focus: FocusHandle,
     store: Store,
@@ -660,6 +711,7 @@ pub struct RootView {
     enhanced_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
     block_row_heights: Rc<RefCell<HashMap<usize, f32>>>,
     last_note_col_width: Cell<f32>,
+    meeting_toolbar_widths: RefCell<Option<MeetingToolbarWidthCache>>,
 }
 
 impl RootView {
@@ -954,6 +1006,7 @@ impl RootView {
             enhanced_row_heights: Rc::new(RefCell::new(HashMap::new())),
             block_row_heights: Rc::new(RefCell::new(HashMap::new())),
             last_note_col_width: Cell::new(610.0),
+            meeting_toolbar_widths: RefCell::new(None),
         };
         view.fades.insert(
             "tr-diarize-act".to_string(),
@@ -9362,22 +9415,35 @@ impl RootView {
 
         // Measure exact text widths at 13px UI font (toggle) and 12px (folder) so nothing clips/truncates
         let scale = (window.rem_size().as_f32() / 16.0).max(0.5);
-        let measure_rem = |window: &mut Window, text: &str, size_px: f32, weight: FontWeight| -> f32 {
-            let shaped = shape_text_line(
-                window,
-                text,
-                rgba(0xffffffff).into(),
-                size_px * scale,
-                weight,
-                FONT_UI,
-            );
-            (shaped.width.as_f32() / scale).ceil()
-        };
         let active_tpl = self.effective_template_for_meeting(meeting);
-        let notes_txt_w = measure_rem(window, "Notes", 13.0, FontWeight::MEDIUM) + 2.0;
-        let enh_txt_w = measure_rem(window, active_tpl.name, 13.0, FontWeight::MEDIUM) + 2.0;
-        let tr_txt_w = measure_rem(window, "Transcript", 13.0, FontWeight::MEDIUM) + 2.0;
-        let folder_txt_w = measure_rem(window, &folder_label, 12.0, FontWeight::NORMAL) + 2.0;
+        let (notes_txt_w, enh_txt_w, tr_txt_w, folder_txt_w) =
+            MeetingToolbarWidthCache::get_or_measure(
+                &self.meeting_toolbar_widths,
+                scale,
+                window.scale_factor(),
+                active_tpl.name,
+                &folder_label,
+                || {
+                    let measure_rem =
+                        |window: &mut Window, text: &str, size_px: f32, weight: FontWeight| -> f32 {
+                            let shaped = shape_text_line(
+                                window,
+                                text,
+                                rgba(0xffffffff).into(),
+                                size_px * scale,
+                                weight,
+                                FONT_UI,
+                            );
+                            (shaped.width.as_f32() / scale).ceil()
+                        };
+                    (
+                        measure_rem(window, "Notes", 13.0, FontWeight::MEDIUM) + 2.0,
+                        measure_rem(window, active_tpl.name, 13.0, FontWeight::MEDIUM) + 2.0,
+                        measure_rem(window, "Transcript", 13.0, FontWeight::MEDIUM) + 2.0,
+                        measure_rem(window, &folder_label, 12.0, FontWeight::NORMAL) + 2.0,
+                    )
+                },
+            );
 
         // Fixed 28px icon box so icons NEVER shift/bounce
         let w_notes = 28.0 + (notes_txt_w + 8.0) * e_notes;
@@ -13189,6 +13255,63 @@ mod cache_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn meeting_toolbar_width_cache_hits_and_invalidates_on_key_changes() {
+        let cache = RefCell::new(None);
+        let calls = Cell::new(0usize);
+
+        let measure = |scale: f32, sf: f32, tpl: &'static str, folder: &str| {
+            MeetingToolbarWidthCache::get_or_measure(&cache, scale, sf, tpl, folder, || {
+                calls.set(calls.get() + 1);
+                (
+                    38.0 * scale + sf,
+                    (tpl.len() as f32) * 7.0 * scale,
+                    64.0 * scale + sf,
+                    (folder.len() as f32) * 6.0 * scale,
+                )
+            })
+        };
+
+        // Initial miss computes widths once.
+        let w1 = measure(1.0, 2.0, "Enhanced", "Product");
+        assert_eq!(calls.get(), 1);
+
+        // Repeated lookups with the same key (e.g. smooth-scroll frames) perform zero measurements.
+        for _ in 0..60 {
+            let w_hit = measure(1.0, 2.0, "Enhanced", "Product");
+            assert_eq!(w_hit, w1);
+        }
+        assert_eq!(calls.get(), 1);
+
+        // Changing UI scale invalidates and recomputes once.
+        let w2 = measure(1.25, 2.0, "Enhanced", "Product");
+        assert_eq!(calls.get(), 2);
+        assert_ne!(w2, w1);
+        assert_eq!(measure(1.25, 2.0, "Enhanced", "Product"), w2);
+        assert_eq!(calls.get(), 2);
+
+        // Changing display scale factor (moving monitor / DPI change) invalidates and recomputes once.
+        let w3 = measure(1.25, 1.0, "Enhanced", "Product");
+        assert_eq!(calls.get(), 3);
+        assert_ne!(w3, w2);
+        assert_eq!(measure(1.25, 1.0, "Enhanced", "Product"), w3);
+        assert_eq!(calls.get(), 3);
+
+        // Changing template name invalidates and recomputes once.
+        let w4 = measure(1.25, 1.0, "1:1 Notes", "Product");
+        assert_eq!(calls.get(), 4);
+        assert_ne!(w4, w3);
+        assert_eq!(measure(1.25, 1.0, "1:1 Notes", "Product"), w4);
+        assert_eq!(calls.get(), 4);
+
+        // Changing folder label invalidates and recomputes once.
+        let w5 = measure(1.25, 1.0, "1:1 Notes", "Engineering");
+        assert_eq!(calls.get(), 5);
+        assert_ne!(w5, w4);
+        assert_eq!(measure(1.25, 1.0, "1:1 Notes", "Engineering"), w5);
+        assert_eq!(calls.get(), 5);
     }
 }
 

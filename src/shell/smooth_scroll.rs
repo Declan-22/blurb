@@ -140,6 +140,48 @@ impl SmoothScrollController {
         self.enqueue_target(id, ScrollTarget::Handle(handle), delta_y, now)
     }
 
+    /// Applies a discrete vertical pixel delta immediately in a single step without
+    /// scheduling `Window::on_next_frame` (used when reduced motion is active).
+    pub fn apply_lines_immediate(
+        &mut self,
+        id: SmoothScrollId,
+        handle: ScrollHandle,
+        delta_y: f32,
+    ) -> SmoothScrollStepResult {
+        self.apply_target_immediate(id, ScrollTarget::Handle(handle), delta_y)
+    }
+
+    fn apply_target_immediate(
+        &mut self,
+        id: SmoothScrollId,
+        target: ScrollTarget,
+        delta_y: f32,
+    ) -> SmoothScrollStepResult {
+        self.tracks.remove(&id);
+        if self.tracks.is_empty() {
+            self.frame_scheduled = false;
+            self.last_frame = None;
+        }
+        if delta_y.abs() < 0.001 {
+            return SmoothScrollStepResult::default();
+        }
+        let max_y = target.max_offset_y();
+        if max_y <= 0.5 {
+            return SmoothScrollStepResult::default();
+        }
+        let (cur_x, cur_y) = target.offset_xy();
+        let new_y = (cur_y + delta_y).clamp(-max_y, 0.0);
+        if (new_y - cur_y).abs() <= 0.001 {
+            return SmoothScrollStepResult::default();
+        }
+        target.set_offset_y(cur_x, new_y);
+        SmoothScrollStepResult {
+            any_changed: true,
+            meeting_changed: id == SmoothScrollId::Meeting,
+            keep_animating: false,
+        }
+    }
+
     fn enqueue_target(
         &mut self,
         id: SmoothScrollId,
@@ -527,5 +569,30 @@ mod tests {
         assert!(!ctrl.is_animating(SmoothScrollId::SpeakerMergeList));
         assert!(!ctrl.is_frame_scheduled());
         assert!((state.borrow().offset_y - (-900.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn immediate_lines_apply_in_one_step_without_scheduling_frame() {
+        let mut ctrl = SmoothScrollController::new();
+        let (target, state) = mock_target(0.0, 200.0);
+
+        let res = ctrl.apply_target_immediate(SmoothScrollId::Meeting, target.clone(), -60.0);
+        assert!(res.any_changed);
+        assert!(res.meeting_changed);
+        assert!(!res.keep_animating);
+        assert!(!ctrl.has_active_tracks());
+        assert!(!ctrl.is_frame_scheduled());
+        assert!((state.borrow().offset_y - (-60.0)).abs() < 0.01);
+
+        // Clamps to scroll bounds and ignores no-op deltas at boundary.
+        let clamped = ctrl.apply_target_immediate(SmoothScrollId::Meeting, target.clone(), -500.0);
+        assert!(clamped.any_changed);
+        assert!(!clamped.keep_animating);
+        assert!(!ctrl.is_frame_scheduled());
+        assert!((state.borrow().offset_y - (-200.0)).abs() < 0.01);
+
+        let noop = ctrl.apply_target_immediate(SmoothScrollId::Meeting, target, -60.0);
+        assert!(!noop.any_changed);
+        assert!(!ctrl.is_frame_scheduled());
     }
 }

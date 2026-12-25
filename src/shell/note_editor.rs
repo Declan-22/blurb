@@ -2829,6 +2829,7 @@ pub fn render_enhanced_view(
     hovered_bullet: Option<usize>,
     search_query: &str,
     fades: &HashMap<String, f32>,
+    reduced_motion: bool,
     window: &Window,
 ) -> AnyElement {
     let t_copy = *t;
@@ -2967,7 +2968,7 @@ pub fn render_enhanced_view(
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(if use_shimmer {
+                            .child(if use_shimmer && !reduced_motion {
                                 render_shimmer_text(
                                     status_msg,
                                     display_secs,

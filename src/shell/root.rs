@@ -82,6 +82,7 @@ use crate::persist::{
     DictionaryEntry, FolderRecord, MeetingRecord, SpaceRecord, SpeakerChannel,
     SpeakerProfileRecord, StandaloneEventRecord, Store, TabRecord, TabTarget, TranscriptSegment,
 };
+use crate::reduced_motion::{ReduceMotionMode, os_prefers_reduced_motion};
 use crate::theme::{
     self, FONT_MONO, FONT_SERIF, FONT_UI, Theme, ThemeMode, WEIGHT_MEDIUM, rem, with_alpha,
 };
@@ -685,6 +686,8 @@ pub struct RootView {
     ui_scale: f32,
     hide_tab_bar: bool,
     pub close_to_tray: bool,
+    pub reduce_motion_mode: ReduceMotionMode,
+    os_reduced_motion: bool,
     tray_menu_window: Option<gpui::WindowHandle<super::tray_menu::TrayMenuView>>,
     tray_command_task: Option<gpui::Task<()>>,
     /// Tracks a freshly created meeting that has not yet been edited; if the user leaves
@@ -790,6 +793,12 @@ impl RootView {
             .unwrap_or(1.0);
         let hide_tab_bar = store.get("ui.hide_tab_bar").as_deref() == Some("1");
         let close_to_tray = store.get("ui.close_to_tray").as_deref() != Some("0");
+        let reduce_motion_mode = store
+            .get("ui.reduce_motion")
+            .as_deref()
+            .map(ReduceMotionMode::from_str)
+            .unwrap_or(ReduceMotionMode::System);
+        let os_reduced_motion = os_prefers_reduced_motion();
         let copy_notes_raw_default = store
             .get("copy.notes_default")
             .is_some_and(|v| v == "raw");
@@ -873,6 +882,8 @@ impl RootView {
             ui_scale,
             hide_tab_bar,
             close_to_tray,
+            reduce_motion_mode,
+            os_reduced_motion,
             tray_menu_window: None,
             tray_command_task: None,
             untouched_new_meeting_id: None,
@@ -1081,6 +1092,142 @@ impl RootView {
         finished || (is_active && view_mode == NoteViewMode::Enhanced)
     }
 
+    /// Returns whether a 65ms recording poll tick should trigger a UI redraw.
+    /// Under reduced motion, skips animation-only waveform/dot redraws and only
+    /// notifies on real transcript events or active-channel transitions.
+    pub(crate) fn should_notify_recording_tick(
+        any_event: bool,
+        level_changed: bool,
+        active_changed: bool,
+        has_live_indicator: bool,
+        reduced_motion: bool,
+    ) -> bool {
+        if reduced_motion {
+            any_event || active_changed
+        } else {
+            any_event || level_changed || active_changed || has_live_indicator
+        }
+    }
+
+    /// Single global reduced-motion gate combining persisted `ui.reduce_motion`
+    /// (`system` / `on` / `off`) with the cached OS reduced-motion preference.
+    pub fn reduced_motion_enabled(&self) -> bool {
+        self.reduce_motion_mode.is_reduced(self.os_reduced_motion)
+    }
+
+    pub fn set_reduce_motion_mode(&mut self, mode: ReduceMotionMode, cx: &mut Context<Self>) {
+        let was_reduced = self.reduced_motion_enabled();
+        self.reduce_motion_mode = mode;
+        self.store.set("ui.reduce_motion", mode.as_str());
+        if !was_reduced && self.reduced_motion_enabled() {
+            self.snap_active_animations_for_reduced_motion(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Refreshes the cached OS reduced-motion preference (e.g. on window focus).
+    pub fn refresh_os_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        let next_os = os_prefers_reduced_motion();
+        if next_os == self.os_reduced_motion {
+            return;
+        }
+        let was_reduced = self.reduced_motion_enabled();
+        self.os_reduced_motion = next_os;
+        if !was_reduced && self.reduced_motion_enabled() {
+            self.snap_active_animations_for_reduced_motion(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn snap_active_animations_for_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        self.cancel_all_scroll_animations();
+        self.cancel_tab_scroll_animation();
+        self.tab_scroll_offset = self.tab_scroll_target;
+        self.cancel_sticky_ts_animation();
+        self.sticky_ts_display_y.set(self.sticky_ts_target_y.get());
+
+        // Snap all pending fade tweens to their targets immediately.
+        let pending_fades: Vec<(String, f32)> = self.fade_targets.drain().collect();
+        for (key, target) in pending_fades {
+            if target == 0.0 {
+                self.fades.remove(&key);
+            } else {
+                self.fades.insert(key, target);
+            }
+        }
+        self.fade_animating = false;
+
+        // Snap panels and view transitions.
+        self.sidebar_progress = self.sidebar_target;
+        self.sidebar_animating = false;
+        self.view_mode_progress = self.view_mode_target;
+        self.view_mode_animating = false;
+        self.transcript_progress = self.transcript_target;
+        self.transcript_animating = false;
+        self.transcript_search_progress = self.transcript_search_target;
+        self.transcript_search_animating = false;
+
+        // Snap menus, tooltips, popovers, and tab slides.
+        if self.menu_open {
+            self.menu_animation = 1.0;
+        } else {
+            self.menu_animation = 0.0;
+            self.active_menu = None;
+        }
+        self.tab_context_menu_progress = if self.tab_context_menu.is_some() { 1.0 } else { 0.0 };
+        self.sidebar_item_menu_progress = if self.sidebar_item_menu.is_some() { 1.0 } else { 0.0 };
+        if self.toolbar_tooltip_visible.is_some() {
+            self.toolbar_tooltip_progress = 1.0;
+        } else {
+            self.toolbar_tooltip_progress = 0.0;
+            self.toolbar_tooltip_display = None;
+        }
+        self.toolbar_tooltip_animating = false;
+        self.tab_slide_offsets.clear();
+        self.tab_slide_animating = false;
+        self.live_bubble_size = self.live_bubble_target.get();
+        self.live_bubble_animating = false;
+        self.transcript_popover_progress =
+            if self.audio_settings_open || self.model_picker_open {
+                1.0
+            } else {
+                0.0
+            };
+
+        // Snap modals while preserving closing cleanup logic.
+        if let Some(modal) = self.create_modal.as_mut() {
+            if modal.closing {
+                self.create_modal = None;
+            } else {
+                modal.progress = 1.0;
+            }
+        }
+        if let Some(modal) = self.delete_modal.as_mut() {
+            if modal.closing {
+                self.delete_modal = None;
+            } else {
+                modal.progress = 1.0;
+            }
+        }
+        if let Some(modal) = self.speaker_merge_modal.as_mut() {
+            if modal.closing {
+                self.speaker_merge_modal = None;
+                self.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
+            } else {
+                modal.progress = 1.0;
+            }
+        }
+        self.enhance_banner_exit = None;
+
+        // Stop caret blink loop and keep caret steadily visible.
+        self.blink_task = None;
+        self.last_caret_visible = true;
+
+        cx.notify();
+    }
+
     fn commit_placeholder_title_if_empty(&mut self) {
         let Some(mid) = self.active_meeting_id else {
             return;
@@ -1223,6 +1370,16 @@ impl RootView {
     }
 
     pub fn animate_fade(&mut self, key: &str, target: f32, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            if target == 0.0 {
+                self.fades.remove(key);
+            } else {
+                self.fades.insert(key.to_string(), target);
+            }
+            self.fade_targets.remove(key);
+            cx.notify();
+            return;
+        }
         self.fade_targets.insert(key.to_string(), target);
         if self.fade_animating {
             return;
@@ -1540,8 +1697,13 @@ impl RootView {
             self.menu_open = true;
             self.active_menu = None;
             self.hovered_entry = None;
-            self.menu_animation = 0.0;
             self.push_overlay(OverlayKind::AppMenu, 0);
+            if self.reduced_motion_enabled() {
+                self.menu_animation = 1.0;
+                cx.notify();
+                return;
+            }
+            self.menu_animation = 0.0;
             cx.notify();
             cx.spawn(async move |this, cx| {
                 loop {
@@ -1581,6 +1743,12 @@ impl RootView {
             self.remove_overlays_matching(OverlayKind::is_app_menu);
             self.clear_fades_with_prefix("menu-entry-");
             self.clear_fades_with_prefix("submenu-");
+            if self.reduced_motion_enabled() {
+                self.menu_animation = 0.0;
+                self.active_menu = None;
+                cx.notify();
+                return;
+            }
             cx.notify();
             cx.spawn(async move |this, cx| {
                 loop {
@@ -1708,6 +1876,10 @@ impl RootView {
         if !delta.is_finite() || delta.abs() < 0.001 {
             return;
         }
+        if self.reduced_motion_enabled() {
+            self.scroll_tabs(delta, viewport_w, cx);
+            return;
+        }
         let max = self.max_tab_scroll(viewport_w);
         let target = next_tab_scroll_target(
             self.tab_scroll_offset,
@@ -1797,7 +1969,9 @@ impl RootView {
         };
         let max_scroll = self.max_tab_scroll(live_vp_w);
         self.tab_scroll_target = self.tab_scroll_target.clamp(0.0, max_scroll);
-        if (self.tab_scroll_offset - self.tab_scroll_target).abs() < 0.5 {
+        if self.reduced_motion_enabled()
+            || (self.tab_scroll_offset - self.tab_scroll_target).abs() < 0.5
+        {
             let changed = (self.tab_scroll_offset - self.tab_scroll_target).abs() > 0.01;
             self.tab_scroll_offset = self.tab_scroll_target;
             self.cancel_tab_scroll_animation();
@@ -2042,6 +2216,12 @@ impl RootView {
     }
 
     fn animate_tab_slides(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            self.tab_slide_offsets.clear();
+            self.tab_slide_animating = false;
+            cx.notify();
+            return;
+        }
         if self.tab_slide_animating {
             return;
         }
@@ -2153,8 +2333,13 @@ impl RootView {
         self.close_menu(cx);
         self.clear_fades_with_prefix("ctx-item-");
         self.tab_context_menu = Some((tab_id, x, y));
-        self.tab_context_menu_progress = 0.0;
         self.push_overlay(OverlayKind::TabContextMenu, 0);
+        if self.reduced_motion_enabled() {
+            self.tab_context_menu_progress = 1.0;
+            cx.notify();
+            return;
+        }
+        self.tab_context_menu_progress = 0.0;
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
@@ -2217,8 +2402,9 @@ impl RootView {
 
     fn animate_sidebar(&mut self, target: f32, cx: &mut Context<Self>) {
         self.sidebar_target = target;
-        if (self.sidebar_progress - target).abs() < 0.001 {
+        if self.reduced_motion_enabled() || (self.sidebar_progress - target).abs() < 0.001 {
             self.sidebar_progress = target;
+            self.sidebar_animating = false;
             cx.notify();
             return;
         }
@@ -2363,6 +2549,20 @@ impl RootView {
     }
 
     fn animate_toolbar_tooltip(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            let target = if self.toolbar_tooltip_visible.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            self.toolbar_tooltip_progress = target;
+            if target == 0.0 {
+                self.toolbar_tooltip_display = None;
+            }
+            self.toolbar_tooltip_animating = false;
+            cx.notify();
+            return;
+        }
         if self.toolbar_tooltip_animating {
             return;
         }
@@ -3121,6 +3321,11 @@ impl RootView {
             self.fades.insert(key.to_string(), 0.0);
             self.fade_targets.insert(key.to_string(), 0.0);
         }
+        if self.reduced_motion_enabled() {
+            self.sidebar_item_menu_progress = 1.0;
+            cx.notify();
+            return;
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
@@ -3199,7 +3404,18 @@ impl RootView {
         cx.notify();
     }
 
-    fn start_create_modal_fade(&self, cx: &mut Context<Self>) {
+    fn start_create_modal_fade(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            if let Some(modal) = self.create_modal.as_mut() {
+                if modal.closing {
+                    self.create_modal = None;
+                } else {
+                    modal.progress = 1.0;
+                }
+                cx.notify();
+            }
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -3928,6 +4144,9 @@ impl RootView {
     }
 
     pub fn caret_visible(&self) -> bool {
+        if self.reduced_motion_enabled() {
+            return true;
+        }
         ((self.caret_blink_epoch.elapsed().as_millis() / 530) % 2) == 0
     }
 
@@ -3984,8 +4203,9 @@ impl RootView {
     }
 
     fn sync_blink_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.has_active_caret(window) {
+        if self.reduced_motion_enabled() || !self.has_active_caret(window) {
             self.blink_task = None;
+            self.last_caret_visible = true;
             return;
         }
         if self.blink_task.is_some() {
@@ -4055,6 +4275,12 @@ impl RootView {
     }
 
     fn animate_live_bubble(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            self.live_bubble_size = self.live_bubble_target.get();
+            self.live_bubble_animating = false;
+            cx.notify();
+            return;
+        }
         if self.live_bubble_animating {
             return;
         }
@@ -4157,9 +4383,12 @@ impl RootView {
         }
         let target = self.sticky_ts_target_y.get();
         let cur = self.sticky_ts_display_y.get();
-        if (target - cur).abs() < 0.35 {
+        if self.reduced_motion_enabled() || (target - cur).abs() < 0.35 {
             self.sticky_ts_display_y.set(target);
             self.cancel_sticky_ts_animation();
+            if (target - cur).abs() >= 0.35 {
+                cx.notify();
+            }
             return;
         }
         if !self.sticky_ts_animating {
@@ -4207,8 +4436,9 @@ impl RootView {
             NoteViewMode::Transcript => 2.0,
         };
         self.view_mode_target = target;
-        if (self.view_mode_progress - target).abs() < 0.001 {
+        if self.reduced_motion_enabled() || (self.view_mode_progress - target).abs() < 0.001 {
             self.view_mode_progress = target;
+            self.view_mode_animating = false;
             cx.notify();
             return;
         }
@@ -4670,8 +4900,9 @@ impl RootView {
 
     fn animate_transcript(&mut self, target: f32, cx: &mut Context<Self>) {
         self.transcript_target = target;
-        if (self.transcript_progress - target).abs() < 0.001 {
+        if self.reduced_motion_enabled() || (self.transcript_progress - target).abs() < 0.001 {
             self.transcript_progress = target;
+            self.transcript_animating = false;
             cx.notify();
             return;
         }
@@ -4941,7 +5172,18 @@ impl RootView {
         cx.notify();
     }
 
-    fn start_delete_modal_fade(&self, cx: &mut Context<Self>) {
+    fn start_delete_modal_fade(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            if let Some(modal) = self.delete_modal.as_mut() {
+                if modal.closing {
+                    self.delete_modal = None;
+                } else {
+                    modal.progress = 1.0;
+                }
+                cx.notify();
+            }
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -5047,7 +5289,19 @@ impl RootView {
         }
     }
 
-    fn start_speaker_merge_modal_fade(&self, cx: &mut Context<Self>) {
+    fn start_speaker_merge_modal_fade(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            if let Some(modal) = self.speaker_merge_modal.as_mut() {
+                if modal.closing {
+                    self.speaker_merge_modal = None;
+                    self.cancel_scroll_animation(SmoothScrollId::SpeakerMergeList);
+                } else {
+                    modal.progress = 1.0;
+                }
+                cx.notify();
+            }
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -5392,6 +5646,11 @@ impl RootView {
     }
 
     fn start_transcript_popover_fade(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion_enabled() {
+            self.transcript_popover_progress = 1.0;
+            cx.notify();
+            return;
+        }
         self.transcript_popover_progress = 0.0;
         cx.spawn(async move |this, cx| {
             loop {
@@ -6124,6 +6383,11 @@ impl RootView {
         frozen_elapsed_secs: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.reduced_motion_enabled() {
+            self.enhance_banner_exit = None;
+            cx.notify();
+            return;
+        }
         let started_at = Instant::now();
         self.enhance_banner_exit = Some(EnhanceBannerExit {
             meeting_id,
@@ -6384,11 +6648,13 @@ impl RootView {
                             is_active && root.view_mode == NoteViewMode::Enhanced;
                         let events = session.drain_events();
                         let mut finished = false;
+                        let mut state_changed = false;
                         for ev in events {
                             match ev {
                                 EnhanceEvent::Status(msg) => {
                                     root.enhance_status =
                                         if msg.is_empty() { None } else { Some(msg) };
+                                    state_changed = true;
                                 }
                                 EnhanceEvent::Token(tok) => {
                                     if let Some(m) =
@@ -6441,6 +6707,7 @@ impl RootView {
                                     {
                                         root.mark_home_events_dirty();
                                     }
+                                    state_changed = true;
                                     finished = true;
                                 }
                             }
@@ -6475,6 +6742,7 @@ impl RootView {
                                 root.enhanced_doc = NoteDoc::from_enhanced_markdown(&preview);
                                 preview_dirty = false;
                                 last_preview_at = Some(Instant::now());
+                                state_changed = true;
                             }
                         }
 
@@ -6485,7 +6753,8 @@ impl RootView {
                             is_active,
                             root.view_mode,
                             finished,
-                        ) {
+                        ) && (!root.reduced_motion_enabled() || state_changed || finished)
+                        {
                             cx.notify();
                         }
                         !finished
@@ -6932,12 +7201,15 @@ impl RootView {
                             any_event = true;
                         }
 
-                        if any_event
-                            || level_changed
-                            || active_changed
-                            || root.recording_active_channel.is_some()
-                            || root.recording_partial.is_some()
-                        {
+                        let has_live_indicator = root.recording_active_channel.is_some()
+                            || root.recording_partial.is_some();
+                        if Self::should_notify_recording_tick(
+                            any_event,
+                            level_changed,
+                            active_changed,
+                            has_live_indicator,
+                            root.reduced_motion_enabled(),
+                        ) {
                             cx.notify();
                         }
                         !stopped
@@ -7476,8 +7748,11 @@ impl RootView {
 
     fn animate_transcript_search(&mut self, target: f32, cx: &mut Context<Self>) {
         self.transcript_search_target = target;
-        if (self.transcript_search_progress - target).abs() < 0.001 {
+        if self.reduced_motion_enabled()
+            || (self.transcript_search_progress - target).abs() < 0.001
+        {
             self.transcript_search_progress = target;
+            self.transcript_search_animating = false;
             cx.notify();
             return;
         }
@@ -7634,6 +7909,16 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reduced_motion_enabled() {
+            let step = self.smooth_scroll.apply_lines_immediate(id, handle, delta_y);
+            if step.meeting_changed {
+                self.animate_sticky_ts(window, cx);
+            }
+            if step.any_changed {
+                cx.notify();
+            }
+            return;
+        }
         if self
             .smooth_scroll
             .enqueue_lines(id, handle, delta_y, Instant::now())
@@ -8342,6 +8627,41 @@ impl RootView {
                     SettingsModalControl::CloseToTrayToggle => {
                         if matches!(key, "enter" | "space") {
                             self.set_close_to_tray(!self.close_to_tray, cx);
+                        }
+                    }
+                    SettingsModalControl::ReduceMotionSystem => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_reduce_motion_mode(ReduceMotionMode::System, cx);
+                        } else if key == "right" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), false);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
+                    }
+                    SettingsModalControl::ReduceMotionOn => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_reduce_motion_mode(ReduceMotionMode::On, cx);
+                        } else if key == "left" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), true);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        } else if key == "right" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), false);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
+                        }
+                    }
+                    SettingsModalControl::ReduceMotionOff => {
+                        if matches!(key, "enter" | "space") {
+                            self.set_reduce_motion_mode(ReduceMotionMode::Off, cx);
+                        } else if key == "left" {
+                            let next = OverlayManager::cycle_index(cur_idx, ring.len(), true);
+                            self.overlays
+                                .set_focus_index(OverlayKind::SettingsModal, next);
+                            cx.notify();
                         }
                     }
                     SettingsModalControl::DictAddButton => {
@@ -10440,6 +10760,7 @@ impl RootView {
                                                     self.recording_anim_epoch
                                                         .elapsed()
                                                         .as_secs_f32(),
+                                                    self.reduced_motion_enabled(),
                                                 ))
                                                 .child(
                                                     svg()
@@ -10949,6 +11270,7 @@ impl RootView {
                                             self.hovered_enhanced_bullet,
                                             &self.transcript_search_query,
                                             &self.fades,
+                                            self.reduced_motion_enabled(),
                                             window,
                                         ),
                                         NoteViewMode::Transcript => {
@@ -10985,6 +11307,7 @@ impl RootView {
                                                 pinned_ts_idx,
                                                 self.transcript_scroll_pending,
                                                 self.diarize_enabled,
+                                                self.reduced_motion_enabled(),
                                                 window,
                                             )
                                         }
@@ -12441,6 +12764,7 @@ impl Render for RootView {
                     self.ui_scale,
                     self.hide_tab_bar,
                     self.close_to_tray,
+                    self.reduce_motion_mode,
                     &self.dictionary,
                     &self.settings_dict_scroll,
                     &self.dict_term_input,
@@ -12615,6 +12939,7 @@ impl Render for RootView {
                                             t.success,
                                             t.error,
                                             anim_secs,
+                                            self.reduced_motion_enabled(),
                                         ))
                                         .child(
                                             div()
@@ -16678,6 +17003,189 @@ mod tests {
                     !sample_path_for_check.exists(),
                     "WAV file should be deleted after confirmation"
                 );
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn reduce_motion_persistence_and_default_system_mode() {
+        let store = Store::open_in_memory();
+        assert_eq!(store.get("ui.reduce_motion"), None);
+        assert_eq!(
+            store
+                .get("ui.reduce_motion")
+                .as_deref()
+                .map(ReduceMotionMode::from_str)
+                .unwrap_or(ReduceMotionMode::System),
+            ReduceMotionMode::System
+        );
+
+        store.set("ui.reduce_motion", ReduceMotionMode::On.as_str());
+        assert_eq!(store.get("ui.reduce_motion").as_deref(), Some("on"));
+        assert_eq!(
+            ReduceMotionMode::from_str(store.get("ui.reduce_motion").as_deref().unwrap()),
+            ReduceMotionMode::On
+        );
+
+        store.set("ui.reduce_motion", ReduceMotionMode::Off.as_str());
+        assert_eq!(store.get("ui.reduce_motion").as_deref(), Some("off"));
+        assert_eq!(
+            ReduceMotionMode::from_str(store.get("ui.reduce_motion").as_deref().unwrap()),
+            ReduceMotionMode::Off
+        );
+
+        store.set("ui.reduce_motion", ReduceMotionMode::System.as_str());
+        assert_eq!(store.get("ui.reduce_motion").as_deref(), Some("system"));
+    }
+
+    #[test]
+    fn recording_poll_tick_suppresses_animation_only_redraws_under_reduced_motion() {
+        // Normal motion: audio level changes or live indicator dots trigger redraws.
+        assert!(RootView::should_notify_recording_tick(false, true, false, false, false));
+        assert!(RootView::should_notify_recording_tick(false, false, false, true, false));
+
+        // Reduced motion: level changes and live indicator presence alone do NOT trigger redraws.
+        assert!(!RootView::should_notify_recording_tick(false, true, false, false, true));
+        assert!(!RootView::should_notify_recording_tick(false, false, false, true, true));
+        assert!(!RootView::should_notify_recording_tick(false, true, false, true, true));
+
+        // Reduced motion: real transcript events and active-channel transitions DO trigger redraws.
+        assert!(RootView::should_notify_recording_tick(true, false, false, false, true));
+        assert!(RootView::should_notify_recording_tick(false, false, true, false, true));
+    }
+
+    #[test]
+    fn reduced_motion_gates_caret_fades_menus_modals_and_settings_keyboard_ring() {
+        gpui_platform::headless().run(|cx| {
+            let (win, _space_id, _folder_id, _meeting_id) = setup_meeting_in_window(cx);
+
+            win.update(cx, |root, window, cx| {
+                // Enable reduced motion via Settings API and verify persistence.
+                root.set_reduce_motion_mode(ReduceMotionMode::On, cx);
+                assert!(root.reduced_motion_enabled());
+                assert_eq!(root.store.get("ui.reduce_motion").as_deref(), Some("on"));
+
+                // 1) Static caret visibility & no 530ms blink loop.
+                root.caret_blink_epoch = Instant::now() - Duration::from_millis(700);
+                assert!(
+                    root.caret_visible(),
+                    "caret must stay steadily visible under reduced motion"
+                );
+                root.sync_blink_loop(window, cx);
+                assert!(
+                    root.blink_task.is_none(),
+                    "sync_blink_loop must not spawn 530ms timer under reduced motion"
+                );
+
+                // 2) animate_fade snaps directly to target without starting 16ms loop.
+                root.animate_fade("test-fade-key", 1.0, cx);
+                assert!(!root.fade_animating);
+                assert_eq!(root.fade("test-fade-key"), 1.0);
+                root.animate_fade("test-fade-key", 0.0, cx);
+                assert!(!root.fade_animating);
+                assert_eq!(root.fade("test-fade-key"), 0.0);
+
+                // 3) Menu open/close snaps immediately and clears active_menu on close.
+                root.toggle_menu(cx);
+                assert!(root.menu_open);
+                assert_eq!(root.menu_animation, 1.0);
+                root.set_active_menu(Some(0), cx);
+                assert_eq!(root.active_menu, Some(0));
+                root.close_menu(cx);
+                assert!(!root.menu_open);
+                assert_eq!(root.menu_animation, 0.0);
+                assert_eq!(
+                    root.active_menu, None,
+                    "close_menu must clear active_menu when snapping to 0.0"
+                );
+
+                // 4) Create modal open/close snaps immediately and cleans up create_modal.
+                root.open_create_space_modal(cx);
+                assert!(root.create_modal.is_some());
+                assert_eq!(root.create_modal.as_ref().unwrap().progress, 1.0);
+                root.close_create_modal(cx);
+                assert!(
+                    root.create_modal.is_none(),
+                    "close_create_modal must clear create_modal when snapping to 0.0"
+                );
+
+                // 5) View mode and transcript panel transitions snap immediately.
+                root.set_view_mode(NoteViewMode::Enhanced, cx);
+                assert_eq!(root.view_mode_progress, 1.0);
+                assert!(!root.view_mode_animating);
+                root.toggle_transcript(cx);
+                assert_eq!(root.transcript_progress, 1.0);
+                assert!(!root.transcript_animating);
+
+                // 6) Settings modal keyboard navigation reaches ReduceMotion controls and switches modes.
+                root.toggle_settings(cx);
+                let mut visited = Vec::new();
+                for _ in 0..15 {
+                    if let Some(ctrl) = root.current_settings_modal_control() {
+                        visited.push(ctrl);
+                        if ctrl == SettingsModalControl::ReduceMotionOff {
+                            break;
+                        }
+                    }
+                    root.handle_key_down(&key_down_event("tab", None, false), window, cx);
+                }
+                assert!(visited.contains(&SettingsModalControl::ReduceMotionSystem));
+                assert!(visited.contains(&SettingsModalControl::ReduceMotionOn));
+                assert!(visited.contains(&SettingsModalControl::ReduceMotionOff));
+
+                // Activate Off via Enter key.
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::ReduceMotionOff)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(root.reduce_motion_mode, ReduceMotionMode::Off);
+                assert!(!root.reduced_motion_enabled());
+                assert_eq!(root.store.get("ui.reduce_motion").as_deref(), Some("off"));
+
+                // Left arrow moves to ReduceMotionOn, Space activates On and snaps active tracks.
+                root.handle_key_down(&key_down_event("left", None, false), window, cx);
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::ReduceMotionOn)
+                );
+                assert!(root.smooth_scroll.enqueue_mock_for_test(
+                    SmoothScrollId::Meeting,
+                    500.0,
+                    -60.0
+                ));
+                assert!(root.smooth_scroll.has_active_tracks());
+                root.handle_key_down(&key_down_event("space", None, false), window, cx);
+                assert_eq!(root.reduce_motion_mode, ReduceMotionMode::On);
+                assert!(root.reduced_motion_enabled());
+                assert!(
+                    !root.smooth_scroll.has_active_tracks(),
+                    "enabling reduced motion must cancel active smooth scroll tracks"
+                );
+
+                // Left arrow moves to ReduceMotionSystem, Enter activates System.
+                root.handle_key_down(&key_down_event("left", None, false), window, cx);
+                assert_eq!(
+                    root.current_settings_modal_control(),
+                    Some(SettingsModalControl::ReduceMotionSystem)
+                );
+                root.handle_key_down(&key_down_event("enter", None, false), window, cx);
+                assert_eq!(root.reduce_motion_mode, ReduceMotionMode::System);
+                assert_eq!(root.store.get("ui.reduce_motion").as_deref(), Some("system"));
+
+                // Verify System mode respects os_reduced_motion.
+                root.os_reduced_motion = true;
+                assert!(root.reduced_motion_enabled());
+                root.os_reduced_motion = false;
+                assert!(!root.reduced_motion_enabled());
+
+                root.close_settings(cx);
+            })
+            .unwrap();
+
+            cx.spawn(async move |cx| {
                 cx.update(|cx| cx.quit());
             })
             .detach();

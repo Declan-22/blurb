@@ -98,6 +98,7 @@ pub fn render_transcript_rail(
     search_open: bool,
     search_progress: f32,
     search_caret_visible: bool,
+    reduced_motion: bool,
 ) -> AnyElement {
     let show_tt = |id: &str| tooltip_display == Some(id) && tooltip_progress > 0.005;
 
@@ -627,13 +628,17 @@ pub fn render_transcript_rail(
                                                         .gap(rem(3.5))
                                                         .children(dots.into_iter().map(
                                                             |offset| {
-                                                                let phase = (anim_secs * 1.25
-                                                                    - offset)
-                                                                    * std::f32::consts::TAU;
-                                                                let wave = (0.5
-                                                                    + 0.5 * phase.sin())
-                                                                .powf(2.0);
-                                                                let pulse = 0.14 + 0.86 * wave;
+                                                                let pulse = if reduced_motion {
+                                                                    0.65
+                                                                } else {
+                                                                    let phase = (anim_secs * 1.25
+                                                                        - offset)
+                                                                        * std::f32::consts::TAU;
+                                                                    let wave = (0.5
+                                                                        + 0.5 * phase.sin())
+                                                                    .powf(2.0);
+                                                                    0.14 + 0.86 * wave
+                                                                };
                                                                 div()
                                                                     .w(rem(4.5))
                                                                     .h(rem(4.5))
@@ -1139,7 +1144,28 @@ pub fn render_live_waveform(
     active_color: u32,
     flat_color: u32,
     anim_secs: f32,
+    reduced_motion: bool,
 ) -> AnyElement {
+    if reduced_motion {
+        // Static 3-bar recording indicator without sine-wave or amplitude motion.
+        let static_heights: [f32; 3] = [7.0, 12.5, 8.5];
+        return div()
+            .w(rem(18.))
+            .h(rem(19.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(rem(2.5))
+            .children(static_heights.into_iter().map(|h| {
+                div()
+                    .w(rem(3.2))
+                    .h(rem(h))
+                    .rounded(rem(99.))
+                    .bg(rgba(active_color))
+            }))
+            .into_any_element();
+    }
     let lvl = level.clamp(0.0, 1.0);
     let voice_t = ((lvl - 0.03) / 0.09).clamp(0.0, 1.0);
     let color = lerp_rgb(flat_color, active_color, voice_t);
@@ -3514,6 +3540,7 @@ pub fn render_transcript_page(
     pinned_ts_idx: Option<usize>,
     hidden_for_scroll: bool,
     diarize_enabled: bool,
+    reduced_motion: bool,
     window: &mut gpui::Window,
 ) -> AnyElement {
     let t_copy = *t;
@@ -4007,9 +4034,13 @@ pub fn render_transcript_page(
                 .items_center()
                 .gap(rem(3.5))
                 .children(dots.into_iter().map(|offset| {
-                    let phase = (anim_secs * 1.25 - offset) * std::f32::consts::TAU;
-                    let wave = (0.5 + 0.5 * phase.sin()).powf(2.0);
-                    let pulse = 0.14 + 0.86 * wave;
+                    let pulse = if reduced_motion {
+                        0.65
+                    } else {
+                        let phase = (anim_secs * 1.25 - offset) * std::f32::consts::TAU;
+                        let wave = (0.5 + 0.5 * phase.sin()).powf(2.0);
+                        0.14 + 0.86 * wave
+                    };
                     div()
                         .w(rem(4.5))
                         .h(rem(4.5))

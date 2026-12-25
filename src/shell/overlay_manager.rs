@@ -286,6 +286,9 @@ pub enum SettingsModalControl {
     ScaleInc,
     HideTabBarToggle,
     CloseToTrayToggle,
+    ReduceMotionSystem,
+    ReduceMotionOn,
+    ReduceMotionOff,
     // Dictionary tab controls
     DictTermInput,
     DictAddButton,
@@ -314,6 +317,9 @@ pub fn settings_modal_focus_ring(
             ring.push(SettingsModalControl::ScaleInc);
             ring.push(SettingsModalControl::HideTabBarToggle);
             ring.push(SettingsModalControl::CloseToTrayToggle);
+            ring.push(SettingsModalControl::ReduceMotionSystem);
+            ring.push(SettingsModalControl::ReduceMotionOn);
+            ring.push(SettingsModalControl::ReduceMotionOff);
         }
         SettingsTab::Dictionary => {
             ring.push(SettingsModalControl::DictTermInput);
@@ -443,6 +449,27 @@ mod tests {
                 CreateModalControl::CancelButton,
                 CreateModalControl::SubmitButton,
                 CreateModalControl::CloseButton,
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_modal_appearance_ring_includes_reduce_motion_controls() {
+        let ring = settings_modal_focus_ring(SettingsTab::Appearance, true, &[]);
+        assert_eq!(
+            ring,
+            vec![
+                SettingsModalControl::NavAppearance,
+                SettingsModalControl::NavDictionary,
+                SettingsModalControl::ThemeLight,
+                SettingsModalControl::ThemeDark,
+                SettingsModalControl::ScaleDec,
+                SettingsModalControl::ScaleInc,
+                SettingsModalControl::HideTabBarToggle,
+                SettingsModalControl::CloseToTrayToggle,
+                SettingsModalControl::ReduceMotionSystem,
+                SettingsModalControl::ReduceMotionOn,
+                SettingsModalControl::ReduceMotionOff,
             ]
         );
     }
